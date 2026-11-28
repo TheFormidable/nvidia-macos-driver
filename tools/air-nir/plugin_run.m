@@ -623,6 +623,18 @@ run_test(const struct test *t)
       [ps release]; [fn release]; [lib release];
       return FAIL;
    }
+   /* round 13: made without the translator, its SPIR-V never made (the frontend's own reflection and kept buffers) */
+   if ((t->flags & NO_SPIRV) && !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0"))) {
+      Ivar lazy = fn ? class_getInstanceVariable(object_getClass(fn), "_spirvLazy") : NULL;
+      const bool none = lazy && *((const BOOL *)(__bridge void *)fn + ivar_getOffset(lazy));
+      if (!ps || !none) {
+         printf("%-16s FAIL     %s (not dispatched)\n", name, !ps ? "no pipeline" :
+                lazy ? "its SPIR-V was made: the translator ran for it" : "the plugin's function has no _spirvLazy");
+         fprintf(tsv, "%s\t%s\tFAIL\t%.3f\t%.3f\t%.3f\t\t\t0\tthe translator ran\n", name, road_name, lib_ms, fn_ms, ps_ms);
+         [ps release]; [fn release]; [lib release];
+         return FAIL;
+      }
+   }
    if (!ps) {
       printf("%-16s FAIL     no pipeline: %s\n", name, e.localizedDescription.UTF8String ?: (fn ? "?" : "no function"));
       fprintf(tsv, "%s\tnone\tFAIL\t%.3f\t%.3f\t%.3f\t\t\t0\tno pipeline\n", name, lib_ms, fn_ms, ps_ms);

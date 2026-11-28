@@ -22,6 +22,9 @@
                                    * (NVMTL_COMPUTE_ROBUST=1), skipped otherwise (the read would fault) */
 #define MUST_ROAD     (1u << 5)   /* with the road on, its pipeline must be the road's (round 10: what the road newly
                                    * takes; the SPIR-V road's pipeline is then a failure) */
+#define NO_SPIRV      (1u << 6)   /* with the road on, the function must be made without the translator and its SPIR-V
+                                   * never made, its pipeline made too (round 13: the frontend's own reflection and kept
+                                   * buffers; plugin_run.m reads the function's _spirvLazy, airrun.c ignores it) */
 
 /* function-constant values a test's request carries (NVMTL_AIR_NIR_FC_VALUES) */
 struct fcval {
@@ -1581,6 +1584,42 @@ fc_kernel_check(struct run *r)
    bool ok = check_f32(r, "out", S(r, 1), want, n, 1, zero, zero) && check_u32(r, "iout", S(r, 3), iwant, n, 1);
    free(want);
    free(iwant);
+   return ok;
+}
+
+/* --- fc_gate (round 13) ---------------------------------------------------------------------------------------- */
+
+/* a buffer under a gate the static initializer computes (is_function_constant_defined(mode) && mode > 2): mode 5 reads
+ * it, mode 1 does not, no constants at all neither (the gate stays one, as the translator's reflection keeps it) */
+static const struct fcset fc_gate_on = { 1, { { 0, 4, { 5 } } } };
+static const struct fcset fc_gate_off = { 1, { { 0, 4, { 1 } } } };
+
+static void
+fc_gate_setup(struct run *r)
+{
+   unsigned n = r->threads;
+   slot(r, 0, n * 4);
+   float *b = slot(r, 1, n * 4);
+   for (unsigned i = 0; i < n; i++)
+      b[i] = rndf(-8, 8);
+}
+
+static bool
+fc_gate_check(struct run *r)
+{
+   const uint8_t *p = fc_get(r->t->fc, 0);
+   uint32_t mode = 0;
+   if (p)
+      memcpy(&mode, p, 4);
+   const bool use_b = p && mode > 2;
+   unsigned n = r->threads;
+   const float *b = S(r, 1);
+   float *want = calloc(n, 4);
+   for (unsigned i = 0; i < n; i++)
+      want[i] = use_b ? b[i] * 2.0f + (float)mode : (float)i + (float)(p ? mode : 100u);
+   static const float tol[1] = { 1e-5f };
+   bool ok = check_f32(r, "out", S(r, 0), want, n, 1, tol, tol);
+   free(want);
    return ok;
 }
 
@@ -3736,6 +3775,12 @@ static const struct test tests[] = {
    { "fc_kernel_b", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, 0, &fc_b, fc_kernel_setup, fc_kernel_check },
    { "fc_kernel_c", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, MUST_ROAD, &fc_c, fc_kernel_setup, fc_kernel_check },
    { "fc_kernel_none", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, MUST_ROAD, NULL, fc_kernel_setup, fc_kernel_check },
+   { "fc_gate_on", "fc_gate", "fc_gate", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, &fc_gate_on, fc_gate_setup,
+     fc_gate_check },
+   { "fc_gate_off", "fc_gate", "fc_gate", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, &fc_gate_off, fc_gate_setup,
+     fc_gate_check },
+   { "fc_gate_none", "fc_gate", "fc_gate", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, fc_gate_setup,
+     fc_gate_check },
    { "tex_read", NULL, "tex_read", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, 0, NULL, tex_read_setup, tex_read_check },
    { "tex_write", NULL, "tex_write", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, 0, NULL, tex_write_setup, tex_write_check },
    { "tex_array3d", NULL, "tex_array3d", { 8, 8, 1 }, { 1, 1, 4 }, { 0 }, 0, NULL, tex_array3d_setup, tex_array3d_check },

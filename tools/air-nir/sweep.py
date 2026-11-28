@@ -82,6 +82,8 @@ def reflect_main(args):
             if f[0] == "DSC" and len(f) >= 7:
                 # round 9: the buffers the translator keeps as descriptors (airsweep.c), asked for or (AIRSWEEP_KEPT_ALL) not
                 wanted, kept, st2 = f[4], f[5], f[6]
+                # round 13: every asked function's answer in the output too (the kept-set sweep reads them)
+                o.write("DSC\t%s\t%s\t%s\twanted %s kept %s status %s\n" % (f[1], f[2], f[3], wanted, kept, st2))
                 if wanted != "0":
                     descs["asked for descriptor buffers"] += 1
                     descs["... then " + ("translated" if st2 == "0" else "refused")] += 1

@@ -379,6 +379,8 @@ struct air_heap_var {
    nir_variable *var;
 };
 
+struct air_tx;
+
 struct air_tr {
    void *mem;
    jmp_buf fail;
@@ -484,6 +486,8 @@ struct air_tr {
                                  * is_function_constant_defined as false, and every block in text order) */
    char *rf_json;
    const char *rf_why;
+   struct air_tx *tx;           /* round 13: the translator's reflection-time evaluation of the static initializers */
+   bool tx_ok;
 };
 
 /* One member of a vertex or fragment function's return value: where it goes. */
@@ -7737,8 +7741,977 @@ air_rf_declared_access(const struct air_rf_node *x)
    return rw ? "ReadWrite" : w ? "WriteOnly" : r ? "ReadOnly" : NULL;
 }
 
-/* The value of the global a function-constant gate {global, ...} names, as the translator's static initializer
- * evaluation knows it: 1 or 0, -1 when not known */
+/* Round 13: the value the translator's reflection gives a function-constant gate, worked out as the translator works
+ * it out, so the reflection of a function whose gate a static initializer computes is this frontend's too.
+ *
+ * The translator's reflection of a function with constants (nvmtl_reflect_fc) reads the text its specialization makes
+ * (fc_air_specialize.rs specialize_air_function_constants_unfolded): every given constant the module declares gets its
+ * value as its global's initializer, a call of air.is_function_constant_defined of one becomes "icmp eq i32 0, 0", and
+ * the gates are then rewritten by the values meta/globals.rs static_init_int_global_values finds in that text
+ * (specialize_function_constant_metadata): it reads the text line by line, each static initializer's blocks one after
+ * another as one straight line (a branch, a switch and a phi are not followed; a phi's value is not known), with
+ * is_function_constant_defined false of a constant that is not given, a value it cannot work out unknown, and a global
+ * stored with an unknown value unknown at the end. That is not always the value the function computes (which this
+ * frontend's own evaluation gives the shader, as the translator's module runs its static initializer): this is ported
+ * line for line from those functions (air_tx_*), over the request's own text, and a gate is the translator's value
+ * only where the two agree or the function's value is not known either. Where the translator's specialization would
+ * fail, or this cannot read the text as the translator does, the gate is not known (no reflection given). */
+
+struct air_tx_s {
+   const char *p;
+   size_t n;
+};
+
+static struct air_tx_s
+air_tx_mk(const char *p, size_t n)
+{
+   return (struct air_tx_s){ p, n };
+}
+
+static bool
+air_tx_ws(char c)
+{
+   return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+static struct air_tx_s
+air_tx_trim_start(struct air_tx_s s)
+{
+   while (s.n && air_tx_ws(*s.p))
+      s.p++, s.n--;
+   return s;
+}
+
+static struct air_tx_s
+air_tx_trim(struct air_tx_s s)
+{
+   s = air_tx_trim_start(s);
+   while (s.n && air_tx_ws(s.p[s.n - 1]))
+      s.n--;
+   return s;
+}
+
+/* the offset of the first n bytes of needle in s, or -1 */
+static ptrdiff_t
+air_tx_find(struct air_tx_s s, const char *needle)
+{
+   const size_t k = strlen(needle);
+   if (k > s.n)
+      return -1;
+   for (size_t i = 0; i + k <= s.n; i++)
+      if (!memcmp(s.p + i, needle, k))
+         return (ptrdiff_t)i;
+   return -1;
+}
+
+static ptrdiff_t
+air_tx_rfind_c(struct air_tx_s s, char c)
+{
+   for (size_t i = s.n; i > 0; i--)
+      if (s.p[i - 1] == c)
+         return (ptrdiff_t)(i - 1);
+   return -1;
+}
+
+static ptrdiff_t
+air_tx_find_c(struct air_tx_s s, char c)
+{
+   const char *q = s.n ? memchr(s.p, c, s.n) : NULL;
+   return q ? q - s.p : -1;
+}
+
+static bool
+air_tx_starts(struct air_tx_s s, const char *pre)
+{
+   const size_t k = strlen(pre);
+   return s.n >= k && !memcmp(s.p, pre, k);
+}
+
+static bool
+air_tx_strip(struct air_tx_s *s, const char *pre)
+{
+   if (!air_tx_starts(*s, pre))
+      return false;
+   const size_t k = strlen(pre);
+   s->p += k;
+   s->n -= k;
+   return true;
+}
+
+static bool
+air_tx_eq(struct air_tx_s s, const char *z)
+{
+   return s.n == strlen(z) && !memcmp(s.p, z, s.n);
+}
+
+/* str::split_once */
+static bool
+air_tx_split_once(struct air_tx_s s, const char *sep, struct air_tx_s *a, struct air_tx_s *b)
+{
+   const ptrdiff_t at = air_tx_find(s, sep);
+   if (at < 0)
+      return false;
+   *a = air_tx_mk(s.p, (size_t)at);
+   *b = air_tx_mk(s.p + at + strlen(sep), s.n - (size_t)at - strlen(sep));
+   return true;
+}
+
+/* the k-th piece of s split at c (str::split(c).nth(k)), false when there are fewer */
+static bool
+air_tx_piece(struct air_tx_s s, char c, unsigned k, struct air_tx_s *out)
+{
+   for (;;) {
+      const ptrdiff_t at = air_tx_find_c(s, c);
+      const struct air_tx_s here = air_tx_mk(s.p, at < 0 ? s.n : (size_t)at);
+      if (!k) {
+         *out = here;
+         return true;
+      }
+      if (at < 0)
+         return false;
+      s = air_tx_mk(s.p + at + 1, s.n - (size_t)at - 1);
+      k--;
+   }
+}
+
+/* str::split_whitespace().last(), or s trimmed when it has none */
+static struct air_tx_s
+air_tx_last_word(struct air_tx_s s)
+{
+   s = air_tx_trim(s);
+   size_t i = s.n;
+   while (i && !air_tx_ws(s.p[i - 1]))
+      i--;
+   return air_tx_mk(s.p + i, s.n - i);
+}
+
+/* the first whitespace-separated word (str::split_whitespace().next()) */
+static bool
+air_tx_first_word(struct air_tx_s s, struct air_tx_s *w)
+{
+   s = air_tx_trim_start(s);
+   size_t i = 0;
+   while (i < s.n && !air_tx_ws(s.p[i]))
+      i++;
+   *w = air_tx_mk(s.p, i);
+   return i > 0;
+}
+
+static struct air_tx_s
+air_tx_trim_end_commas(struct air_tx_s s)
+{
+   while (s.n && s.p[s.n - 1] == ',')
+      s.n--;
+   return s;
+}
+
+/* u64::from_str and i64::from_str: an optional sign ('+' for u64, '+' or '-' for i64), then only digits, no overflow */
+static bool
+air_tx_parse_u64(struct air_tx_s s, uint64_t *out)
+{
+   if (s.n && s.p[0] == '+')
+      s.p++, s.n--;
+   if (!s.n)
+      return false;
+   uint64_t v = 0;
+   for (size_t i = 0; i < s.n; i++) {
+      if (s.p[i] < '0' || s.p[i] > '9')
+         return false;
+      const uint64_t d = (uint64_t)(s.p[i] - '0');
+      if (v > (UINT64_MAX - d) / 10)
+         return false;
+      v = v * 10 + d;
+   }
+   *out = v;
+   return true;
+}
+
+static bool
+air_tx_parse_i64(struct air_tx_s s, int64_t *out)
+{
+   bool neg = false;
+   if (s.n && (s.p[0] == '+' || s.p[0] == '-'))
+      neg = s.p[0] == '-', s.p++, s.n--;
+   if (!s.n)
+      return false;
+   uint64_t v = 0;
+   for (size_t i = 0; i < s.n; i++) {
+      if (s.p[i] < '0' || s.p[i] > '9')
+         return false;
+      v = v * 10 + (uint64_t)(s.p[i] - '0');
+      if (v > (uint64_t)INT64_MAX + (neg ? 1 : 0))
+         return false;
+   }
+   *out = neg ? (int64_t)(0 - v) : (int64_t)v;
+   return true;
+}
+
+/* value.parse::<u64>().or_else(|_| value.parse::<i64>().map(|v| v as u64)) */
+static bool
+air_tx_parse_int(struct air_tx_s s, uint64_t *out)
+{
+   int64_t i;
+   if (air_tx_parse_u64(s, out))
+      return true;
+   if (!air_tx_parse_i64(s, &i))
+      return false;
+   *out = (uint64_t)i;
+   return true;
+}
+
+static bool
+air_tx_parse_u32(struct air_tx_s s, uint32_t *out)
+{
+   uint64_t v;
+   if (!air_tx_parse_u64(s, &v) || v > UINT32_MAX)
+      return false;
+   *out = (uint32_t)v;
+   return true;
+}
+
+enum air_tx_kind { AIR_TX_BOOL, AIR_TX_INT, AIR_TX_VEC };
+struct air_tx_val {
+   enum air_tx_kind k;
+   uint64_t v;          /* the bool (0 or 1) or the integer */
+   unsigned lanes;
+   uint64_t *lane;
+};
+
+struct air_tx {
+   struct air_tr *t;
+   void *mem;
+   struct air_tx_s text;
+   struct hash_table *globals;    /* "@name" -> struct air_tx_val */
+   struct set *unknown;           /* "@name" stored with a value not worked out */
+   struct hash_table *env;        /* "%name" of the static initializer being read */
+   /* the request's constants the module declares (fc_air_specialize.rs requested), with the line's replacement */
+   unsigned nreq;
+   struct {
+      uint32_t index;
+      char *type_name, *literal;
+      bool replaced;
+   } req[256];
+};
+
+static char *
+air_tx_dup(struct air_tx *x, struct air_tx_s s)
+{
+   return ralloc_strndup(x->mem, s.p, s.n);
+}
+
+static struct air_tx_val *
+air_tx_new(struct air_tx *x, enum air_tx_kind k, uint64_t v)
+{
+   struct air_tx_val *r = rzalloc(x->mem, struct air_tx_val);
+   r->k = k;
+   r->v = v;
+   return r;
+}
+
+static struct air_tx_val *
+air_tx_get(struct hash_table *h, struct air_tx *x, struct air_tx_s name)
+{
+   char *z = air_tx_dup(x, name);
+   struct hash_entry *e = _mesa_hash_table_search(h, z);
+   ralloc_free(z);
+   return e ? e->data : NULL;
+}
+
+/* parse_global_name: from the first '@' to whitespace or one of ",)([]" */
+static bool
+air_tx_global_name(struct air_tx_s s, struct air_tx_s *name)
+{
+   const ptrdiff_t at = air_tx_find_c(s, '@');
+   if (at < 0)
+      return false;
+   size_t i = (size_t)at;
+   while (i < s.n && !air_tx_ws(s.p[i]) && !strchr(",)([]", s.p[i]))
+      i++;
+   *name = air_tx_mk(s.p + at, i - (size_t)at);
+   return name->n > 1;
+}
+
+/* integer_result_width_and_mask: the first word (split at whitespace and commas) that is 'i' and a u32 */
+static bool
+air_tx_width_mask(struct air_tx_s s, uint32_t *width, uint64_t *mask)
+{
+   size_t i = 0;
+   while (i <= s.n) {
+      size_t j = i;
+      while (j < s.n && !air_tx_ws(s.p[j]) && s.p[j] != ',')
+         j++;
+      struct air_tx_s w = air_tx_mk(s.p + i, j - i);
+      uint32_t bits;
+      if (air_tx_strip(&w, "i") && air_tx_parse_u32(w, &bits)) {
+         if (bits >= 1 && bits <= 63) {
+            *width = bits;
+            *mask = (UINT64_C(1) << bits) - 1;
+            return true;
+         }
+         if (bits == 64) {
+            *width = 64;
+            *mask = UINT64_MAX;
+            return true;
+         }
+         return false;
+      }
+      i = j + 1;
+   }
+   return false;
+}
+
+/* integer_initializer: a global's integer or integer-vector initializer */
+static struct air_tx_val *
+air_tx_initializer(struct air_tx *x, struct air_tx_s rest)
+{
+   struct air_tx_s before, init;
+   if (!air_tx_split_once(rest, " global ", &before, &init) && !air_tx_split_once(rest, " constant ", &before, &init))
+      return NULL;
+   const bool fc_section = air_tx_find(rest, "air.fc_initializer") >= 0;
+   if (air_tx_starts(init, "<")) {
+      const ptrdiff_t end = air_tx_find_c(init, '>');
+      if (end < 0)
+         return NULL;
+      struct air_tx_s vty = air_tx_mk(init.p + 1, (size_t)end - 1), lanes_s, ety;
+      if (!air_tx_split_once(vty, " x ", &lanes_s, &ety))
+         return NULL;
+      uint64_t lanes;
+      uint32_t width;
+      struct air_tx_s ew = ety;
+      if (!air_tx_parse_u64(lanes_s, &lanes) || !air_tx_strip(&ew, "i") || !air_tx_parse_u32(ew, &width) || !width ||
+          width > 32 || lanes > 4096)
+         return NULL;
+      struct air_tx_s vec = air_tx_trim_start(air_tx_mk(init.p + end + 1, init.n - (size_t)end - 1));
+      if (air_tx_starts(vec, "<")) {
+         const ptrdiff_t close = air_tx_find_c(vec, '>');
+         if (close < 0)
+            return NULL;
+         vec.n = (size_t)close + 1;
+      } else {
+         struct air_tx_s first;
+         air_tx_piece(vec, ',', 0, &first);
+         vec = air_tx_trim(first);
+      }
+      struct air_tx_val *r = air_tx_new(x, AIR_TX_VEC, 0);
+      r->lanes = (unsigned)lanes;
+      r->lane = rzalloc_array(r, uint64_t, r->lanes + 1);
+      if (air_tx_eq(vec, "undef") || air_tx_eq(vec, "zeroinitializer"))
+         return fc_section ? r : NULL;
+      if (!air_tx_strip(&vec, "<") || !vec.n || vec.p[vec.n - 1] != '>')
+         return NULL;
+      vec.n--;
+      const uint64_t mask = width == 32 ? UINT32_MAX : (UINT64_C(1) << width) - 1;
+      unsigned got = 0;
+      for (unsigned k = 0;; k++) {
+         struct air_tx_s lane, ty, val;
+         if (!air_tx_piece(vec, ',', k, &lane))
+            break;
+         lane = air_tx_trim(lane);
+         uint64_t v;
+         if (!air_tx_split_once(lane, " ", &ty, &val) || ty.n != ety.n || memcmp(ty.p, ety.p, ty.n) ||
+             !air_tx_parse_int(val, &v))
+            return NULL;
+         if (got < r->lanes)
+            r->lane[got] = v & mask;
+         got++;
+      }
+      return got == r->lanes ? r : NULL;
+   }
+   struct air_tx_s ty, val;
+   uint32_t width;
+   uint64_t mask;
+   struct air_tx_s tw;
+   if (!air_tx_first_word(init, &ty))
+      return NULL;
+   tw = ty;
+   if (!air_tx_strip(&tw, "i") || !air_tx_parse_u32(tw, &width) || (width != 8 && width != 16 && width != 32 && width != 64) ||
+       !air_tx_width_mask(ty, &width, &mask))
+      return NULL;
+   if (!air_tx_first_word(air_tx_mk(ty.p + ty.n, init.n - (size_t)(ty.p + ty.n - init.p)), &val))
+      return NULL;
+   val = air_tx_trim_end_commas(val);
+   if (air_tx_eq(val, "undef") && fc_section)
+      return air_tx_new(x, AIR_TX_INT, 0);
+   uint64_t v;
+   if (!air_tx_parse_int(val, &v))
+      return NULL;
+   return air_tx_new(x, AIR_TX_INT, v & mask);
+}
+
+/* eval_value_token */
+static struct air_tx_val *
+air_tx_token(struct air_tx *x, struct air_tx_s tok)
+{
+   tok = air_tx_trim_end_commas(air_tx_trim(tok));
+   if (air_tx_eq(tok, "true"))
+      return air_tx_new(x, AIR_TX_BOOL, 1);
+   if (air_tx_eq(tok, "false"))
+      return air_tx_new(x, AIR_TX_BOOL, 0);
+   if (air_tx_starts(tok, "%"))
+      return air_tx_get(x->env, x, tok);
+   if (air_tx_starts(tok, "@"))
+      return air_tx_get(x->globals, x, tok);
+   uint64_t v;
+   return air_tx_parse_int(tok, &v) ? air_tx_new(x, AIR_TX_INT, v) : NULL;
+}
+
+/* value_token */
+static struct air_tx_s
+air_tx_value_token(struct air_tx_s s)
+{
+   return air_tx_trim_end_commas(air_tx_last_word(s));
+}
+
+static bool
+air_tx_int(struct air_tx *x, struct air_tx_s s, uint64_t *v)
+{
+   const struct air_tx_val *r = air_tx_token(x, air_tx_value_token(s));
+   if (!r || r->k == AIR_TX_VEC)
+      return false;
+   *v = r->v;
+   return true;
+}
+
+static bool
+air_tx_two(struct air_tx *x, struct air_tx_s s, uint64_t *a, uint64_t *b)
+{
+   struct air_tx_s p0, p1;
+   return air_tx_piece(s, ',', 0, &p0) && air_tx_piece(s, ',', 1, &p1) && air_tx_int(x, p0, a) && air_tx_int(x, p1, b);
+}
+
+static int64_t
+air_tx_signed(uint64_t v, uint32_t width)
+{
+   const unsigned shift = 64 - MIN2(width, 64);
+   return shift >= 64 ? 0 : (int64_t)(v << shift) >> shift;
+}
+
+/* the arguments of a call: between the first '(' and the last ')' */
+static bool
+air_tx_call_args(struct air_tx_s s, struct air_tx_s *args)
+{
+   const ptrdiff_t open = air_tx_find_c(s, '(');
+   if (open < 0)
+      return false;
+   struct air_tx_s after = air_tx_mk(s.p + open + 1, s.n - (size_t)open - 1);
+   const ptrdiff_t close = air_tx_rfind_c(after, ')');
+   if (close < 0)
+      return false;
+   *args = air_tx_mk(after.p, (size_t)close);
+   return true;
+}
+
+/* eval_static_rhs */
+static struct air_tx_val *
+air_tx_rhs(struct air_tx *x, struct air_tx_s rhs)
+{
+   static const char *const minmax[] = { "umax", "umin", "smax", "smin" };
+   static const char *const binops[] = { "add", "sub", "mul", "and", "or", "xor", "udiv", "urem", "sdiv", "srem", "shl",
+                                         "lshr", "ashr" };
+   if (air_tx_find(rhs, "@air.is_function_constant_defined(") >= 0)
+      return air_tx_new(x, AIR_TX_BOOL, 0);
+   for (unsigned m = 0; m < ARRAY_SIZE(minmax); m++) {
+      char pat[32];
+      snprintf(pat, sizeof pat, "@llvm.%s.", minmax[m]);
+      struct air_tx_s a, rest, args;
+      if (!air_tx_split_once(rhs, pat, &a, &rest))
+         continue;
+      uint64_t l, r, mask;
+      uint32_t width;
+      if (!air_tx_call_args(rest, &args) || !air_tx_two(x, args, &l, &r) || !air_tx_width_mask(args, &width, &mask))
+         return NULL;
+      l &= mask, r &= mask;
+      uint64_t v = m == 0 ? MAX2(l, r) : m == 1 ? MIN2(l, r) :
+                   m == 2 ? (uint64_t)MAX2(air_tx_signed(l, width), air_tx_signed(r, width)) :
+                            (uint64_t)MIN2(air_tx_signed(l, width), air_tx_signed(r, width));
+      return air_tx_new(x, AIR_TX_INT, v & mask);
+   }
+   if (air_tx_find(rhs, "@air.normalize_function_constant_predicate.") >= 0) {
+      struct air_tx_s args;
+      uint64_t v;
+      if (!air_tx_call_args(rhs, &args) || !air_tx_int(x, args, &v))
+         return NULL;
+      return air_tx_new(x, AIR_TX_INT, v != 0);
+   }
+   if (air_tx_starts(rhs, "load ")) {
+      struct air_tx_s g;
+      if (!air_tx_global_name(rhs, &g))
+         return NULL;
+      return air_tx_get(x->globals, x, g);
+   }
+   struct air_tx_s rest = rhs;
+   if (air_tx_strip(&rest, "extractelement ")) {
+      struct air_tx_s p0, p1;
+      uint64_t idx;
+      if (!air_tx_piece(rest, ',', 0, &p0) || !air_tx_piece(rest, ',', 1, &p1))
+         return NULL;
+      const struct air_tx_val *vec = air_tx_token(x, air_tx_last_word(p0));
+      if (!vec || !air_tx_int(x, p1, &idx) || vec->k != AIR_TX_VEC || idx >= vec->lanes)
+         return NULL;
+      return air_tx_new(x, AIR_TX_INT, vec->lane[idx]);
+   }
+   for (unsigned o = 0; o < ARRAY_SIZE(binops); o++) {
+      rest = rhs;
+      if (!air_tx_strip(&rest, binops[o]) || !air_tx_strip(&rest, " "))
+         continue;
+      uint64_t l, r, mask, v;
+      uint32_t width;
+      if (!air_tx_two(x, rest, &l, &r) || !air_tx_width_mask(rest, &width, &mask))
+         return NULL;
+      l &= mask, r &= mask;
+      const int64_t sl = air_tx_signed(l, width), sr = air_tx_signed(r, width);
+      switch (o) {
+      case 0: v = l + r; break;
+      case 1: v = l - r; break;
+      case 2: v = l * r; break;
+      case 3: v = l & r; break;
+      case 4: v = l | r; break;
+      case 5: v = l ^ r; break;
+      case 6: if (!r) return NULL; v = l / r; break;
+      case 7: if (!r) return NULL; v = l % r; break;
+      case 8: if (!sr || (sl == INT64_MIN && sr == -1)) return NULL; v = (uint64_t)(sl / sr); break;
+      case 9: if (!sr || (sl == INT64_MIN && sr == -1)) return NULL; v = (uint64_t)(sl % sr); break;
+      case 10: if (r >= width) return NULL; v = l << r; break;
+      case 11: if (r >= width) return NULL; v = l >> r; break;
+      default: if (r >= width) return NULL; v = (uint64_t)(sl >> MIN2(r, 63)); break;
+      }
+      return air_tx_new(x, AIR_TX_INT, v & mask);
+   }
+   rest = rhs;
+   if (air_tx_strip(&rest, "icmp ")) {
+      struct air_tx_s pred, ops;
+      uint64_t l, r, mask;
+      uint32_t width;
+      if (!air_tx_split_once(rest, " ", &pred, &ops) || !air_tx_two(x, ops, &l, &r) || !air_tx_width_mask(ops, &width, &mask))
+         return NULL;
+      l &= mask, r &= mask;
+      const int64_t sl = air_tx_signed(l, width), sr = air_tx_signed(r, width);
+      bool b;
+      if (air_tx_eq(pred, "eq")) b = l == r;
+      else if (air_tx_eq(pred, "ne")) b = l != r;
+      else if (air_tx_eq(pred, "ugt")) b = l > r;
+      else if (air_tx_eq(pred, "uge")) b = l >= r;
+      else if (air_tx_eq(pred, "ult")) b = l < r;
+      else if (air_tx_eq(pred, "ule")) b = l <= r;
+      else if (air_tx_eq(pred, "sgt")) b = sl > sr;
+      else if (air_tx_eq(pred, "sge")) b = sl >= sr;
+      else if (air_tx_eq(pred, "slt")) b = sl < sr;
+      else if (air_tx_eq(pred, "sle")) b = sl <= sr;
+      else return NULL;
+      return air_tx_new(x, AIR_TX_BOOL, b);
+   }
+   rest = rhs;
+   if (air_tx_strip(&rest, "select ")) {
+      struct air_tx_s p0, pc;
+      if (!air_tx_piece(rest, ',', 0, &p0))
+         return NULL;
+      const struct air_tx_val *c = air_tx_token(x, air_tx_value_token(p0));
+      if (!c || c->k == AIR_TX_VEC)
+         return NULL;
+      if (!air_tx_piece(rest, ',', c->v ? 1 : 2, &pc))
+         return NULL;
+      return air_tx_token(x, air_tx_value_token(pc));
+   }
+   rest = rhs;
+   if (air_tx_strip(&rest, "trunc ") || air_tx_strip(&rest, "zext ")) {
+      struct air_tx_s val, to;
+      uint64_t v, mask;
+      uint32_t width;
+      if (!air_tx_split_once(rest, " to ", &val, &to) || !air_tx_int(x, val, &v) || !air_tx_width_mask(to, &width, &mask))
+         return NULL;
+      return air_tx_new(x, AIR_TX_INT, v & mask);
+   }
+   if (air_tx_find(rhs, "function_constant_predicate") >= 0) {
+      const ptrdiff_t open = air_tx_rfind_c(rhs, '('), close = air_tx_rfind_c(rhs, ')');
+      uint64_t v;
+      if (open < 0 || close < 0 || close < open + 1 ||
+          !air_tx_int(x, air_tx_mk(rhs.p + open + 1, (size_t)(close - open - 1)), &v))
+         return NULL;
+      return air_tx_new(x, AIR_TX_INT, v);
+   }
+   return NULL;
+}
+
+/* air_static_init.rs define_line_declares_static_initializer: the attributes after the parameter list name the
+ * section "air.static_init" */
+static bool
+air_tx_static_init_define(struct air_tx_s line)
+{
+   size_t depth = 0, i = 0;
+   bool quoted = false, escaped = false, found = false;
+   for (; i < line.n; i++) {
+      const char c = line.p[i];
+      if (quoted) {
+         if (escaped)
+            escaped = false;
+         else if (c == '\\')
+            escaped = true;
+         else if (c == '"')
+            quoted = false;
+         continue;
+      }
+      if (c == '"')
+         quoted = true;
+      else if (c == '(')
+         depth++;
+      else if (c == ')') {
+         if (!depth)
+            return false;
+         if (--depth == 0) {
+            found = true;
+            break;
+         }
+      }
+   }
+   if (!found)
+      return false;
+   struct air_tx_s rest = air_tx_mk(line.p + i + 1, line.n - i - 1);
+   for (ptrdiff_t at; (at = air_tx_find(rest, "section ")) >= 0;) {
+      struct air_tx_s after = air_tx_trim_start(air_tx_mk(rest.p + at + 8, rest.n - (size_t)at - 8));
+      if (air_tx_strip(&after, "\"")) {
+         const ptrdiff_t end = air_tx_find_c(after, '"');
+         if (end >= 0 && air_tx_eq(air_tx_mk(after.p, (size_t)end), "air.static_init"))
+            return true;
+      }
+      rest = air_tx_mk(rest.p + at + 8, rest.n - (size_t)at - 8);
+   }
+   return false;
+}
+
+/* fc_specialize.rs fc_init_index: the digits after the first "MTL_FC_INIT_" */
+static bool
+air_tx_fc_index(struct air_tx_s s, uint32_t *index)
+{
+   const ptrdiff_t at = air_tx_find(s, "MTL_FC_INIT_");
+   if (at < 0)
+      return false;
+   size_t i = (size_t)at + 12, j = i;
+   while (j < s.n && s.p[j] >= '0' && s.p[j] <= '9')
+      j++;
+   return air_tx_parse_u32(air_tx_mk(s.p + i, j - i), index);
+}
+
+/* One line of the specialized text (fc_air_specialize.rs specialize_air_function_constants_unfolded): *out is the
+ * line as that text has it. false where the specialization fails. */
+static bool
+air_tx_special_line(struct air_tx *x, struct air_tx_s line, struct air_tx_s *out, char **owned)
+{
+   *out = line;
+   *owned = NULL;
+   if (air_tx_starts(air_tx_trim_start(line), "declare "))
+      return true;
+   if (air_tx_find(line, "@air.is_function_constant_defined(") >= 0) {
+      uint32_t index;
+      if (!air_tx_fc_index(line, &index))
+         return false;
+      for (unsigned r = 0; r < x->nreq; r++) {
+         if (x->req[r].index != index)
+            continue;
+         struct air_tx_s res, b;
+         if (!air_tx_split_once(line, " = ", &res, &b))
+            return false;
+         *owned = ralloc_asprintf(x->mem, "%.*s = icmp eq i32 0, 0", (int)res.n, res.p);
+         *out = air_tx_mk(*owned, strlen(*owned));
+         return true;
+      }
+   }
+   struct air_tx_s decl = air_tx_trim_start(line);
+   uint32_t index;
+   if (!air_tx_starts(decl, "@") || air_tx_find(line, " = ") < 0 || !air_tx_fc_index(line, &index))
+      return true;
+   for (unsigned r = 0; r < x->nreq; r++) {
+      if (x->req[r].index != index)
+         continue;
+      const bool in_section = air_tx_find(line, "air.fc_initializer") >= 0;
+      char *cn = ralloc_asprintf(x->mem, " constant %s undef", x->req[r].type_name);
+      char *gn = ralloc_asprintf(x->mem, " global %s undef", x->req[r].type_name);
+      ptrdiff_t at = air_tx_find(line, cn);
+      const char *needle = cn, *kw = " constant ";
+      if (at < 0) {
+         at = air_tx_find(line, gn);
+         needle = gn, kw = " global ";
+      }
+      if (at < 0)
+         return !in_section;
+      *owned = ralloc_asprintf(x->mem, "%.*s%s%s%.*s", (int)at, line.p, kw, x->req[r].literal,
+                               (int)(line.n - (size_t)at - strlen(needle)), line.p + at + strlen(needle));
+      *out = air_tx_mk(*owned, strlen(*owned));
+      x->req[r].replaced = true;
+      return true;
+   }
+   return true;
+}
+
+/* str::lines: at '\n', a '\r' before it dropped */
+static bool
+air_tx_next_line(struct air_tx_s *rest, struct air_tx_s *line)
+{
+   if (!rest->n)
+      return false;
+   const ptrdiff_t nl = air_tx_find_c(*rest, '\n');
+   const size_t k = nl < 0 ? rest->n : (size_t)nl;
+   *line = air_tx_mk(rest->p, k);
+   if (line->n && line->p[line->n - 1] == '\r')
+      line->n--;
+   rest->p += nl < 0 ? k : k + 1;
+   rest->n -= nl < 0 ? k : k + 1;
+   return true;
+}
+
+/* the text before the first ';', trimmed (raw.split(';').next().unwrap_or(raw).trim()) */
+static struct air_tx_s
+air_tx_code(struct air_tx_s line)
+{
+   struct air_tx_s c;
+   air_tx_piece(line, ';', 0, &c);
+   return air_tx_trim(c);
+}
+
+/* llvm_typed_literal's scalar_literal for an integer type (the only literals integer_initializer reads); a type it
+ * does not read gets a literal it does not read either. false where the translator's specialization fails. */
+static bool
+air_tx_literal(struct air_tx *x, const char *type_name, const char *abi, const uint8_t *bytes, uint32_t size, char **out)
+{
+   const char *us = strrchr(abi, '_');
+   const bool bool_abi = !strcmp(abi, "b") || (us && !strcmp(us + 1, "b"));
+   if (type_name[0] == '<') {
+      unsigned lanes = 0;
+      char scalar[16];
+      if (sscanf(type_name, "<%u x %15[a-z0-9]>", &lanes, scalar) != 2 || lanes < 1 || lanes > 4)
+         return false;
+      const uint32_t ss = !strcmp(scalar, "i1") || !strcmp(scalar, "i8") ? 1 :
+                          !strcmp(scalar, "i16") || !strcmp(scalar, "half") || !strcmp(scalar, "bfloat") ? 2 :
+                          !strcmp(scalar, "i32") || !strcmp(scalar, "float") ? 4 :
+                          !strcmp(scalar, "i64") || !strcmp(scalar, "double") ? 8 : 0;
+      if (!ss || size != ss * lanes)
+         return false;
+      char *s = ralloc_strdup(x->mem, "<");
+      for (unsigned l = 0; l < lanes; l++) {
+         char *lit;
+         if (!air_tx_literal(x, scalar, bool_abi ? "b" : "", bytes + l * ss, ss, &lit))
+            return false;
+         ralloc_asprintf_append(&s, "%s%s %s", l ? ", " : "", scalar, lit);
+      }
+      ralloc_strcat(&s, ">");
+      *out = s;
+      return true;
+   }
+   const uint32_t need = !strcmp(type_name, "i1") || !strcmp(type_name, "i8") ? 1 :
+                         !strcmp(type_name, "i16") || !strcmp(type_name, "half") || !strcmp(type_name, "bfloat") ? 2 :
+                         !strcmp(type_name, "i32") || !strcmp(type_name, "float") ? 4 :
+                         !strcmp(type_name, "i64") || !strcmp(type_name, "double") ? 8 : 0;
+   if (!need || size != need)
+      return false;
+   uint64_t u = 0;
+   memcpy(&u, bytes, size);
+   if (!strcmp(type_name, "i1")) {
+      if (bytes[0] > 1)
+         return false;
+      *out = ralloc_asprintf(x->mem, "%u", bytes[0]);
+      return true;
+   }
+   if (type_name[0] == 'i') {
+      if (bool_abi && u > 1)
+         return false;
+      *out = ralloc_asprintf(x->mem, "%llu", (unsigned long long)u);
+      return true;
+   }
+   if (!strcmp(type_name, "float")) {
+      float f;
+      memcpy(&f, bytes, 4);
+      const double d = f;
+      const float back = (float)d;
+      if (memcmp(&back, bytes, 4))
+         return false;
+   }
+   /* half, bfloat, float, double: an LLVM hexadecimal literal, which integer_initializer does not read */
+   *out = ralloc_strdup(x->mem, "0x0");
+   return true;
+}
+
+/* The values static_init_int_global_values finds in the specialized text: true and x->globals filled, or false where
+ * the specialization fails or the text cannot be read as the translator reads it */
+static bool
+air_tx_run(struct air_tx *x)
+{
+   struct air_tr *t = x->t;
+   x->globals = _mesa_hash_table_create(x->mem, _mesa_hash_string, _mesa_key_string_equal);
+   x->unknown = _mesa_set_create(x->mem, _mesa_hash_string, _mesa_key_string_equal);
+   /* meta::parse_function_constants: the declared constants, the first of each index */
+   struct air_tx_s rest = x->text, line;
+   struct { uint32_t index; char *type_name, *abi; } decl[256];
+   unsigned ndecl = 0;
+   while (air_tx_next_line(&rest, &line)) {
+      struct air_tx_s l = air_tx_trim_start(line), name, after, base, marker;
+      const ptrdiff_t eq = air_tx_find(l, " = ");
+      if (!air_tx_starts(l, "@") || air_tx_find(l, ".MTL_FC_INIT_") < 0 || eq < 0)
+         continue;
+      name = air_tx_trim(air_tx_mk(l.p + 1, (size_t)eq - 1));
+      if (!air_tx_split_once(name, ".MTL_FC_INIT_", &base, &marker))
+         continue;
+      size_t d = 0;
+      while (d < marker.n && marker.p[d] >= '0' && marker.p[d] <= '9')
+         d++;
+      uint32_t index;
+      if (!air_tx_parse_u32(air_tx_mk(marker.p, d), &index))
+         continue;
+      bool dup = false;
+      for (unsigned k = 0; k < ndecl; k++)
+         dup |= decl[k].index == index;
+      if (dup)
+         continue;
+      if (ndecl == ARRAY_SIZE(decl))
+         return false;
+      struct air_tx_s abi = air_tx_mk(marker.p + d, marker.n - d), tyw;
+      if (!air_tx_strip(&abi, "_"))
+         abi.n = 0;
+      /* fc_global_decl_type_and_initializer: the type after the first " constant " (or " global "), in the piece up
+       * to the next one (split(..).nth(1)) */
+      after = air_tx_mk(l.p + eq + 3, l.n - (size_t)eq - 3);
+      char *type_name = ralloc_strdup(x->mem, "");
+      struct air_tx_s a, b, b2, b3;
+      const char *kw = air_tx_find(after, " constant ") >= 0 ? " constant " : " global ";
+      if (air_tx_split_once(after, kw, &a, &b)) {
+         if (air_tx_split_once(b, kw, &b2, &b3))
+            b = b2;
+         b = air_tx_trim_start(b);
+         if (air_tx_starts(b, "<")) {
+            const ptrdiff_t end = air_tx_find_c(b, '>');
+            if (end >= 0)
+               type_name = ralloc_strndup(x->mem, b.p, (size_t)end + 1);
+         } else if (air_tx_first_word(b, &tyw)) {
+            type_name = air_tx_dup(x, tyw);
+         }
+      }
+      decl[ndecl].index = index;
+      decl[ndecl].type_name = type_name;
+      decl[ndecl].abi = air_tx_dup(x, abi);
+      ndecl++;
+   }
+   /* requested: the given constants the module declares, with their literals */
+   x->nreq = 0;
+   for (uint32_t i = 0; air_has_fc_values(t) && i < t->req->fc_count; i++) {
+      for (unsigned k = 0; k < ndecl; k++) {
+         if (decl[k].index != t->req->fc_indices[i])
+            continue;
+         if (x->nreq == ARRAY_SIZE(x->req) || !t->req->fc_payloads[i])
+            return false;
+         char *lit;
+         if (!air_tx_literal(x, decl[k].type_name, decl[k].abi, t->req->fc_payloads[i], t->req->fc_sizes[i], &lit))
+            return false;
+         x->req[x->nreq].index = decl[k].index;
+         x->req[x->nreq].type_name = decl[k].type_name;
+         x->req[x->nreq].literal = ralloc_asprintf(x->mem, "%s %s", decl[k].type_name, lit);
+         x->req[x->nreq].replaced = false;
+         x->nreq++;
+      }
+   }
+   /* parse_static_global_initializers, over the specialized lines */
+   rest = x->text;
+   while (air_tx_next_line(&rest, &line)) {
+      struct air_tx_s sl, name, init;
+      char *owned;
+      if (!air_tx_special_line(x, line, &sl, &owned))
+         return false;
+      struct air_tx_s c = air_tx_code(sl);
+      if (air_tx_starts(c, "@") && (air_tx_find(c, " global ") >= 0 || air_tx_find(c, " constant ") >= 0) &&
+          air_tx_split_once(c, " = ", &name, &init)) {
+         struct air_tx_val *v = air_tx_initializer(x, init);
+         if (v)
+            _mesa_hash_table_insert(x->globals, air_tx_dup(x, air_tx_trim(name)), v);
+      }
+      if (owned)
+         ralloc_free(owned);
+   }
+   for (unsigned r = 0; r < x->nreq; r++)
+      if (!x->req[r].replaced)
+         return false;   /* "AIR function-constant specialization did not replace index(es)" */
+   /* static_init_global_values: each static initializer's lines in text order */
+   bool in_init = false;
+   rest = x->text;
+   while (air_tx_next_line(&rest, &line)) {
+      struct air_tx_s sl;
+      char *owned;
+      if (!air_tx_special_line(x, line, &sl, &owned))
+         return false;
+      struct air_tx_s c = air_tx_code(sl), r = c, name, rhs;
+      if (air_tx_starts(c, "define ")) {
+         in_init = air_tx_static_init_define(c);
+         if (x->env)
+            _mesa_hash_table_destroy(x->env, NULL);
+         x->env = _mesa_hash_table_create(x->mem, _mesa_hash_string, _mesa_key_string_equal);
+      } else if (!in_init || !c.n || c.p[c.n - 1] == ':' || air_tx_starts(c, "switch ")) {
+         /* nothing */
+      } else if (air_tx_eq(c, "}")) {
+         in_init = false;
+      } else if (air_tx_strip(&r, "store ")) {
+         struct air_tx_s value, ptr, g;
+         if (air_tx_split_once(r, ",", &value, &ptr) && air_tx_global_name(ptr, &g)) {
+            struct air_tx_val *v = air_tx_token(x, air_tx_value_token(value));
+            char *gz = air_tx_dup(x, g);
+            if (v) {
+               struct set_entry *u = _mesa_set_search(x->unknown, gz);
+               if (u)
+                  _mesa_set_remove(x->unknown, u);
+               uint32_t w;
+               uint64_t mask = UINT32_MAX;
+               air_tx_width_mask(value, &w, &mask);
+               if (v->k == AIR_TX_INT)
+                  v = air_tx_new(x, AIR_TX_INT, v->v & mask);
+               _mesa_hash_table_insert(x->globals, gz, v);
+            } else {
+               struct hash_entry *e = _mesa_hash_table_search(x->globals, gz);
+               if (e)
+                  _mesa_hash_table_remove(x->globals, e);
+               _mesa_set_add(x->unknown, gz);
+            }
+         }
+      } else if (air_tx_split_once(c, " = ", &name, &rhs)) {
+         name = air_tx_trim(name);
+         if (air_tx_starts(name, "%")) {
+            struct air_tx_val *v = air_tx_rhs(x, air_tx_trim(rhs));
+            if (v)
+               _mesa_hash_table_insert(x->env, air_tx_dup(x, name), v);
+         }
+      }
+      if (owned)
+         ralloc_free(owned);
+   }
+   return true;
+}
+
+/* The translator's reflection's value of a gate's global (static_init_int_global_values: a bool, or an integer's low
+ * 32 bits): 1 (not 0), 0, -1 when it has none, -2 when that cannot be said here */
+static int
+air_tx_gate(struct air_tr *t, const char *global)
+{
+   if (!(t->req->flags & NVMTL_AIR_NIR_TEXT_IR))
+      return -2;   /* the plugin hands the translator text; a bitcode request is not that text */
+   if (!t->tx) {
+      struct air_tx *x = rzalloc(t->mem, struct air_tx);
+      x->t = t;
+      x->mem = x;
+      x->text = air_tx_mk(t->req->bitcode, t->req->bitcode_size);
+      /* a text without its 0 or with one inside is read to its first 0, as the translator's CStr is */
+      const char *z = memchr(x->text.p, 0, x->text.n);
+      if (z)
+         x->text.n = (size_t)(z - x->text.p);
+      t->tx_ok = air_tx_run(x) && x->nreq > 0;
+      t->tx = x;
+   }
+   if (!t->tx_ok)
+      return -2;
+   struct hash_entry *e = _mesa_hash_table_search(t->tx->globals, global);
+   if (!e || _mesa_set_search(t->tx->unknown, global))
+      return -1;
+   const struct air_tx_val *v = e->data;
+   if (v->k == AIR_TX_VEC)
+      return -1;
+   return (uint32_t)v->v != 0;
+}
+
+/* The value of the global a function-constant gate {global, ...} names, as the translator's reflection knows it: 1 or
+ * 0, -1 when not known */
 static int
 air_rf_gate_value(struct air_tr *t, LLVMValueRef gate)
 {
@@ -7749,18 +8722,38 @@ air_rf_gate_value(struct air_tr *t, LLVMValueRef gate)
          v = L.LLVMGetOperand(v, 0);
       if (!v || !L.LLVMIsAGlobalVariable(v))
          continue;
-      if (!L.LLVMIsGlobalConstant(v) || L.LLVMIsExternallyInitialized(v))
+      LLVMValueRef init = L.LLVMIsGlobalConstant(v) && !L.LLVMIsExternallyInitialized(v) ? L.LLVMGetInitializer(v) : NULL;
+      /* the function's own value: LLVM ran its static initializers on the given constants (air_fc_specialize) */
+      const int own = init && L.LLVMIsAConstantInt(init) ? L.LLVMConstIntGetZExtValue(init) != 0 : -1;
+      /* Round 13: the translator's reflection's value (air_tx_gate). Where it knows the value and the function's is
+       * another (or not known), the translator's reflection is asked for. Where it does not know it (a value through a
+       * phi, a call it does not read), its reflection keeps the gate, as this one then does (-1), whatever the value
+       * the function computes: the translator's module computes that value at its entry as this frontend's shader
+       * does, so the two read the argument alike. */
+      size_t len = 0;
+      const char *name = air_name(v, &len);
+      bool plain = len > 0 && !(name[0] >= '0' && name[0] <= '9');
+      for (size_t k = 0; plain && k < len; k++)
+         plain = (name[k] >= 'a' && name[k] <= 'z') || (name[k] >= 'A' && name[k] <= 'Z') ||
+                 (name[k] >= '0' && name[k] <= '9') || name[k] == '-' || name[k] == '$' || name[k] == '.' || name[k] == '_';
+      char *key = plain ? ralloc_asprintf(t->mem, "@%.*s", (int)len, name) : NULL;
+      const int tr = key ? air_tx_gate(t, key) : -2;
+      if (tr >= 0 && tr == own)
+         return tr;
+      if (tr == -1)
          return -1;
-      LLVMValueRef init = L.LLVMGetInitializer(v);
-      if (!init || !L.LLVMIsAConstantInt(init))
-         return -1;
-      /* a predicate Apple's compiler computes from constants ([[function_constant(a && b)]], ...): LLVM ran the
-       * initializer; where the translator's text evaluation of it may differ (a constant is_function_constant_defined
-       * finds given, a branch), this reflection is not given (the plugin asks the translator) */
-      uint32_t index;
-      if (!air_fc_index(v, &index) && t->rf_init_inexact)
-         t->rf_computed_gate = true;
-      return L.LLVMConstIntGetZExtValue(init) != 0;
+      if (tr == -2) {
+         /* the text cannot be read as the translator reads it: as before round 13, the function's own value, and no
+          * reflection where the translator's evaluation of it may differ */
+         uint32_t index;
+         if (own >= 0 && !air_fc_index(v, &index) && t->rf_init_inexact)
+            t->rf_computed_gate = true;
+         return own;
+      }
+      if (getenv("NVMTL_AIR_NIR_DEBUG"))
+         fprintf(stderr, "air-nir: gate %s: the function's value %d, the translator's reflection's %d\n", key, own, tr);
+      t->rf_computed_gate = true;
+      return own;
    }
    return -1;
 }
