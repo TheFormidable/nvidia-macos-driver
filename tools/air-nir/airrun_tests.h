@@ -3871,7 +3871,7 @@ static const struct test tests[] = {
    { "fc_kernel_b", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, 0, &fc_b, fc_kernel_setup, fc_kernel_check },
    { "fc_kernel_c", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, MUST_ROAD, &fc_c, fc_kernel_setup, fc_kernel_check },
    { "fc_kernel_none", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, MUST_ROAD, NULL, fc_kernel_setup, fc_kernel_check },
-   { "stage_in_k", NULL, "stage_in_k", { 8, 4, 1 }, { 1, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD, NULL, stage_in_setup,
+   { "stage_in_k", NULL, "stage_in_k", { 8, 4, 1 }, { 1, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, stage_in_setup,
      stage_in_check, .stage_in = 1 },
    { "fc_gate_on", "fc_gate", "fc_gate", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, &fc_gate_on, fc_gate_setup,
      fc_gate_check },

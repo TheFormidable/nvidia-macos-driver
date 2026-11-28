@@ -407,6 +407,9 @@ main(int argc, char **argv)
                                                     /* round 13: a fragment's [[stencil]] export emulated, as the plugin
                                                      * asks with a version-11 NVK */
                                                     (l > 0 ? NVMTL_AIR_NIR_STENCIL_EMU : 0) |
+                                                    /* round 13: for the reflection only, a kernel's [[stage_in]]
+                                                     * members (no layout at newFunctionWithName:) read 0 */
+                                                    NVMTL_AIR_NIR_REFLECT_ONLY |
                                                     (fcs ? NVMTL_AIR_NIR_FC_VALUES : 0) |
                                                     /* a kernel as the plugin's compute pipelines are made by default,
                                                      * without buffer robustness (AIRSWEEP_ROBUST_COMPUTE=1: with it) */

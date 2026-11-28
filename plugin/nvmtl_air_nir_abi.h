@@ -198,6 +198,14 @@
                                                  * load_stage_in_attribute does (a missing lane 0, a missing fourth 1).
                                                  * Without it, or in a kernel with buffer robustness, a [[stage_in]]
                                                  * member is refused, as before. */
+#define NVMTL_AIR_NIR_REFLECT_ONLY  (1u << 24)  /* the caller makes no pipeline of the result, only reads its reflection
+                                                 * (newFunctionWithName:, before a pipeline gives a stage-input layout):
+                                                 * a kernel's [[stage_in]] member without NVMTL_AIR_NIR_STAGE_IN reads 0,
+                                                 * so the function translates and is reflected as the translator reflects
+                                                 * it without a layout (a KernelStageInput binding per member, at the
+                                                 * buffer indices meta::stage_input_bindings gives), and the result says
+                                                 * no pipeline may be made of it (result.resource_flags
+                                                 * NVMTL_AIR_NIR_RES_NO_PIPELINE). Without it such a member is refused. */
 #define NVMTL_AIR_NIR_A8_TARGETS    (1u << 22)  /* request.a8_targets names the A8Unorm colour attachments, bit per
                                                  * [[color(n)]]: Vulkan's R8 image holds Metal's alpha in its red lane, and
                                                  * a fragment's 32-bit float4 output to one stores its alpha in all four
@@ -413,6 +421,8 @@ struct nvmtl_air_nir_result {
 #define NVMTL_AIR_NIR_RES_DESCRIPTORS (1u << 1) /* storage-buffer descriptors (descriptor_mask) */
 #define NVMTL_AIR_NIR_RES_KEPT_SELF (1u << 2)   /* since version 10: descriptor_mask (0 included) is the frontend's own
                                                  * answer (NVMTL_AIR_NIR_KEPT_SELF), every one 32-bit words, read only */
+#define NVMTL_AIR_NIR_RES_NO_PIPELINE (1u << 3) /* since version 11: made for its reflection only (NVMTL_AIR_NIR_REFLECT_ONLY
+                                                 * read a [[stage_in]] member as 0): no pipeline may be made of it */
 #define NVMTL_AIR_NIR_RESULT_V1_SIZE 288u    /* the result up to its message */
 #define NVMTL_AIR_NIR_RESULT_V2_SIZE 1128u   /* the result up to global_align */
 #define NVMTL_AIR_NIR_RESULT_V3_SIZE 1136u   /* the result up to stage */

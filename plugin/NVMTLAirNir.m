@@ -1319,7 +1319,10 @@ static NSDictionary *nvmtl_air_nir_function_reflection(NVMTLFunction *f, NSStrin
     if (kernel) { local[0] = 64; }
     struct nvmtl_air_nir_result res;
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    const int st = nvmtl_air_nir_translate(f, nil, flags | NVMTL_AIR_NIR_REFLECT, local, nil, nil, NULL, NULL, 0, &res);
+    // round 13: for its reflection only (NVMTL_AIR_NIR_REFLECT_ONLY, not in the keys): a kernel's [[stage_in]] members, whose
+    // layout only a pipeline gives, read 0 and the result is not kept as the kernel's NIR (NVMTL_AIR_NIR_RES_NO_PIPELINE)
+    const int st = nvmtl_air_nir_translate(f, nil, flags | NVMTL_AIR_NIR_REFLECT | (g_air_nir_v11 ? NVMTL_AIR_NIR_REFLECT_ONLY : 0),
+                                           local, nil, nil, NULL, NULL, 0, &res);
     if (warm && tail && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 >= nvmtl_fcwarm_record_ns())
         nvmtl_nirwarm_record(ad, @"nrf1", tail);
     NSString *kpath = nil, *kmemo = nil;
@@ -1335,7 +1338,7 @@ static NSDictionary *nvmtl_air_nir_function_reflection(NVMTLFunction *f, NSStrin
                                                 options:0 error:NULL];
             if (![d isKindOfClass:[NSDictionary class]] || !d.count) { d = nil; no = @"its reflection does not parse"; }
         }
-        if (kernel && res.nir) {
+        if (kernel && res.nir && !(res.resource_flags & NVMTL_AIR_NIR_RES_NO_PIPELINE)) {
             void *data = NULL; size_t n = 0;
             if (!pnvk_air_nir_serialize(res.nir, &data, &n) && data && n) nvmtl_air_nir_store(kpath, kmemo, NVMTL_AIR_NIR_OK, &res, data, n);
             free(data);

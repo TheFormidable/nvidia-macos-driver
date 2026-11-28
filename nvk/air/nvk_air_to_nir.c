@@ -490,6 +490,7 @@ struct air_tr {
    uint32_t a8_targets;         /* round 13: the A8Unorm colour attachments (NVMTL_AIR_NIR_A8_TARGETS) */
    /* round 13: a kernel's stage-input layout (NVMTL_AIR_NIR_STAGE_IN), as the translator's wrapper parses it */
    bool si_given, si_bad;
+   bool si_zero;                /* a [[stage_in]] member read as 0 for the reflection only (NVMTL_AIR_NIR_REFLECT_ONLY) */
    unsigned si_na, si_nl;
    struct { uint32_t attribute, buffer, offset, format; } si_attr[16];
    struct { uint32_t buffer, stride, step, rate; } si_layout[31];
@@ -3157,11 +3158,16 @@ static void
 air_bind_kernel_stage_in(struct air_tr *t, const struct air_arg *a)
 {
    nir_builder *b = &t->top;
-   if (!(t->req->flags & NVMTL_AIR_NIR_UNCHECKED))
+   /* the reflection only, without a layout (newFunctionWithName: makes the function before any pipeline gives one): the
+    * member reads 0 and no pipeline is made of the result, which is reflected as the translator reflects the function
+    * without a layout (air_rf_stage_input) */
+   const bool zero = (t->req->flags & NVMTL_AIR_NIR_REFLECT_ONLY) && !(t->req->flags & NVMTL_AIR_NIR_STAGE_IN);
+   if (!zero && !(t->req->flags & NVMTL_AIR_NIR_UNCHECKED))
       unsupported(t, "a [[stage_in]] member of a kernel with buffer robustness (the translator's module keeps its buffer a "
                      "storage-buffer descriptor)");
-   air_si_parse(t);
-   if (!t->si_given)
+   if (!zero)
+      air_si_parse(t);
+   if (!zero && !t->si_given)
       unsupported(t, "the kernel argument kind air.stage_in (the request gives no stage-input layout the translator takes)");
    LLVMTypeRef lty = L.LLVMTypeOf(a->param);
    const struct air_type ty = air_type_of(t, lty);
@@ -3171,6 +3177,11 @@ air_bind_kernel_stage_in(struct air_tr *t, const struct air_arg *a)
                   a->arg_name ? a->arg_name : "?");
    if (air_is_aggregate(lty) || ty.is_pointer || ty.components > 4 || ty.bits != 32)
       unsupported(t, "the [[stage_in]] member %s of type %s", a->arg_name ? a->arg_name : "?", a->type_name ? a->type_name : "?");
+   if (zero) {
+      t->si_zero = true;
+      air_set(t, a->param, nir_imm_zero(b, ty.components, ty.bits), AIR_VALUE, 0);
+      return;
+   }
    if (!present) {
       air_set(t, a->param, nir_imm_zero(b, ty.components, ty.bits), AIR_VALUE, 0);
       return;
@@ -10041,6 +10052,55 @@ air_reflect(struct air_tr *t, LLVMValueRef args_node)
       t->rf_why = "the entry's parameters were not read before the passes";
       return;
    }
+   /* round 13, meta::stage_input_bindings: a kernel's [[stage_in]] members, by parameter index, each take the first
+    * buffer index no buffer argument's slot (KernRole::buffer_table_slot) and no earlier member takes */
+   uint32_t si_param[64], si_index[64], taken[128];
+   unsigned nsi = 0, ntaken = 0;
+   if (kernel) {
+      for (unsigned i = 0; i < n; i++) {
+         struct air_rf_node x = air_rf_node(t, nodes[i]);
+         uint32_t idx, slot;
+         const char *first;
+         const char *role = air_rf_arg_role(t, &x, &idx, &slot, &first);
+         if (!role)
+            continue;
+         if (!strcmp(role, "buffer") || !strcmp(role, "indirect_buffer")) {
+            if (ntaken >= ARRAY_SIZE(taken)) {
+               t->rf_why = "more than 128 buffer arguments beside [[stage_in]] members";
+               return;
+            }
+            taken[ntaken++] = slot;
+         } else if (!strcmp(role, "stage_in")) {
+            if (nsi >= ARRAY_SIZE(si_param)) {
+               t->rf_why = "more than 64 [[stage_in]] members";
+               return;
+            }
+            unsigned at = nsi++;
+            while (at > 0 && si_param[at - 1] > idx) {
+               si_param[at] = si_param[at - 1];
+               at--;
+            }
+            si_param[at] = idx;
+         }
+      }
+      uint32_t next = 0;
+      for (unsigned k = 0; k < nsi; k++) {
+         for (bool busy = true; busy;) {
+            busy = false;
+            for (unsigned q = 0; q < ntaken && !busy; q++)
+               busy = taken[q] == next;
+            if (busy)
+               next++;
+         }
+         si_index[k] = next;
+         if (ntaken < ARRAY_SIZE(taken))
+            taken[ntaken++] = next;
+         else {
+            t->rf_why = "more than 128 buffer arguments beside [[stage_in]] members";
+            return;
+         }
+      }
+   }
    for (unsigned i = 0; i < n; i++) {
       struct air_rf_node x = air_rf_node(t, nodes[i]);
       uint32_t idx, slot;
@@ -10049,6 +10109,26 @@ air_reflect(struct air_tr *t, LLVMValueRef args_node)
       if (!role)
          continue;
       LLVMValueRef param = idx < L.LLVMCountParams(t->function) ? L.LLVMGetParam(t->function, idx) : NULL;
+      if (kernel && !strcmp(role, "stage_in")) {
+         /* reflect::from_kernel's KernRole::StageInput binding: its stage_input_bindings index, a storage-buffer
+          * descriptor there, read only, unbounded, the member's location and type name */
+         uint32_t m = 0;
+         for (unsigned k = 0; k < nsi; k++)
+            if (si_param[k] == idx)
+               m = si_index[k];
+         ralloc_asprintf_append(&s->b, "%s{\"kind\":\"KernelStageInput\",\"metal_index\":%u,\"descriptor\":", s->bindings++ ? "," : "", m);
+         if (m < 32) {
+            ralloc_asprintf_append(&s->b, "{\"set\":0,\"binding\":%u,\"count\":1}", m);
+            s->occupied[m] = 1;
+         } else
+            ralloc_strcat(&s->b, "null");
+         ralloc_asprintf_append(&s->b, ",\"param_index\":%u,\"stage_input_location\":%u,\"address_space\":null,"
+                                "\"declared_size\":null,\"extent\":\"Unbounded\",\"footprint\":null,\"type_layout\":null,"
+                                "\"type_name\":", idx, slot);
+         air_rf_jstr(&s->b, air_rf_string_after(&x, "air.arg_type_name"));
+         ralloc_strcat(&s->b, ",\"texture_shape\":null,\"embedded_source\":null,\"access\":\"ReadOnly\",\"static_sampler\":null}");
+         continue;
+      }
       if (!strcmp(role, "buffer") || (!strcmp(role, "indirect_buffer") && (t->req->flags & NVMTL_AIR_NIR_ARGBUF))) {
          air_rf_buffer(t, s, &x, idx, slot, kernel, param);
       } else if (!strcmp(role, "texture")) {
@@ -10872,7 +10952,8 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
       res->color_inputs = t->color_inputs;
       res->resource_flags = (t->heap_textures ? NVMTL_AIR_NIR_RES_HEAP : 0) |
                             (t->desc_mask ? NVMTL_AIR_NIR_RES_DESCRIPTORS : 0) |
-                            (t->kept_self ? NVMTL_AIR_NIR_RES_KEPT_SELF : 0);
+                            (t->kept_self ? NVMTL_AIR_NIR_RES_KEPT_SELF : 0) |
+                            (t->si_zero ? NVMTL_AIR_NIR_RES_NO_PIPELINE : 0);
    }
    if (res->size >= offsetof(struct nvmtl_air_nir_result, descriptor_wanted) + sizeof res->descriptor_wanted) {
       res->descriptor_mask = t->out ? t->desc_mask : 0;
