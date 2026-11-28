@@ -1585,6 +1585,23 @@ NSData *nvmtl_function_spirv(NVMTLFunction *f, const char *why)
             NSError *se = nil;
             spv = nvmtl_stage_in_spirv(f, f->_stageInWords, &se);
             e = se.localizedDescription;
+        } else if (f->_linkedAir) {      // round 13: a linked function's, as nvmtl_link_stage translated it
+            NSArray *keys = [(f->_fc ?: @{}).allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+                return a.integerValue < b.integerValue ? NSOrderedAscending : a.integerValue > b.integerValue ? NSOrderedDescending : NSOrderedSame; }];
+            const NSUInteger n = keys.count;
+            uint32_t *idx = calloc(n ? n : 1, sizeof *idx), *sz = calloc(n ? n : 1, sizeof *sz);
+            uint8_t (*bytes)[16] = calloc(n ? n : 1, 16); const uint8_t **pay = calloc(n ? n : 1, sizeof *pay);
+            BOOL ok = idx && sz && bytes && pay;
+            for (NSUInteger k = 0; ok && k < n; k++) {
+                NSArray *a = f->_fc[keys[k]];
+                if (![a isKindOfClass:[NSArray class]] || !a.count || a.count > 16) { ok = NO; break; }
+                idx[k] = (uint32_t)[keys[k] integerValue]; sz[k] = (uint32_t)a.count;
+                for (NSUInteger j = 0; j < a.count; j++) bytes[k][j] = (uint8_t)[a[j] unsignedCharValue];
+                pay[k] = bytes[k];
+            }
+            if (ok) spv = nvmtl_translate_link_cached(f->_air, f->_stage, idx, sz, pay, n, &e);
+            else e = @"a constant of the link cannot be carried";
+            free(idx); free(sz); free(bytes); free(pay);
         } else if (f->_fc.count) {
             NSArray *keys = [f->_fc.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
                 return a.integerValue < b.integerValue ? NSOrderedAscending : a.integerValue > b.integerValue ? NSOrderedDescending : NSOrderedSame; }];

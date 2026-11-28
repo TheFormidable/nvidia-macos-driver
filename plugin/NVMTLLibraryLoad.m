@@ -3478,6 +3478,18 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
             return mf;
         }
     }
+    NVMTLFunction *nf = [NVMTLFunction new];
+    nf->_fname = fn->_fname; nf->_stage = fn->_stage; nf->_air = linked; nf->_fc = [fc copy];
+    nf->_lib = fn->_lib; nf->_fcv = fn->_fcv; nf->_specName = fn->_specName; nf->_linkedAir = YES;
+    // round 13: with the AIR-to-NIR road on, the linked function is made as newFunctionWithName: makes one
+    // (nvmtl_air_nir_lazy): the frontend's reflection of the linked text, its SPIR-V made the first time something needs it
+    // (nvmtl_function_spirv, through nvmtl_translate_link_cached with these constants). One the frontend does not reflect
+    // is translated here, as before. A dump (NVMTL_LINK_DUMP) translates it here too.
+    if (!dumpDir && nvmtl_air_nir_lazy(nf)) {
+        free(idx); free(sz); free(bytes); free(pay);
+        nvlog("link: \"%s\" linked %lu -> %lu B AIR, %zu constant(s); its SPIR-V made when something needs it", fn->_fname.UTF8String,
+              (unsigned long)fn->_air.length, (unsigned long)linked.length, k2);
+    } else {
     NSString *te = nil;
     NSData *spv = nvmtl_translate_link_cached(linked, fn->_stage, idx, sz, pay, k2, &te);
     free(idx); free(sz); free(bytes); free(pay);
@@ -3493,9 +3505,9 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
         [spv writeToFile:[dumpDir stringByAppendingFormat:@"/%@.spv", fn->_fname] atomically:YES];
     nvlog("link: \"%s\" linked %lu -> %lu B AIR, %zu constant(s) -> %lu B SPIR-V", fn->_fname.UTF8String,
           (unsigned long)fn->_air.length, (unsigned long)linked.length, k2, (unsigned long)spv.length);
-    NVMTLFunction *nf = [NVMTLFunction new];
-    nf->_spirv = spv; nf->_fname = fn->_fname; nf->_stage = fn->_stage; nf->_air = linked; nf->_fc = [fc copy];
-    nf->_lib = fn->_lib; nf->_fcv = fn->_fcv; nf->_specName = fn->_specName;
+    nf->_spirv = spv;
+    nvmtl_air_nir_refl_check(nf);   // NVMTL_AIR_NIR_REFL_CHECK=1: the frontend's reflection of the linked text against the translator's
+    }
     // THE HANDLE API IS PIPELINE-LEVEL, NOT TABLE-LEVEL. functionHandleWithFunction: must
     //    answer for ANY function in the descriptor's linkedFunctions, whether or not the entry's own AIR
     //    reads a visible function table. MEASURED: `rgs_reference_wavefront_trace` never appears in a

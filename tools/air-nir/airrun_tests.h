@@ -51,6 +51,9 @@ struct test {
    bool (*expect)(struct run *, const struct nvmtl_air_nir_result *);
    /* round 13: the compute pipeline's stage-input layout (plugin_run.m; 1: stage_in_k's) */
    unsigned stage_in;
+   /* round 13: the compute descriptor's linked function: function linked_fn of AIRDIR/<linked_air>.metallib
+    * (plugin_run.m; PLUGIN_ONLY) */
+   const char *linked_air, *linked_fn;
 };
 
 static uint32_t rng_state;
@@ -1684,6 +1687,32 @@ fc_gate_check(struct run *r)
    float *want = calloc(n, 4);
    for (unsigned i = 0; i < n; i++)
       want[i] = use_b ? b[i] * 2.0f + (float)mode : (float)i + (float)(p ? mode : 100u);
+   static const float tol[1] = { 1e-5f };
+   bool ok = check_f32(r, "out", S(r, 0), want, n, 1, tol, tol);
+   free(want);
+   return ok;
+}
+
+/* --- vis_k (round 13) ----------------------------------------------------------------------------------------- */
+
+static void
+vis_k_setup(struct run *r)
+{
+   unsigned n = r->threads;
+   slot(r, 0, n * 4);
+   float *in = slot(r, 1, n * 4);
+   for (unsigned i = 0; i < n; i++)
+      in[i] = rndf(-8, 8);
+}
+
+static bool
+vis_k_check(struct run *r)
+{
+   unsigned n = r->threads;
+   const float *in = S(r, 1);
+   float *want = calloc(n, 4);
+   for (unsigned i = 0; i < n; i++)
+      want[i] = (in[i] * 3.0f + (float)(i & 7u) - 0.5f) + 0.25f;
    static const float tol[1] = { 1e-5f };
    bool ok = check_f32(r, "out", S(r, 0), want, n, 1, tol, tol);
    free(want);
@@ -3850,6 +3879,8 @@ static const struct test tests[] = {
      fc_gate_check },
    { "fc_gate_none", "fc_gate", "fc_gate", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, fc_gate_setup,
      fc_gate_check },
+   { "vis_k", NULL, "vis_k", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, vis_k_setup, vis_k_check,
+     .linked_air = "vis_k_fx", .linked_fn = "visk_fx" },
    { "tex_read", NULL, "tex_read", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, 0, NULL, tex_read_setup, tex_read_check },
    { "tex_write", NULL, "tex_write", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, 0, NULL, tex_write_setup, tex_write_check },
    { "tex_array3d", NULL, "tex_array3d", { 8, 8, 1 }, { 1, 1, 4 }, { 0 }, 0, NULL, tex_array3d_setup, tex_array3d_check },

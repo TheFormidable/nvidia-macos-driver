@@ -578,6 +578,22 @@ spirv_made(id fn)
       return "the plugin's function has no _spirvLazy";
    return *((const BOOL *)(__bridge void *)fn + ivar_getOffset(lazy)) ? NULL : "its SPIR-V was made: the translator ran for it";
 }
+/* the function a render pipeline's stage was made from: fn, or for fn deferred to its pipeline's link (_needsLink, no
+ * SPIR-V of its own) the pipeline's linked function in ivar (round 13) */
+static id
+stage_made(id ps, id fn, const char *ivar)
+{
+   if (!ps || !fn)
+      return fn;
+   Ivar nl = class_getInstanceVariable(object_getClass(fn), "_needsLink");
+   Ivar sp = class_getInstanceVariable(object_getClass(fn), "_spirv");
+   Ivar li = class_getInstanceVariable(object_getClass(ps), ivar);
+   if (!nl || !sp || !li || !*((const BOOL *)(__bridge void *)fn + ivar_getOffset(nl)))
+      return fn;
+   NSData *own = object_getIvar(fn, sp);
+   id linked = object_getIvar(ps, li);
+   return own.length || !linked ? fn : linked;
+}
 static bool
 no_spirv_all(void)
 {
@@ -645,6 +661,24 @@ run_test(const struct test *t)
       ps = [dev newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:NULL error:&e];
       [cd release];
       ps_ms = ms_since(t0);
+   } else if (fn && t->linked_air) {
+      /* round 13: vis_k's linked visible function (the compute descriptor's linkedFunctions) */
+      snprintf(path, sizeof path, "%s/%s.metallib", air_dir, t->linked_air);
+      id<MTLLibrary> llib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&e];
+      id<MTLFunction> lfn = [llib newFunctionWithName:@(t->linked_fn)];
+      if (lfn) {
+         t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+         MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+         cd.computeFunction = fn;
+         MTLLinkedFunctions *lf = [MTLLinkedFunctions linkedFunctions];
+         lf.functions = @[ lfn ];
+         cd.linkedFunctions = lf;
+         ps = [dev newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:NULL error:&e];
+         [cd release];
+         ps_ms = ms_since(t0);
+      } else
+         printf("%-16s note     no linked function %s in %s\n", name, t->linked_fn, path);
+      [lfn release]; [llib release];
    } else if (fn) {
       t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
       ps = [dev newComputePipelineStateWithFunction:fn error:&e];
@@ -660,7 +694,10 @@ run_test(const struct test *t)
       [ps release]; [fn release]; [lib release];
       return ok ? PASS : FAIL;
    }
-   if (ps && (t->flags & MUST_ROAD) && road != 1 && !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0"))) {
+   /* with NVMTL_COMPUTE_ROBUST=1 a kernel made with a stage-input layout keeps the SPIR-V road: the frontend refuses it
+    * (the translator's module keeps the layout's buffers storage-buffer descriptors then) */
+   if (ps && (t->flags & MUST_ROAD) && road != 1 && !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0")) &&
+       !(t->stage_in && getenv("NVMTL_COMPUTE_ROBUST") && !strcmp(getenv("NVMTL_COMPUTE_ROBUST"), "1"))) {
       printf("%-16s FAIL     took the SPIR-V road, which it must not with the road on (not dispatched)\n", name);
       fprintf(tsv, "%s\t%s\tFAIL\t%.3f\t%.3f\t%.3f\t\t\t0\ttook the SPIR-V road\n", name, road_name, lib_ms, fn_ms, ps_ms);
       [ps release]; [fn release]; [lib release];
@@ -671,8 +708,11 @@ run_test(const struct test *t)
     * module which buffers it keeps (the descriptor retry; the frontend decides few of them itself) */
    if (((t->flags & NO_SPIRV) || (no_spirv_all() && road == 1)) && !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0")) &&
        !(getenv("NVMTL_COMPUTE_ROBUST") && !strcmp(getenv("NVMTL_COMPUTE_ROBUST"), "1") && !no_spirv_all())) {
-      Ivar lazy = fn ? class_getInstanceVariable(object_getClass(fn), "_spirvLazy") : NULL;
-      const bool none = lazy && *((const BOOL *)(__bridge void *)fn + ivar_getOffset(lazy));
+      /* a kernel that calls visible functions: the pipeline's linked function (its _function), the descriptor's own
+       * one deferred to the link and never translated */
+      id cfn = ps ? stage_made(ps, fn, "_function") : fn;
+      Ivar lazy = cfn ? class_getInstanceVariable(object_getClass(cfn), "_spirvLazy") : NULL;
+      const bool none = lazy && *((const BOOL *)(__bridge void *)cfn + ivar_getOffset(lazy));
       if (!ps || !none) {
          printf("%-16s FAIL     %s (not dispatched)\n", name, !ps ? "no pipeline" :
                 lazy ? "its SPIR-V was made: the translator ran for it" : "the plugin's function has no _spirvLazy");
@@ -1168,9 +1208,12 @@ run_render_test(const struct rtest *t)
    [d release];
    const int road = ps && rroad_ivar ? *((const uint8_t *)(__bridge void *)ps + ivar_getOffset(rroad_ivar)) : ps ? 0 : -1;
    const char *road_name = road == 1 ? "nir" : road == 0 ? "spirv" : "none";
-   if (ps && road == 1 && no_spirv_all() && (spirv_made(vf) || spirv_made(ff))) {
-      printf("%-16s FAIL     on the road, but %s (%s; PLUGIN_RUN_NO_SPIRV=1, not drawn)\n", name, spirv_made(vf) ? spirv_made(vf) : spirv_made(ff),
-             spirv_made(vf) ? "its vertex function" : "its fragment function");
+   /* a stage that calls visible functions is the pipeline's linked function (its _linkedVert, _linkedFrag), the
+    * descriptor's own one deferred to the link and never translated (_needsLink, no SPIR-V) */
+   id cvf = ps ? stage_made(ps, vf, "_linkedVert") : vf, cff = ps ? stage_made(ps, ff, "_linkedFrag") : ff;
+   if (ps && road == 1 && no_spirv_all() && (spirv_made(cvf) || spirv_made(cff))) {
+      printf("%-16s FAIL     on the road, but %s (%s; PLUGIN_RUN_NO_SPIRV=1, not drawn)\n", name, spirv_made(cvf) ? spirv_made(cvf) : spirv_made(cff),
+             spirv_made(cvf) ? "its vertex function" : "its fragment function");
       fprintf(rtsv, "%s\tnir\tFAIL\t%.3f\t%.3f\t\t\t0\tthe translator ran\t%s\n", name, fn_ms, ps_ms, t->tolerance);
       [ps release]; [vf release]; [ff release]; [lib release];
       return FAIL;

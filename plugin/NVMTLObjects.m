@@ -3483,6 +3483,17 @@ static void nvmtl_air_dump(NSString *name, NSString *air)
         NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = nil; f->_fname = name; f->_stage = (_stages[name] ?: @"");
         f->_air = _airs[name]; f->_lib = self; f->_needsLink = YES; return f;
     }
+    // Round 13: a function that names visible functions or a function table is deferred to its pipeline's link at once, as
+    // newFunctionWithName:constantValues: defers it (NVMTL_EAGER_LINK_PROBE=1: translate first): neither the frontend nor
+    // the translator can make it before the link (the translator's attempt failed and deferred it the same way), and the
+    // linked function is made without the translator when the frontend takes it (nvmtl_link_stage)
+    static int eagerProbe = -1;
+    if (eagerProbe < 0) { const char *ep = getenv("NVMTL_EAGER_LINK_PROBE"); eagerProbe = ep && ep[0] == '1'; }
+    if (spv && !eagerProbe && _airs[name] && nvmtl_needs_visible_link(_airs[name], nil)) {
+        nvlog("library: \"%s\" calls a visible function (by reference or table) - DEFERRED to pipeline creation", name.UTF8String);
+        NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = nil; f->_fname = name; f->_stage = (_stages[name] ?: @"");
+        f->_air = _airs[name]; f->_lib = self; f->_needsLink = YES; return f;
+    }
     // Phase 4 (NVMTLAirNir.m): a function the AIR-to-NIR frontend translates and reflects is made without the translator;
     // its SPIR-V is made the first time something needs it
     if (spv) {
