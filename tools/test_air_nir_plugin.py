@@ -87,11 +87,12 @@ def reasons(s):
 def cache_key(s):
     an = strip_comments(s["plugin/NVMTLAirNir.m"])
     sh = body(an, 'static int nvmtl_air_nir_shader_with(')
-    ky = body(an, 'static void nvmtl_air_nir_key(')
+    # round 13: the key and its JSON are made in nvmtl_air_nir_key_t (the warm-up records the JSON)
+    ky = body(an, 'static void nvmtl_air_nir_key_t(')
     # round 9: the descriptor buffers the frontend is asked with (NVMTL_AIR_NIR_DESCRIPTORS) key the entry too
     keys = all(f'@"{k}"' in ky for k in ("abi", "entry", "constants", "threadgroup", "size", "flags", "ids", "samplers", "descriptors"))
     path = ('nvmtl_spvcache_path_air(ad, tail, @"nir1")' in ky and 'nvmtl_air_state(f->_air)' in ky and
-            'nvmtl_air_nir_key(f, tgLen, flags, local, varyings, stageKey, samplers, descriptors, path, memoKey);' in sh)
+            'nvmtl_air_nir_key_t(f, tgLen, flags, local, varyings, stageKey, samplers, descriptors, path, memoKey, &tail);' in sh)
     ids = 'nvmtl_air_nir_image_uuid((const void *)pnvk_air_to_nir' in an and 'st.st_mtimespec' in an
     stored = re.search(r'if \(st == NVMTL_AIR_NIR_UNSUPPORTED \|\| st == NVMTL_AIR_NIR_BAD_AIR\) nvmtl_air_nir_store\(', sh) is not None
     return keys and path and ids and stored
@@ -152,10 +153,10 @@ def render_fallback(s):
     return 0 <= mv < ask < make < note < ret < link < spv and 'if (onNir) {' in m[note:ret]
 
 RENDER_REFUSALS = ('if (noFrag || !ff)', 'if (vf->_spirvOnly || ff->_spirvOnly)', 'if (getenv("NVMTL_BDA_PROBE_FILE"))',
-                   'if (a8mask)', 'if (amplified)', 'if (tess && !g_air_nir_v8)',
+                   'if (a8mask && !g_air_nir_v11)', 'if (amplified)', 'if (tess && !g_air_nir_v8)',
                    'if (nvmtl_gl_uniform_index(vf) < 32 || nvmtl_gl_uniform_index(ff) < 32)',
                    'if (!ff->_spirvLazy && nvmtl_spirv_fetch_mask(ff->_spirv.bytes, ff->_spirv.length) && !nvmtl_air_nir_fetch_ok())',
-                   'if (!ff->_spirvLazy && nvmtl_spirv_stencil_emu(ff->_spirv.bytes, ff->_spirv.length))',
+                   'if (!g_air_nir_v11 && !ff->_spirvLazy && nvmtl_spirv_stencil_emu(ff->_spirv.bytes, ff->_spirv.length))',
                    'if (samplePayload && samplePayload != [NSNull null])', 'nvmtl_app_profile_edit_module(g_app_profile')
 def render_rewrites(s):
     an = strip_comments(s["plugin/NVMTLAirNir.m"])
@@ -205,7 +206,7 @@ def render_requests(s):
     fl = body(an, 'static uint32_t nvmtl_air_nir_flags(uint32_t extra, BOOL render)')
     rp = body(an, 'int nvmtl_air_nir_render_pipeline(')
     sh = body(an, 'static int nvmtl_air_nir_shader(')
-    ky = body(an, 'static void nvmtl_air_nir_key(')
+    ky = body(an, 'static void nvmtl_air_nir_key_t(')   # round 13: the key is made there
     return ('(g_compute_unchecked && !render ? NVMTL_AIR_NIR_UNCHECKED : 0)' in fl and '(render ? NVMTL_AIR_NIR_VARYINGS : 0)' in fl
             and rp.count('NVMTL_AIR_NIR_ALIGN4') == 2 and 'nvmtl_air_nir_flags(extra, varyings != nil)' in sh
             and 'k[@"varyings"] = varyings;' in ky and '@"vertex_descriptor": vdesc' in rp and '@{ @"stage": @"fragment" }' in rp)
@@ -342,7 +343,7 @@ CHECKS = [
     ("newRenderPipelineState asks the road first, after the multiview variants, and goes on to the SPIR-V road unchanged", render_fallback,
      ("plugin/NVMTLDevice.m", '          return ps;\n      }\n', '      }\n')),
     ("every pipeline whose stages the SPIR-V road rewrites stays on it (A8, multiview, tessellation, GL, fetch, stencil, ...)",
-     render_rewrites, ("plugin/NVMTLAirNir.m", '    if (a8mask) {', '    if (0) {')),
+     render_rewrites, ("plugin/NVMTLAirNir.m", '    if (a8mask && !g_air_nir_v11) {', '    if (0) {')),
     ("a post-tessellation pipeline takes the road with a version-8 NVK: the SPIR-V road's modes, control and vertex stages "
      "from what the frontend's evaluation stage reads, its description made as the SPIR-V road's", tess_road,
      ("plugin/NVMTLAirNir.m", '@(td->partition == 2 ? 3u : td->partition == 3 ? 2u : 1u)', '@(td->partition == 2 ? 2u : td->partition == 3 ? 3u : 1u)')),
