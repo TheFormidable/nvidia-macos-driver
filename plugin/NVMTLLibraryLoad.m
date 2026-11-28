@@ -2992,15 +2992,11 @@ static NSString *nvmtl_stage_in_words(MTLStageInputOutputDescriptor *sd, NSMutab
     return nil;
 }
 
-NVMTLFunction *nvmtl_kernel_with_stage_in(NVMTLFunction *fn, MTLStageInputOutputDescriptor *sd, NSError **err)
+static int nvmtl_air_nir_on(void);
+static int nvmtl_air_nir_stage_in_ok(void);   // NVMTLAirNir.m: the NVK reads version 11
+// The SPIR-V of fn translated with a stage-input layout (the translator's nvmtl_translate_set_kernel_stage_in), memoized
+static NSData *nvmtl_stage_in_spirv(NVMTLFunction *fn, NSData *words, NSError **err)
 {
-    if (err) *err = nil;
-    if (!sd || !fn || getenv("NVMTL_NO_KERNEL_STAGE_IN")) return fn;
-    if (!fn->_air.length || fn->_needsLink) return fn;     // linked kernels were translated by the linker; not carried here
-    NSMutableData *words = [NSMutableData new];
-    NSString *bad = nvmtl_stage_in_words(sd, words);
-    if (bad) { if (err) *err = nvmtl_stagein_err([NSString stringWithFormat:@"compute stage-in: %@", bad]); return nil; }
-    if (!words.length) return fn;
     if (!nvmtl_xlate_ready() || !xlate_stagein) {
         if (err) *err = nvmtl_stagein_err(@"compute stage-in: this translator has no nvmtl_translate_set_kernel_stage_in - rebuild nvmtl_translate");
         return nil;
@@ -3026,10 +3022,30 @@ NVMTLFunction *nvmtl_kernel_with_stage_in(NVMTLFunction *fn, MTLStageInputOutput
         @synchronized (memo) { memo[key] = spirv; }
         nvlog("compute stage-in: \"%s\" translated with %lu word(s) of layout -> %lu B", fn->_fname.UTF8String, (unsigned long)(words.length / 4), (unsigned long)spirv.length);
     }
+    return spirv;
+}
+
+NVMTLFunction *nvmtl_kernel_with_stage_in(NVMTLFunction *fn, MTLStageInputOutputDescriptor *sd, NSError **err)
+{
+    if (err) *err = nil;
+    if (!sd || !fn || getenv("NVMTL_NO_KERNEL_STAGE_IN")) return fn;
+    if (!fn->_air.length || fn->_needsLink) return fn;     // linked kernels were translated by the linker; not carried here
+    NSMutableData *words = [NSMutableData new];
+    NSString *bad = nvmtl_stage_in_words(sd, words);
+    if (bad) { if (err) *err = nvmtl_stagein_err([NSString stringWithFormat:@"compute stage-in: %@", bad]); return nil; }
+    if (!words.length) return fn;
     NVMTLFunction *sf = [NVMTLFunction new];
-    sf->_spirv = spirv; sf->_fname = fn->_fname; sf->_stage = fn->_stage; sf->_air = fn->_air; sf->_fc = fn->_fc;
-    sf->_spirvOnly = YES;   // its SPIR-V reads the stage-in layout the translator was given; its AIR does not
+    sf->_fname = fn->_fname; sf->_stage = fn->_stage; sf->_air = fn->_air; sf->_fc = fn->_fc;
     sf->_lib = fn->_lib; sf->_fcv = fn->_fcv; sf->_specName = fn->_specName; sf->_needsLink = NO;
+    sf->_refl = fn->_refl; sf->_nrefl = fn->_nrefl; sf->_airNames = fn->_airNames; sf->_arguments = fn->_arguments;
+    sf->_embedded = fn->_embedded; sf->_stageInWords = [words copy];
+    // Round 13: on the road (an NVK of version 11), the frontend reads the layout itself (NVMTL_AIR_NIR_STAGE_IN) and the
+    // SPIR-V with the layout is made only when something needs it (nvmtl_function_spirv)
+    if (nvmtl_air_nir_on() && nvmtl_air_nir_stage_in_ok()) { sf->_spirvLazy = YES; return sf; }
+    NSData *spirv = nvmtl_stage_in_spirv(fn, words, err);
+    if (!spirv) return nil;
+    sf->_spirv = spirv;
+    sf->_spirvOnly = YES;   // its SPIR-V reads the stage-in layout the translator was given; its AIR does not
     return sf;
 }
 

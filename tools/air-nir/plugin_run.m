@@ -623,7 +623,29 @@ run_test(const struct test *t)
    const double fn_ms = ms_since(t0);
    id<MTLComputePipelineState> ps = nil;
    double ps_ms = 0;
-   if (fn) {
+   if (fn && t->stage_in == 1) {
+      /* round 13: stage_in_k's stage-input layout (airrun_tests.h stage_in_setup) */
+      t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+      cd.computeFunction = fn;
+      MTLStageInputOutputDescriptor *sd = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
+      const struct { unsigned a, buf, off; MTLAttributeFormat f; } at[] = {
+         { 0, 1, 0, MTLAttributeFormatFloat3 }, { 1, 1, 12, MTLAttributeFormatHalf4 }, { 2, 2, 4, MTLAttributeFormatUInt2 },
+         { 3, 3, 0, MTLAttributeFormatUChar4Normalized }, { 4, 4, 8, MTLAttributeFormatInt }, { 5, 1, 4, MTLAttributeFormatFloat2 } };
+      for (unsigned i = 0; i < 6; i++) {
+         sd.attributes[at[i].a].format = at[i].f;
+         sd.attributes[at[i].a].bufferIndex = at[i].buf;
+         sd.attributes[at[i].a].offset = at[i].off;
+      }
+      sd.layouts[1].stride = 20; sd.layouts[1].stepFunction = MTLStepFunctionThreadPositionInGridX; sd.layouts[1].stepRate = 1;
+      sd.layouts[2].stride = 16; sd.layouts[2].stepFunction = MTLStepFunctionThreadPositionInGridY; sd.layouts[2].stepRate = 2;
+      sd.layouts[3].stride = 4; sd.layouts[3].stepFunction = MTLStepFunctionConstant; sd.layouts[3].stepRate = 0;
+      sd.layouts[4].stride = 12; sd.layouts[4].stepFunction = MTLStepFunctionThreadPositionInGridX; sd.layouts[4].stepRate = 3;
+      cd.stageInputDescriptor = sd;
+      ps = [dev newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:NULL error:&e];
+      [cd release];
+      ps_ms = ms_since(t0);
+   } else if (fn) {
       t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
       ps = [dev newComputePipelineStateWithFunction:fn error:&e];
       ps_ms = ms_since(t0);

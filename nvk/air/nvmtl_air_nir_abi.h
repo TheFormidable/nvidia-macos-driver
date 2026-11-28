@@ -187,6 +187,17 @@
                                                  * NVMTL_AIR_NIR_FS_STENCIL_EMU). Without it such a function is refused, as
                                                  * before. */
 #define NVMTL_AIR_NIR_STENCIL_EMU_OFFSET 160u   /* native::stencil_export::STENCIL_EXPORT_PUSH_OFFSET */
+#define NVMTL_AIR_NIR_STAGE_IN      (1u << 23)  /* a kernel's [[stage_in]] members are read as the compute pipeline's
+                                                 * stage-input layout says (stage_in_words: the plugin's
+                                                 * nvmtl_stage_in_words, which the translator takes through
+                                                 * nvmtl_translate_set_kernel_stage_in): each member from its attribute's
+                                                 * buffer at element * stride + offset, the element 0 (step constant) or
+                                                 * the thread's grid position x or y over the step rate, its words
+                                                 * converted from the attribute's format (float, int and uint of 1 to 4,
+                                                 * half2, half4, uchar4 normalized) as the translator's
+                                                 * load_stage_in_attribute does (a missing lane 0, a missing fourth 1).
+                                                 * Without it, or in a kernel with buffer robustness, a [[stage_in]]
+                                                 * member is refused, as before. */
 #define NVMTL_AIR_NIR_A8_TARGETS    (1u << 22)  /* request.a8_targets names the A8Unorm colour attachments, bit per
                                                  * [[color(n)]]: Vulkan's R8 image holds Metal's alpha in its red lane, and
                                                  * a fragment's 32-bit float4 output to one stores its alpha in all four
@@ -307,6 +318,13 @@ struct nvmtl_air_nir_request {
    uint32_t descriptor_store_guarded;
    /* Since version 11, read only with NVMTL_AIR_NIR_A8_TARGETS (reserved before, 0) */
    uint32_t a8_targets;
+
+   /* Since version 11, read only with NVMTL_AIR_NIR_STAGE_IN and a size that reaches them: the stage-input layout, in
+    * the words nvmtl_translate_set_kernel_stage_in takes (the attribute count, then attribute, buffer, offset and
+    * MTLAttributeFormat per attribute; the layout count, then buffer, stride, MTLStepFunction and step rate per layout) */
+   uint32_t stage_in_count;
+   uint32_t reserved11;
+   const uint32_t *stage_in_words;
 };
 #define NVMTL_AIR_NIR_REQUEST_V1_SIZE 176u   /* the request without the fc_* fields */
 #define NVMTL_AIR_NIR_REQUEST_V3_SIZE 208u   /* the request without the varying_* fields */
@@ -314,6 +332,7 @@ struct nvmtl_air_nir_request {
 #define NVMTL_AIR_NIR_REQUEST_V5_SIZE 256u   /* the request without descriptor_buffers */
 #define NVMTL_AIR_NIR_REQUEST_V7_SIZE 264u   /* the request without tess_spacing */
 #define NVMTL_AIR_NIR_REQUEST_V8_SIZE 312u   /* the whole version-8 request */
+#define NVMTL_AIR_NIR_REQUEST_V11_SIZE 328u  /* the whole version-11 request */
 #define NVMTL_AIR_NIR_TESS_INPUTS   40u      /* the inputs a tessellation evaluation stage lists (nvmtl_vk.c nvt_tese) */
 
 struct nvmtl_air_nir_result {

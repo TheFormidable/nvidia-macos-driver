@@ -43,6 +43,7 @@ static int g_air_nir_v8;                           // the NVK reads version 8: p
 static int g_air_nir_v9;                           // the NVK reads version 9: null textures
 static int g_air_nir_v10;                          // the NVK reads version 10: kept buffers it is sure of, decided itself
 static int g_air_nir_v11;                          // the NVK reads version 11: stencil export emulated as the SPIR-V road's
+static int nvmtl_air_nir_stage_in_ok(void) { return nvmtl_air_nir_on() && g_air_nir_v11; }
 static NSString *g_air_nir_ids;                    // this NVK's and this LLVM's identity, in every cache key
 
 // The log of this road: the plugin's log file, never the system log (a refusal message names what the frontend does not
@@ -402,6 +403,11 @@ static int nvmtl_air_nir_translate_a8(NVMTLFunction *f, NSDictionary *tgLen, uin
     }
     if (tess) { req.tess_spacing = tess[0]; req.tess_order = tess[1]; }   /* read with NVMTL_AIR_NIR_TESS only */
     if (a8) { req.flags |= NVMTL_AIR_NIR_A8_TARGETS; req.a8_targets = a8; }
+    // round 13: a kernel's stage-input layout (nvmtl_kernel_with_stage_in)
+    if (f->_stageInWords.length >= 4 && g_air_nir_v11) {
+        req.flags |= NVMTL_AIR_NIR_STAGE_IN; req.stage_in_words = f->_stageInWords.bytes;
+        req.stage_in_count = (uint32_t)(f->_stageInWords.length / 4);
+    }
     return pnvk_air_to_nir((void *)g_dev, &req, res);
 }
 
@@ -443,6 +449,7 @@ static void nvmtl_air_nir_key_t(NVMTLFunction *f, NSDictionary *tgLen, uint32_t 
     NSMutableDictionary *k = [@{ @"abi": @8, @"entry": f->_fname ?: @"", @"constants": f->_fc ?: @{}, @"threadgroup": tgLen ?: @{},
                          @"size": @[ @(local[0]), @(local[1]), @(local[2]) ], @"flags": @(flags), @"ids": g_air_nir_ids ?: @"" } mutableCopy];
     if (varyings) { k[@"varyings"] = varyings; [k addEntriesFromDictionary:stageKey ?: @{}]; }
+    if (f->_stageInWords.length) k[@"stage_in"] = [f->_stageInWords base64EncodedStringWithOptions:0];   // round 13
     if (samplers.count) k[@"samplers"] = samplers;
     if ((flags & NVMTL_AIR_NIR_DESCRIPTORS) && descriptors) {
         NSMutableArray *b = [NSMutableArray arrayWithCapacity:32];
@@ -1601,7 +1608,11 @@ NSData *nvmtl_function_spirv(NVMTLFunction *f, const char *why)
         if (!f->_spirvLazy) return f->_spirv;
         const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         NSData *spv = nil; NSString *e = nil;
-        if (f->_fc.count) {
+        if (f->_stageInWords.length) {   // round 13: a stage-in kernel's SPIR-V reads its layout
+            NSError *se = nil;
+            spv = nvmtl_stage_in_spirv(f, f->_stageInWords, &se);
+            e = se.localizedDescription;
+        } else if (f->_fc.count) {
             NSArray *keys = [f->_fc.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
                 return a.integerValue < b.integerValue ? NSOrderedAscending : a.integerValue > b.integerValue ? NSOrderedDescending : NSOrderedSame; }];
             const NSUInteger n = keys.count;

@@ -488,6 +488,11 @@ struct air_tr {
    const char *rf_why;
    struct air_tx *tx;           /* round 13: the translator's reflection-time evaluation of the static initializers */
    uint32_t a8_targets;         /* round 13: the A8Unorm colour attachments (NVMTL_AIR_NIR_A8_TARGETS) */
+   /* round 13: a kernel's stage-input layout (NVMTL_AIR_NIR_STAGE_IN), as the translator's wrapper parses it */
+   bool si_given, si_bad;
+   unsigned si_na, si_nl;
+   struct { uint32_t attribute, buffer, offset, format; } si_attr[16];
+   struct { uint32_t buffer, stride, step, rate; } si_layout[31];
    bool tx_ok;
 };
 
@@ -3103,6 +3108,134 @@ air_descriptor_candidates(struct air_tr *t, const struct air_arg *args, unsigned
    return mask;
 }
 
+
+/* Round 13: a kernel's [[stage_in]] member read as the pipeline's stage-input layout says, as the translator's
+ * load_stage_in_attribute (passes/resources/collapse.rs) reads it with the layout nvmtl_translate_set_kernel_stage_in
+ * parsed (wrapper/src/lib.rs): the attribute of the member's location, the layout of its buffer; the element 0 (step
+ * constant) or the thread's grid position x or y (the dispatch base added) over the step rate; its words at
+ * element * stride / 4 + offset / 4 (32-bit words), converted from the format to the member's type. A layout the
+ * translator refuses, a member with no attribute, an offset or stride not a multiple of 4, a format of floats for an
+ * integer member (or the other way) are refused. */
+static void
+air_si_parse(struct air_tr *t)
+{
+   if (t->si_given || t->si_bad)
+      return;
+   if (!(t->req->flags & NVMTL_AIR_NIR_STAGE_IN) ||
+       t->req->size < offsetof(struct nvmtl_air_nir_request, stage_in_words) + sizeof t->req->stage_in_words ||
+       !t->req->stage_in_words || !t->req->stage_in_count) {
+      t->si_bad = true;
+      return;
+   }
+   const uint32_t *w = t->req->stage_in_words, n = t->req->stage_in_count;
+   uint32_t at = 0;
+#define SI_TAKE(k) (at + (k) <= n ? (at += (k), &w[at - (k)]) : NULL)
+   const uint32_t *na = SI_TAKE(1);
+   if (!na || *na > 16) { t->si_bad = true; return; }
+   for (uint32_t i = 0; i < *na; i++) {
+      const uint32_t *a = SI_TAKE(4);
+      if (!a) { t->si_bad = true; return; }
+      const uint32_t f = a[3];
+      if (!(f == 9 || f == 25 || f == 27 || (f >= 28 && f <= 39))) { t->si_bad = true; return; }
+      t->si_attr[i].attribute = a[0]; t->si_attr[i].buffer = a[1]; t->si_attr[i].offset = a[2]; t->si_attr[i].format = f;
+   }
+   t->si_na = *na;
+   const uint32_t *nl = SI_TAKE(1);
+   if (!nl || *nl > 31) { t->si_bad = true; return; }
+   for (uint32_t i = 0; i < *nl; i++) {
+      const uint32_t *l = SI_TAKE(4);
+      if (!l || (l[2] != 0 && l[2] != 5 && l[2] != 6)) { t->si_bad = true; return; }
+      t->si_layout[i].buffer = l[0]; t->si_layout[i].stride = l[1]; t->si_layout[i].step = l[2];
+      t->si_layout[i].rate = l[3] ? l[3] : 1;
+   }
+   t->si_nl = *nl;
+#undef SI_TAKE
+   t->si_given = true;
+}
+
+static void
+air_bind_kernel_stage_in(struct air_tr *t, const struct air_arg *a)
+{
+   nir_builder *b = &t->top;
+   if (!(t->req->flags & NVMTL_AIR_NIR_UNCHECKED))
+      unsupported(t, "a [[stage_in]] member of a kernel with buffer robustness (the translator's module keeps its buffer a "
+                     "storage-buffer descriptor)");
+   air_si_parse(t);
+   if (!t->si_given)
+      unsupported(t, "the kernel argument kind air.stage_in (the request gives no stage-input layout the translator takes)");
+   LLVMTypeRef lty = L.LLVMTypeOf(a->param);
+   const struct air_type ty = air_type_of(t, lty);
+   const int present = air_fc_arg_present(t, a);
+   if (present < 0)
+      unsupported(t, "the [[stage_in]] member %s exists only under a function constant the request does not give",
+                  a->arg_name ? a->arg_name : "?");
+   if (air_is_aggregate(lty) || ty.is_pointer || ty.components > 4 || ty.bits != 32)
+      unsupported(t, "the [[stage_in]] member %s of type %s", a->arg_name ? a->arg_name : "?", a->type_name ? a->type_name : "?");
+   if (!present) {
+      air_set(t, a->param, nir_imm_zero(b, ty.components, ty.bits), AIR_VALUE, 0);
+      return;
+   }
+   int ai = -1, li = -1;
+   for (unsigned i = 0; i < t->si_na && ai < 0; i++)
+      if (t->si_attr[i].attribute == a->location)
+         ai = (int)i;
+   for (unsigned i = 0; ai >= 0 && i < t->si_nl && li < 0; i++)
+      if (t->si_layout[i].buffer == t->si_attr[ai].buffer)
+         li = (int)i;
+   if (ai < 0 || li < 0)
+      unsupported(t, "the [[stage_in]] member at attribute %llu has no attribute and layout in the stage-input layout",
+                  (unsigned long long)a->location);
+   const uint32_t off = t->si_attr[ai].offset, stride = t->si_layout[li].stride, fmt = t->si_attr[ai].format;
+   if (off % 4 || stride % 4 || !stride)
+      unsupported(t, "kernel stage_in attribute %llu at offset %u with stride %u: only 4-byte aligned layouts are supported",
+                  (unsigned long long)a->location, off, stride);
+   if (t->si_attr[ai].buffer >= NVMTL_AIR_NIR_MAX_BUFFERS)
+      unsupported(t, "kernel stage_in attribute %llu reads buffer %u", (unsigned long long)a->location, t->si_attr[ai].buffer);
+   const bool int_class = fmt >= 32 && fmt <= 39, signed_fmt = fmt >= 32 && fmt <= 35;
+   if (int_class == ty.is_float)
+      unsupported(t, "kernel stage_in attribute %llu is format %u but the shader takes %s", (unsigned long long)a->location, fmt,
+                  ty.is_float ? "floats" : "integers");
+   nir_def *element;
+   if (t->si_layout[li].step == 0) {
+      element = nir_imm_int(b, 0);
+   } else {
+      nir_def *gid = air_builtin(t, "air.thread_position_in_grid");
+      element = nir_channel(b, gid, t->si_layout[li].step == 6 ? 1 : 0);
+      if (t->si_layout[li].rate > 1)
+         element = nir_udiv_imm(b, element, t->si_layout[li].rate);
+   }
+   nir_def *first = nir_iadd_imm(b, nir_imul_imm(b, element, stride / 4), off / 4);
+   const unsigned words = fmt == 9 || fmt == 25 || fmt == 28 || fmt == 32 || fmt == 36 ? 1 :
+                          fmt == 27 || fmt == 29 || fmt == 33 || fmt == 37 ? 2 :
+                          fmt == 30 || fmt == 34 || fmt == 38 ? 3 : 4;
+   nir_def *base = air_table_entry(t, t->si_attr[ai].buffer);
+   nir_def *c[8];
+   unsigned nc = 0;
+   for (unsigned k = 0; k < words; k++) {
+      nir_def *index = k ? nir_iadd_imm(b, first, k) : first;
+      nir_def *addr = nir_iadd(b, base, nir_u2u64(b, nir_imul_imm(b, index, 4)));
+      nir_def *word = nir_load_global(b, 1, 32, addr, .align_mul = 4);
+      if (fmt == 25 || fmt == 27) {
+         nir_def *pair = nir_unpack_half_2x16(b, word);
+         c[nc++] = nir_channel(b, pair, 0);
+         c[nc++] = nir_channel(b, pair, 1);
+      } else if (fmt == 9) {
+         nir_def *quad = nir_unpack_unorm_4x8(b, word);
+         for (unsigned q = 0; q < 4; q++)
+            c[nc++] = nir_channel(b, quad, q);
+      } else {
+         c[nc++] = word;   /* a float's or an integer's bits (signed_fmt: the same 32 bits) */
+      }
+   }
+   (void)signed_fmt;
+   while (nc < ty.components) {
+      c[nc] = ty.is_float ? nir_imm_float(b, nc == 3 ? 1.0f : 0.0f) : nir_imm_int(b, nc == 3 ? 1 : 0);
+      nc++;
+   }
+   nir_def *v = ty.components == 1 ? c[0] : nir_vec(b, c, ty.components);
+   air_set(t, a->param, v, AIR_VALUE, 0);
+}
+
 /* Buffers read their address from the table, builtins from the system values; threadgroup arguments take the
  * first bytes of threadgroup memory, in index order, at the lengths the request gives, and the kernel's static
  * threadgroup variables follow them as the instructions meet them. */
@@ -3215,6 +3348,8 @@ air_bind_arguments(struct air_tr *t, LLVMValueRef args_node)
          unsupported(t, "an %s imageblock (%s)", layout && !strcmp(layout, "implicit") ? "implicit" : "explicit",
                      layout && !strcmp(layout, "implicit") ? "a tile function: the plugin runs the translator's rewrite of it, which takes the road" :
                      "the translator's cell staging and slice writer are not ported");
+      } else if (!strcmp(a->kind, "air.stage_in") && t->stage == NVMTL_AIR_NIR_STAGE_KERNEL) {
+         air_bind_kernel_stage_in(t, a);   /* round 13 */
       } else if (!strcmp(a->kind, "air.threadgroup")) {
          if (t->stage != NVMTL_AIR_NIR_STAGE_KERNEL)
             unsupported(t, "a threadgroup argument of a vertex or fragment function");

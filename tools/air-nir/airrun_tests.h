@@ -49,6 +49,8 @@ struct test {
    bool (*check)(struct run *);
    /* optional, before the dispatch: what the result must say (bindings, constexpr sampler slots) */
    bool (*expect)(struct run *, const struct nvmtl_air_nir_result *);
+   /* round 13: the compute pipeline's stage-input layout (plugin_run.m; 1: stage_in_k's) */
+   unsigned stage_in;
 };
 
 static uint32_t rng_state;
@@ -1584,6 +1586,71 @@ fc_kernel_check(struct run *r)
    bool ok = check_f32(r, "out", S(r, 1), want, n, 1, zero, zero) && check_u32(r, "iout", S(r, 3), iwant, n, 1);
    free(want);
    free(iwant);
+   return ok;
+}
+
+/* --- stage_in_k (round 13) ------------------------------------------------------------------------------------- */
+
+/* the attributes' buffers (the layout plugin_run.m gives the pipeline): buffer 1, 8 elements of 20 bytes, float3 p at 0,
+ * half4 c at 12, stepped by x; buffer 2, 2 elements of 16 bytes, uint2 id at 4, stepped by y over 2; buffer 3, one
+ * uchar4 normalized n, constant; buffer 4, 3 elements of 12 bytes, int s at 8, stepped by x over 3; float2 q at 4 of
+ * buffer 1 */
+static void
+stage_in_setup(struct run *r)
+{
+   slot(r, 0, 32 * 6 * 16);
+   uint8_t *b1 = slot(r, 1, 8 * 20), *b2 = slot(r, 2, 2 * 16), *b3 = slot(r, 3, 4), *b4 = slot(r, 4, 3 * 12);
+   for (unsigned e = 0; e < 8; e++) {
+      float p[3];
+      for (unsigned k = 0; k < 3; k++)
+         p[k] = rndf(-8, 8);
+      memcpy(b1 + e * 20, p, 12);
+      for (unsigned k = 0; k < 4; k++) {
+         const __fp16 h = (__fp16)rndf(-4, 4);
+         memcpy(b1 + e * 20 + 12 + k * 2, &h, 2);
+      }
+   }
+   for (unsigned e = 0; e < 8; e++) {
+      uint32_t w = rnd();
+      memcpy(b2 + e * 4, &w, 4);
+   }
+   for (unsigned k = 0; k < 4; k++)
+      b3[k] = (uint8_t)rnd();
+   for (unsigned e = 0; e < 9; e++) {
+      uint32_t w = rnd();
+      memcpy(b4 + e * 4, &w, 4);
+   }
+}
+
+static bool
+stage_in_check(struct run *r)
+{
+   const uint8_t *b1 = S(r, 1), *b2 = S(r, 2), *b3 = S(r, 3), *b4 = S(r, 4);
+   float *want = calloc(32 * 6 * 4, 4);
+   for (unsigned y = 0; y < 4; y++)
+      for (unsigned x = 0; x < 8; x++) {
+         float *o = want + (y * 8 + x) * 24;
+         float p[3];
+         memcpy(p, b1 + x * 20, 12);
+         o[0] = p[0], o[1] = p[1], o[2] = p[2], o[3] = 2.0f;
+         for (unsigned k = 0; k < 4; k++) {
+            __fp16 h;
+            memcpy(&h, b1 + x * 20 + 12 + k * 2, 2);
+            o[4 + k] = (float)h;
+         }
+         uint32_t id[2];
+         memcpy(id, b2 + (y / 2) * 16 + 4, 8);
+         o[8] = (float)id[0], o[9] = (float)id[1], o[10] = 0, o[11] = 0;
+         for (unsigned k = 0; k < 4; k++)
+            o[12 + k] = (float)b3[k] / 255.0f;
+         int32_t s;
+         memcpy(&s, b4 + (x / 3) * 12 + 8, 4);
+         o[16] = (float)s, o[17] = 0, o[18] = 0, o[19] = 0;
+         o[20] = p[1], o[21] = p[2], o[22] = 0, o[23] = 1;
+      }
+   static const float tol[1] = { 1e-6f };
+   bool ok = check_f32(r, "out", S(r, 0), want, 32 * 24, 1, tol, tol);
+   free(want);
    return ok;
 }
 
@@ -3775,6 +3842,8 @@ static const struct test tests[] = {
    { "fc_kernel_b", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, 0, &fc_b, fc_kernel_setup, fc_kernel_check },
    { "fc_kernel_c", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, MUST_ROAD, &fc_c, fc_kernel_setup, fc_kernel_check },
    { "fc_kernel_none", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, MUST_ROAD, NULL, fc_kernel_setup, fc_kernel_check },
+   { "stage_in_k", NULL, "stage_in_k", { 8, 4, 1 }, { 1, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD, NULL, stage_in_setup,
+     stage_in_check, .stage_in = 1 },
    { "fc_gate_on", "fc_gate", "fc_gate", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, &fc_gate_on, fc_gate_setup,
      fc_gate_check },
    { "fc_gate_off", "fc_gate", "fc_gate", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, &fc_gate_off, fc_gate_setup,

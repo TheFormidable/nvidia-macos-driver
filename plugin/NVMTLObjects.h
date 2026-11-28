@@ -335,7 +335,8 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 // needs it (nvmtl_function_spirv), exactly as newFunctionWithName: would have made it. _samplerStates: the AIR state words of
 // the pixel-coordinate argument samplers a sampler variant on the road is translated for (slot to [word0, word1]);
 // _roadOnly: such a variant's stage, which never takes the SPIR-V road (the variant falls back to the translator's then).
-@interface NVMTLFunction () { @public BOOL _spirvLazy, _roadOnly; NSDictionary *_nrefl, *_samplerStates; } @end
+@interface NVMTLFunction () { @public BOOL _spirvLazy, _roadOnly; NSDictionary *_nrefl, *_samplerStates;
+  NSData *_stageInWords; /* round 13: a kernel's stage-input layout (nvmtl_stage_in_words), for the road and its SPIR-V */ } @end
 NSData *nvmtl_function_spirv(NVMTLFunction *f, const char *why);
 static inline BOOL nvmtl_function_has_spirv(NVMTLFunction *f) { return f && (f->_spirv.length || f->_spirvLazy || f->_roadOnly); }
 BOOL nvmtl_air_nir_lazy(NVMTLFunction *f);
