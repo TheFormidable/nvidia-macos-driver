@@ -623,8 +623,11 @@ run_test(const struct test *t)
       [ps release]; [fn release]; [lib release];
       return FAIL;
    }
-   /* round 13: made without the translator, its SPIR-V never made (the frontend's own reflection and kept buffers) */
-   if ((t->flags & NO_SPIRV) && !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0"))) {
+   /* round 13: made without the translator, its SPIR-V never made (the frontend's own reflection and kept buffers). Not
+    * with NVMTL_COMPUTE_ROBUST=1: a bounds-checked kernel that indexes a buffer by its grid position asks the translator's
+    * module which buffers it keeps (the descriptor retry; the frontend decides few of them itself) */
+   if ((t->flags & NO_SPIRV) && !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0")) &&
+       !(getenv("NVMTL_COMPUTE_ROBUST") && !strcmp(getenv("NVMTL_COMPUTE_ROBUST"), "1"))) {
       Ivar lazy = fn ? class_getInstanceVariable(object_getClass(fn), "_spirvLazy") : NULL;
       const bool none = lazy && *((const BOOL *)(__bridge void *)fn + ivar_getOffset(lazy));
       if (!ps || !none) {
