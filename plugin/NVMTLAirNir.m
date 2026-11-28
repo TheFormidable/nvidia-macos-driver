@@ -42,6 +42,7 @@ static int g_air_nir_v7;                           // the NVK reads version 7: a
 static int g_air_nir_v8;                           // the NVK reads version 8: post-tessellation vertex functions
 static int g_air_nir_v9;                           // the NVK reads version 9: null textures
 static int g_air_nir_v10;                          // the NVK reads version 10: kept buffers it is sure of, decided itself
+static int g_air_nir_v11;                          // the NVK reads version 11: stencil export emulated as the SPIR-V road's
 static NSString *g_air_nir_ids;                    // this NVK's and this LLVM's identity, in every cache key
 
 // The log of this road: the plugin's log file, never the system log (a refusal message names what the frontend does not
@@ -207,6 +208,7 @@ static int nvmtl_air_nir_on(void)
             g_air_nir_v8 = nvmtl_vk_air_nir_version() >= 8;
             g_air_nir_v9 = nvmtl_vk_air_nir_version() >= 9;
             g_air_nir_v10 = nvmtl_vk_air_nir_version() >= 10;
+            g_air_nir_v11 = nvmtl_vk_air_nir_version() >= 11;
             g_air_nir_ids = [NSString stringWithFormat:@"nvk %s llvm %llu.%ld.%llu", uuid, (unsigned long long)st.st_size,
                              (long)st.st_mtimespec.tv_sec, (unsigned long long)st.st_ino];
             if (nvmtl_air_nir_off_listed_here(g_air_nir_ids.UTF8String))
@@ -298,7 +300,9 @@ static uint32_t nvmtl_air_nir_flags(uint32_t extra, BOOL render)
          | (g_air_nir_v9 && nvmtl_vk_bindless_heap() ? NVMTL_AIR_NIR_NULL_TEXTURES : 0)
          // version 10: the buffers the translator keeps as descriptors, decided by the frontend when it is sure of the
          // translator's answer (the translator's module is then not made for it: nvmtl_air_nir_shader)
-         | (g_air_nir_v10 ? NVMTL_AIR_NIR_KEPT_SELF : 0) | extra;
+         | (g_air_nir_v10 ? NVMTL_AIR_NIR_KEPT_SELF : 0)
+         // version 11 (round 13): a fragment's [[stencil]] export emulated as the SPIR-V road does (nvmtl_vk.c NVMTL_SEMU_DRAW)
+         | (render && g_air_nir_v11 ? NVMTL_AIR_NIR_STENCIL_EMU : 0) | extra;
 }
 
 // The size the kernel is translated for: the translator's default (the module's SpecId defaults, as the SPIR-V road's
@@ -1160,7 +1164,7 @@ BOOL nvmtl_air_nir_render_wanted(NVMTLFunction *vf, NVMTLFunction *ff, BOOL noFr
     if (!ff->_spirvLazy && nvmtl_spirv_fetch_mask(ff->_spirv.bytes, ff->_spirv.length) && !nvmtl_air_nir_fetch_ok()) {
         *why = g_air_nir_v6 ? @"it reads [[color(n)]] and framebuffer fetch is emulated by copies here (NVMTL_FETCH_COPY)"
                             : @"it reads [[color(n)]] (framebuffer fetch) and this NVK's frontend is older than version 6"; return NO; }
-    if (!ff->_spirvLazy && nvmtl_spirv_stencil_emu(ff->_spirv.bytes, ff->_spirv.length)) { *why = @"it exports stencil (emulated on the SPIR-V road)"; return NO; }
+    if (!g_air_nir_v11 && !ff->_spirvLazy && nvmtl_spirv_stencil_emu(ff->_spirv.bytes, ff->_spirv.length)) { *why = @"it exports stencil (emulated on the SPIR-V road) and this NVK's frontend is older than version 11"; return NO; }
     if (samplePayload && samplePayload != [NSNull null]) { *why = @"it reads programmable sample positions"; return NO; }
     if (g_app_profile) {
         NVMTLFunction *fs[2] = { vf, ff };

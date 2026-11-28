@@ -493,6 +493,7 @@ struct air_tr {
 /* One member of a vertex or fragment function's return value: where it goes. */
 struct air_output {
    bool dropped;                   /* it exists only under a function constant that is false: nothing is written */
+   bool stencil;                   /* round 13: [[stencil]], emulated (NVMTL_AIR_NIR_STENCIL_EMU): no variable */
    nir_variable *var;
    unsigned array;                 /* clip distances: the length of the compact array, else 0 */
    enum glsl_base_type base;       /* of the variable's components (32-bit) */
@@ -2232,6 +2233,19 @@ air_bind_stage_input(struct air_tr *t, const struct air_arg *a, unsigned i)
    LLVMTypeRef lty = L.LLVMTypeOf(a->param);
    if (vs && t->tess && air_bind_tess_input(t, a))
       return true;
+   /* Round 13: [[amplification_id]] and [[amplification_count]] of a pipeline that is not amplified, as the translator
+    * reads them with its vertex_amplification_count 1 (stage_input/mod.rs: the count the constant 1, the id the constant
+    * 0): the plugin takes no amplified pipeline on the road (nvmtl_air_nir_render_wanted; the SPIR-V road's are the
+    * translator's multiview variants). A post-tessellation function's are per-patch inputs there, kept refused here. */
+   if ((vs || fs) && (!strcmp(k, "air.amplification_id") || !strcmp(k, "air.amplification_count"))) {
+      if (t->tess)
+         unsupported(t, "%s of a post-tessellation vertex function", k);
+      struct air_type ty = air_type_of(t, lty);
+      if (ty.is_pointer || ty.is_float || ty.components != 1 || air_is_aggregate(lty) || ty.bits < 8 || ty.bits > 64)
+         unsupported(t, "%s of type %s", k, a->type_name ? a->type_name : "?");
+      air_set(t, a->param, nir_imm_intN_t(b, !strcmp(k, "air.amplification_count") ? 1 : 0, ty.bits), AIR_VALUE, 0);
+      return true;
+   }
    if ((vs && !strcmp(k, "air.vertex_input")) || (fs && !strcmp(k, "air.fragment_input"))) {
       /* one that exists only under a function constant: the request's values say whether it does, as they do for an
        * output (the translator's specialization drops one whose constant is false: no Location, no attribute) */
@@ -2526,6 +2540,20 @@ air_bind_outputs(struct air_tr *t)
             t->fragment_flags |= NVMTL_AIR_NIR_FS_SAMPLE_MASK;
             t->nir->info.fs.sample_mask_out_declared = true;
             o->base = GLSL_TYPE_INT;
+         } else if (!strcmp(kind, "air.stencil") && !ty.is_float && ty.components == 1 && ty.bits == 32 &&
+                    (t->req->flags & NVMTL_AIR_NIR_STENCIL_EMU)) {
+            /* Round 13: [[stencil]] as the translator lowers it for GPUs that cannot export stencil
+             * (native/stencil_export.rs): the value is kept, and at each return the fragment is terminated when the
+             * push constant at offset 160 is not 0 and the value has none of its bits; the plugin replays the draw once
+             * with 0 and once per stencil write-mask bit (NVMTL_SEMU_DRAW). The translator lowers it only in a module
+             * that has no push constants of its own: a fragment's are the sample positions, which this frontend does
+             * not read. */
+            if (t->fragment_flags & NVMTL_AIR_NIR_FS_STENCIL_EMU)
+               unsupported(t, "two [[stencil]] outputs");
+            t->fragment_flags |= NVMTL_AIR_NIR_FS_STENCIL_EMU;
+            o->stencil = true;
+            o->components = 1;
+            continue;
          } else
             unsupported(t, "the fragment output %s (%s)", kind, type_name ? type_name : "?");
       }
@@ -2568,6 +2596,14 @@ air_store_outputs(struct air_tr *t, LLVMValueRef value)
       }
       if (e->kind != AIR_VALUE || !e->def || e->def->num_components != o->components)
          unsupported(t, "an output that is not a value of its type");
+      if (o->stencil) {
+         /* round 13: terminated unless (value & bit) or no bit is pushed (stencil_export.rs, an OpKill at the return) */
+         nir_def *bit = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = NVMTL_AIR_NIR_STENCIL_EMU_OFFSET,
+                                               .range = 4);
+         nir_def *missing = nir_ieq_imm(b, nir_iand(b, e->def, bit), 0);
+         nir_terminate_if(b, nir_iand(b, missing, nir_ine_imm(b, bit, 0)));
+         continue;
+      }
       nir_store_var(b, o->var, air_io_widen(b, e->def, o->base), BITFIELD_MASK(o->components));
    }
 }

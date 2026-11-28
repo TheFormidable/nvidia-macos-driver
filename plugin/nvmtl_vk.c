@@ -7104,7 +7104,12 @@ int nvmtl_vk_pipeline_create_nir(void *vnir, const struct nvmtl_air_nir_result *
     // the fragment stage's sample positions, as the SPIR-V road's layout has them
     VkPushConstantRange pc[2]; uint32_t npc = 0;
     if (td) pc[npc++] = (VkPushConstantRange){ VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, NVMTL_TESS_PC_BYTES };
-    if (g_sample_locations) pc[npc++] = (VkPushConstantRange){ VK_SHADER_STAGE_FRAGMENT_BIT, NVMTL_SAMPLE_POSITION_OFFSET, NVMTL_SAMPLE_POSITION_BYTES };
+    // round 13 (version 11): a fragment stage that exports [[stencil]] reads the bit at 160, its draws replayed per bit
+    // (NVMTL_SEMU_DRAW), with the range the SPIR-V road's layout of the translator's lowered module has
+    out->stencil_emu = (fres->fragment_flags & NVMTL_AIR_NIR_FS_STENCIL_EMU) ? 1u : 0u;
+    if (g_sample_locations) pc[npc++] = (VkPushConstantRange){ VK_SHADER_STAGE_FRAGMENT_BIT, NVMTL_SAMPLE_POSITION_OFFSET,
+        out->stencil_emu ? NVMTL_STENCIL_EMU_OFFSET + 4u - NVMTL_SAMPLE_POSITION_OFFSET : NVMTL_SAMPLE_POSITION_BYTES };
+    else if (out->stencil_emu) pc[npc++] = (VkPushConstantRange){ VK_SHADER_STAGE_FRAGMENT_BIT, NVMTL_STENCIL_EMU_OFFSET, 4u };
     VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, nsl, sl2, npc, npc ? pc : NULL };
     VkShaderModule tvm = VK_NULL_HANDLE, tcm = VK_NULL_HANDLE;
     r = nvmtl_opaque_CreatePipelineLayout(g_dev, &plci, NULL, &out->layout);

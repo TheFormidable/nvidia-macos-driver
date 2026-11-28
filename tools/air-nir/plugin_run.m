@@ -962,6 +962,12 @@ rencode(id<MTLCommandBuffer> cb, const struct rtest *t, struct rrun *r, id<MTLRe
       rp.depthAttachment.loadAction = MTLLoadActionClear;
       rp.depthAttachment.storeAction = MTLStoreActionStore;
       rp.depthAttachment.clearDepth = 1.0;
+      if (t->stencil) {
+         rp.stencilAttachment.texture = depth;
+         rp.stencilAttachment.loadAction = MTLLoadActionClear;
+         rp.stencilAttachment.storeAction = MTLStoreActionStore;
+         rp.stencilAttachment.clearStencil = 0;
+      }
    }
    if (t->tess && r->tfac_cps) {
       /* the factors from a kernel first, one thread per patch (r_tess_tri) */
@@ -983,6 +989,8 @@ rencode(id<MTLCommandBuffer> cb, const struct rtest *t, struct rrun *r, id<MTLRe
    [re setRenderPipelineState:ps];
    if (ds)
       [re setDepthStencilState:ds];
+   if (t->stencil)
+      [re setStencilReferenceValue:0x5a];   /* what an export replaces */
    [re setCullMode:MTLCullModeNone];
    const MTLRenderStages both = MTLRenderStageVertex | MTLRenderStageFragment;
    for (unsigned i = 0; i < RMAXBUF; i++) {
@@ -1034,7 +1042,14 @@ rreadback(id<MTLCommandBuffer> cb, const struct rtest *t, struct rrun *r, id<MTL
          [be copyFromTexture:col[i] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(RW, RH, 1)
                     toBuffer:r->back[i] destinationOffset:0 destinationBytesPerRow:(NSUInteger)RW * rbpp(t->col[i])
      destinationBytesPerImage:(NSUInteger)RW * RH * rbpp(t->col[i])];
-   if (depth)
+   if (depth && t->stencil) {   /* round 13: a depth-stencil target, each plane on its own */
+      [be copyFromTexture:depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(RW, RH, 1)
+                 toBuffer:r->dback destinationOffset:0 destinationBytesPerRow:(NSUInteger)RW * 4 destinationBytesPerImage:(NSUInteger)RW * RH * 4
+                  options:MTLBlitOptionDepthFromDepthStencil];
+      [be copyFromTexture:depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(RW, RH, 1)
+                 toBuffer:r->sback destinationOffset:0 destinationBytesPerRow:(NSUInteger)RW destinationBytesPerImage:(NSUInteger)RW * RH
+                  options:MTLBlitOptionStencilFromDepthStencil];
+   } else if (depth)
       [be copyFromTexture:depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(RW, RH, 1)
                  toBuffer:r->dback destinationOffset:0 destinationBytesPerRow:(NSUInteger)RW * 4 destinationBytesPerImage:(NSUInteger)RW * RH * 4];
    [be endEncoding];
@@ -1101,6 +1116,8 @@ run_render_test(const struct rtest *t)
    for (unsigned i = 0; i < RMAXCOL; i++)
       d.colorAttachments[i].pixelFormat = t->col[i];
    d.depthAttachmentPixelFormat = t->depth ? t->depth : MTLPixelFormatInvalid;
+   if (t->stencil)
+      d.stencilAttachmentPixelFormat = t->depth;
    if (t->prim == MTLPrimitiveTypePoint)
       d.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
    if (t->pdesc)
@@ -1163,8 +1180,18 @@ run_render_test(const struct rtest *t)
    id<MTLDepthStencilState> ds = nil;
    if (t->depth) {
       MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
-      dd.depthCompareFunction = MTLCompareFunctionLess;
+      dd.depthCompareFunction = t->stencil ? MTLCompareFunctionAlways : MTLCompareFunctionLess;
       dd.depthWriteEnabled = YES;
+      if (t->stencil) {   /* round 13: the stencil the draw replaces with the value its fragments export */
+         MTLStencilDescriptor *sd = [MTLStencilDescriptor new];
+         sd.stencilCompareFunction = MTLCompareFunctionAlways;
+         sd.stencilFailureOperation = sd.depthFailureOperation = MTLStencilOperationKeep;
+         sd.depthStencilPassOperation = MTLStencilOperationReplace;
+         sd.readMask = sd.writeMask = 0xff;
+         dd.frontFaceStencil = sd;
+         dd.backFaceStencil = sd;
+         [sd release];
+      }
       ds = [dev newDepthStencilStateWithDescriptor:dd];
       [dd release];
    }
@@ -1183,6 +1210,8 @@ run_render_test(const struct rtest *t)
    if (t->depth) {
       depth = rtarget(t->depth);
       r.dback = rbuf(NULL, (size_t)RW * RH * 4);
+      if (t->stencil)
+         r.sback = rbuf(NULL, (size_t)RW * RH);
    }
    id<MTLCommandBuffer> cb = [queue commandBuffer];
    bool up = false;
@@ -1213,6 +1242,8 @@ run_render_test(const struct rtest *t)
             ((uint8_t *)r.back[i].contents)[(40 * RW + 30) * rbpp(t->col[i]) + 2] ^= 0x40;   /* a pixel no test skips */
       if (r.dback)
          ((uint8_t *)r.dback.contents)[(40 * RW + 30) * 4 + 2] ^= 0x40;
+      if (r.sback)
+         ((uint8_t *)r.sback.contents)[40 * RW + 30] ^= 0x40;
    }
    if (ok) {
       ok = t->check(&r);
@@ -1303,6 +1334,7 @@ run_render_test(const struct rtest *t)
    }
    [depth release];
    [r.dback release];
+   [r.sback release];
    [ds release];
    [ps release];
    [vf release];

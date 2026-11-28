@@ -404,6 +404,9 @@ main(int argc, char **argv)
                                                     /* round 12: kept buffers the frontend is sure of (AIRSWEEP_NO_KEPT_SELF=1:
                                                      * always the translator's module, as before) */
                                                     (getenv("AIRSWEEP_NO_KEPT_SELF") ? 0 : NVMTL_AIR_NIR_KEPT_SELF) |
+                                                    /* round 13: a fragment's [[stencil]] export emulated, as the plugin
+                                                     * asks with a version-11 NVK */
+                                                    (l > 0 ? NVMTL_AIR_NIR_STENCIL_EMU : 0) |
                                                     (fcs ? NVMTL_AIR_NIR_FC_VALUES : 0) |
                                                     /* a kernel as the plugin's compute pipelines are made by default,
                                                      * without buffer robustness (AIRSWEEP_ROBUST_COMPUTE=1: with it) */

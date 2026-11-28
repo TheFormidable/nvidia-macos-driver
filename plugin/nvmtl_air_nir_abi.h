@@ -177,6 +177,17 @@
                                                  * NVMTL_AIR_NIR_RES_KEPT_SELF). Anything else is refused with
                                                  * descriptor_wanted, as without the flag. */
 
+/* Since version 11: */
+#define NVMTL_AIR_NIR_STENCIL_EMU   (1u << 21)  /* the plugin emulates a fragment's [[stencil]] export as the SPIR-V road
+                                                 * does (NVIDIA GPUs cannot export stencil): its value is kept, and at each
+                                                 * return the fragment is terminated when the 32-bit push constant at
+                                                 * NVMTL_AIR_NIR_STENCIL_EMU_OFFSET is not 0 and the value has none of its
+                                                 * bits (the translator's native/stencil_export.rs); the plugin replays the
+                                                 * draw per stencil write-mask bit (result.fragment_flags
+                                                 * NVMTL_AIR_NIR_FS_STENCIL_EMU). Without it such a function is refused, as
+                                                 * before. */
+#define NVMTL_AIR_NIR_STENCIL_EMU_OFFSET 160u   /* native::stencil_export::STENCIL_EXPORT_PUSH_OFFSET */
+
 /* request.descriptor_elem_bits[n]: elements of more than one scalar width, typed member by member (round 11) */
 #define NVMTL_AIR_NIR_ELEM_MIXED     1u
 
@@ -209,6 +220,8 @@
                                                  * (nvmtl_independent_helpers.h) */
 #define NVMTL_AIR_NIR_FS_DUAL_SOURCE (1u << 6)  /* since version 8: writes [[color(0), index(1)]], the second source of a
                                                  * dual-source blend (Location 0, Index 1, as the translator's) */
+#define NVMTL_AIR_NIR_FS_STENCIL_EMU (1u << 7)  /* since version 11: exports [[stencil]], emulated (NVMTL_AIR_NIR_STENCIL_EMU):
+                                                 * its stage reads the push constant at NVMTL_AIR_NIR_STENCIL_EMU_OFFSET */
 
 enum nvmtl_air_nir_status {
    NVMTL_AIR_NIR_OK          = 0,
@@ -409,7 +422,7 @@ typedef void *(*nvmtl_air_nir_deserialize_v1_fn)(void *device, const void *data,
  * NVMTL_AIR_NIR_KEPT_SELF (it always refuses with descriptor_wanted) and reads a constant the request does not give as
  * not known (it refuses what depends on it). */
 typedef int (*nvmtl_air_nir_version_v1_fn)(void);
-#define NVMTL_AIR_NIR_VERSION 10
+#define NVMTL_AIR_NIR_VERSION 11
 #ifdef __cplusplus
 }
 #endif

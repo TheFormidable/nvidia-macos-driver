@@ -29,6 +29,7 @@ struct rrun {
    uint32_t vbuf_ab, fbuf_ab, ftex_ab, fsamp_ab;
    unsigned fbuf_off[RMAXBUF];                    /* the offset a fragment buffer is bound at (r_oob_misaligned) */
    id<MTLBuffer> back[RMAXCOL], dback;            /* the attachments, read back */
+   id<MTLBuffer> sback;                           /* the stencil, read back (stencil tests) */
    uint8_t tex[16 * 16 * 4];                      /* r_texture's texels */
    uint8_t texn[3][16 * 16 * 4];                  /* r_handlechoice's three textures */
    float pal[16][4];                              /* r_buffers' palette */
@@ -77,6 +78,8 @@ struct rtest {
    const struct rtess *tess;         /* a tessellation pipeline */
    void (*pdesc)(MTLRenderPipelineDescriptor *);   /* more of the pipeline's state (blending, ...) */
    const char *needs_env;            /* run only with this variable set to 1 in the environment (skipped otherwise) */
+   bool stencil;                     /* round 13: depth is a depth-stencil format whose stencil the draw replaces
+                                      * (compare always, write mask 0xff, depth compare always), read back into sback */
 };
 
 static id<MTLBuffer>
@@ -558,6 +561,42 @@ rfc_check(struct rrun *r)
             return false;
       }
    return true;
+}
+
+/* ---- r_amp (round 13) ---------------------------------------------------------------------------------------------- */
+
+/* [[amplification_id]] 0 and [[amplification_count]] 1 in a pipeline that is not amplified: the quad unmoved, every
+ * pixel (0.25, 0.5, 0.125, 0.75) */
+static bool
+ramp_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const float want[4] = { 0.25f, 0.5f, 0.125f, 0.75f };
+         if (!rwant(r, 0, px, py, want, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
+/* ---- r_stencil (round 13) ------------------------------------------------------------------------------------------ */
+
+/* a fragment's [[stencil]] export: every pixel's stencil the value it exported, (7 x + 13 y) & 0xff, on both roads (the
+ * translator lowers the export to a per-bit discard and the plugin replays the draw per bit; the road does the same) */
+static bool
+rst_check(struct rrun *r)
+{
+   const uint8_t *s = r->sback.contents;
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const unsigned want = (px * 7u + py * 13u) & 0xffu, got = s[py * RW + px];
+         if (got != want) {
+            snprintf(r->why, sizeof r->why, "stencil (%u, %u) = %u, expected %u", px, py, got, want);
+            return false;
+         }
+      }
+   const float want[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+   return rwant(r, 0, 3, 5, want, 4, 1e-6f);
 }
 
 /* ---- r_buffers ---------------------------------------------------------------------------------------------------- */
@@ -2287,6 +2326,12 @@ static const struct rtest rtests[] = {
      NULL, setup_quad, rfc_check, "1e-6" },
    { "r_buffers", "r_buffers", "rb_vs", "rb_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      NULL, rb_setup, rb_check, "exact" },
+   { "r_stencil", "r_stencil", "rst_vs", "rst_fs", { F32 }, MTLPixelFormatDepth32Float_Stencil8, MTLPrimitiveTypeTriangle, 0, 6, 1, 0,
+     NULL, NULL, setup_quad, rst_check, "exact; a [[stencil]] export, emulated per bit on both roads (round 13)", .road = true,
+     .stencil = true },
+   { "r_amp", "r_amp", "ramp_vs", "ramp_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
+     NULL, setup_quad, ramp_check, "1e-6; [[amplification_id]] and [[amplification_count]] of a pipeline not amplified: 0 and 1, as the translator reads them (round 13)",
+     .road = true },
    { "r_nospace", "r_nospace", "rb_vs", "rb_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      NULL, rb_setup, rb_check, "exact; r_buffers without air.address_space in its metadata" },
    { "r_clip", "r_clip", "rc_vs", "rc_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
