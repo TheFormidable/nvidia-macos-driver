@@ -78,6 +78,8 @@ struct rtest {
    const struct rtess *tess;         /* a tessellation pipeline */
    void (*pdesc)(MTLRenderPipelineDescriptor *);   /* more of the pipeline's state (blending, ...) */
    const char *needs_env;            /* run only with this variable set to 1 in the environment (skipped otherwise) */
+   const char *variant_log;          /* round 13: with the road on, the driver's log must hold this line once the draw ran
+                                      * (a pipeline the draw makes, such as a pixel-sampler variant) */
    bool stencil;                     /* round 13: depth is a depth-stencil format whose stencil the draw replaces
                                       * (compare always, write mask 0xff, depth compare always), read back into sback */
 };
@@ -2423,6 +2425,10 @@ static const struct rtest rtests[] = {
    { "r_handlechoice", "r_handlechoice", "rhc_vs", "rhc_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rhc_setup,
      rhc_check, "1/128; textures and samplers chosen through a switch on a known value (built with -O0)", false, false, NULL, NULL,
      "the translator does not take the -O0 module (a texture operand from a local object it does not forward)" },
+   { "r_linkpix", "r_linkpix", "rlp_vs", "rlp_fs", { F32, F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rap_setup,
+     rt_check, "nearest 1e-6, linear 1/128; r_argpixel's samples, the nearest one in a linked visible function: the draw's "
+     "pixel-sampler variant of linked stages (round 13)", false, false, "r_linkpix_fx", "rlp_fx",
+     .variant_log = "render pixel sampler variant built on the AIR-to-NIR road: rlp_vs / rlp_fs" },
    { "r_linksamp", "r_linksamp", "rls_vs", "rls_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rt_setup, rls_check,
      "exact; the fragment's constexpr sampler (nearest, clamp_to_zero) and a linked visible function's (nearest, repeat), "
      "both @__air_sampler_state in their modules", false, false, "r_linksamp_fx", "rls_fx" },

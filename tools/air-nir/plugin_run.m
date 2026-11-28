@@ -1250,6 +1250,21 @@ run_render_test(const struct rtest *t)
       if (!ok)
          snprintf(why, sizeof why, "%s", r.why);
    }
+   /* round 13: a pipeline the draw made (a pixel-sampler variant) must have taken the road, as the driver's log says */
+   if (ok && t->variant_log && !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0"))) {
+      char lp[2048], line[4096];
+      snprintf(lp, sizeof lp, "%s/driver.log", out_dir);
+      FILE *lf = fopen(lp, "r");
+      bool seen = false;
+      while (lf && !seen && fgets(line, sizeof line, lf))
+         seen = strstr(line, t->variant_log) != NULL;
+      if (lf)
+         fclose(lf);
+      if (!seen) {
+         ok = false;
+         snprintf(why, sizeof why, "the driver's log has no \"%s\" (the draw's pipeline took the SPIR-V road)", t->variant_log);
+      }
+   }
    /* PLUGIN_RUN_REPEAT=<n>: the draw n times, each in its own command buffer into the same targets, every one read back
     * and checked; the first that fails ends it (a check of a result that changes from run to run) */
    const unsigned repeat = getenv("PLUGIN_RUN_REPEAT") ? (unsigned)strtoul(getenv("PLUGIN_RUN_REPEAT"), NULL, 10) : 1;

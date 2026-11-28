@@ -4623,11 +4623,17 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
                 NSString *gk=nvmtl_sampvar_key(_ps->_descriptor,vf,ff,key); selected=nvmtl_sampvar_get(gk);
                 const uint32_t amp=nvmtl_mv_popcount(_ps->_p.view_mask);   // an amplified pipeline's variants stay multiview shaders
                 // A pipeline on the AIR-to-NIR road: the variant's stages are translated by the frontend with the samplers'
-                // state (NVMTLAirNir.m); when it does not make them, the translator's variant below, as before
-                if(!selected && _ps->_road==1 && ff && vf==(id)_ps->_descriptor.vertexFunction && ff==(id)_ps->_descriptor.fragmentFunction) {
+                // state (NVMTLAirNir.m); when it does not make them, the translator's variant below, as before. Round 13:
+                // linked stages too (a fragment calling visible functions, RenderBox's primitive_custom pipelines): the
+                // copies carry the linked AIR, as the translator's variant translates it, and are not linked again
+                const BOOL linkedStages=vf!=(id)_ps->_descriptor.vertexFunction||ff!=(id)_ps->_descriptor.fragmentFunction;
+                if(!selected && _ps->_road==1 && ff) {
                     NSArray *st=nvmtl_air_nir_sampler_stages(vf,ff,vS,fS,&why);
                     if(st) {
                         MTLRenderPipelineDescriptor *desc=[_ps->_descriptor copy];desc.vertexFunction=st[0];desc.fragmentFunction=st[1];
+                        if(linkedStages) { if(@available(macOS 12.0, *)) {
+                            desc.vertexLinkedFunctions=[MTLLinkedFunctions linkedFunctions];desc.fragmentLinkedFunctions=[MTLLinkedFunctions linkedFunctions];
+                            desc.vertexPreloadedLibraries=@[];desc.fragmentPreloadedLibraries=@[]; } }
                         NSError *error=nil;selected=(id)[(id<MTLDevice>)gNVMTLMainDevice newRenderPipelineStateWithDescriptor:desc error:&error];
                         if(selected) { nvmtl_sampvar_put(gk,selected,vf,ff); nvlog("render pixel sampler variant built on the AIR-to-NIR road: %s / %s",vf->_fname.UTF8String?:"?",ff->_fname.UTF8String?:"?"); }
                         else why=error.localizedDescription;
