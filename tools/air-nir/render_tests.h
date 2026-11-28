@@ -85,6 +85,8 @@ struct rtest {
                                       * the pass into the targets read back (0: one sample) */
    bool stencil;                     /* round 13: depth is a depth-stencil format whose stencil the draw replaces
                                       * (compare always, write mask 0xff, depth compare always), read back into sback */
+   bool needs_cbuf;                  /* round 13: variant_log only with the GL uniform-buffer promotion on (NVMTL_UNIFORM_CBUF
+                                      * not 0) */
 };
 
 static id<MTLBuffer>
@@ -578,6 +580,33 @@ ramp_check(struct rrun *r)
    for (unsigned py = 0; py < RH; py++)
       for (unsigned px = 0; px < RW; px++) {
          const float want[4] = { 0.25f, 0.5f, 0.125f, 0.75f };
+         if (!rwant(r, 0, px, py, want, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
+/* ---- r_gluni (round 13) -------------------------------------------------------------------------------------------- */
+
+/* a GL program's uniform buffers: the vertex stage's at buffer(1) (scale and offset in word 0..3, the colour in 8..11),
+ * the fragment stage's at buffer(0) (a factor in 4..7, an addend in 12..15), each holding the bytes the variant reads.
+ * With NVMTL_UNIFORM_CBUF=0 no variant is made and both roads read them through the table */
+static void
+rgu_setup(struct rrun *r)
+{
+   setup_quad(r);
+   const float vu[12] = { 1, 1, 0, 0, 9, 9, 9, 9, 0.25f, 0.5f, 0.75f, 1.0f };
+   r->vbuf[1] = rbuf(vu, sizeof vu);
+   const float fu[16] = { 7, 7, 7, 7, 0.5f, 0.5f, 0.5f, 0.5f, 7, 7, 7, 7, 0.125f, 0, 0.25f, 0 };
+   r->fbuf[0] = rbuf(fu, sizeof fu);
+}
+
+static bool
+rgu_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const float want[4] = { 0.25f, 0.25f, 0.625f, 0.5f };
          if (!rwant(r, 0, px, py, want, 4, 1e-6f))
             return false;
       }
@@ -2422,6 +2451,10 @@ static const struct rtest rtests[] = {
    { "r_stencil", "r_stencil", "rst_vs", "rst_fs", { F32 }, MTLPixelFormatDepth32Float_Stencil8, MTLPrimitiveTypeTriangle, 0, 6, 1, 0,
      NULL, NULL, setup_quad, rst_check, "exact; a [[stencil]] export, emulated per bit on both roads (round 13)", .road = true,
      .stencil = true },
+   { "r_gluni", "r_gluni", "rgu_vs", "rgu_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
+     NULL, rgu_setup, rgu_check, "1e-6; a GL program's uniform buffers read through the GL uniform-buffer variant (round 13)", .road = true,
+     .variant_log = "uniform-cbuf: GL pipeline ready on the AIR-to-NIR road (vertex slot 1, 48 B; fragment slot 0, 64 B)",
+     .needs_cbuf = true },
    { "r_vpidx", "r_vpidx", "rvp_vs", "rvp_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      NULL, setup_quad, rvp_check, "1e-6; a fragment's [[viewport_array_index]] (one viewport: 0) (round 13)", .road = true },
    { "r_amp", "r_amp", "ramp_vs", "ramp_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,

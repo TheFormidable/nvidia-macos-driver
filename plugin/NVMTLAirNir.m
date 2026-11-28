@@ -393,6 +393,8 @@ static int nvmtl_air_nir_translate(NVMTLFunction *f, NSDictionary *tgLen, uint32
     }
     if (tess) { req.tess_spacing = tess[0]; req.tess_order = tess[1]; }   /* read with NVMTL_AIR_NIR_TESS only */
     if (a8) { req.flags |= NVMTL_AIR_NIR_A8_TARGETS; req.a8_targets = a8; }
+    // round 13: the GL uniform buffer's slot for the GL uniform-buffer variant (nvmtl_air_nir_gl_variant)
+    if (flags & NVMTL_AIR_NIR_GL_UNIFORM) req.gl_uniform_buffer = nvmtl_gl_uniform_index(f);
     // round 13: a kernel's stage-input layout (nvmtl_kernel_with_stage_in)
     if (f->_stageInWords.length >= 4 && g_air_nir_v11) {
         req.flags |= NVMTL_AIR_NIR_STAGE_IN; req.stage_in_words = f->_stageInWords.bytes;
@@ -1067,7 +1069,8 @@ BOOL nvmtl_air_nir_render_wanted(NVMTLFunction *vf, NVMTLFunction *ff, BOOL noFr
     // road's module says it) takes the road with an NVK of version 8: its evaluation stage the frontend's, the control
     // and vertex stages the SPIR-V road's (nvmtl_vk_pipeline_create_nir).
     if (tess && !g_air_nir_v8) { *why = @"tessellation (this NVK's frontend is older than version 8)"; return NO; }
-    if (nvmtl_gl_uniform_index(vf) < 32 || nvmtl_gl_uniform_index(ff) < 32) { *why = @"the GL uniform buffer"; return NO; }
+    // round 13 (version 11): a GL program takes the road, its uniform-buffer variant the road's too (nvmtl_air_nir_gl_variant)
+    if (!g_air_nir_v11 && (nvmtl_gl_uniform_index(vf) < 32 || nvmtl_gl_uniform_index(ff) < 32)) { *why = @"the GL uniform buffer (this NVK's frontend is older than version 11)"; return NO; }
     if (!ff->_spirvLazy && nvmtl_spirv_fetch_mask(ff->_spirv.bytes, ff->_spirv.length) && !nvmtl_air_nir_fetch_ok()) {
         *why = g_air_nir_v6 ? @"it reads [[color(n)]] and framebuffer fetch is emulated by copies here (NVMTL_FETCH_COPY)"
                             : @"it reads [[color(n)]] (framebuffer fetch) and this NVK's frontend is older than version 6"; return NO; }
@@ -1110,6 +1113,45 @@ static BOOL nvmtl_air_nir_dual_blend(const nvk_rt *rt)
     const nvk_blend_state *b = rt->ncol ? &rt->blend[0] : NULL;
     BOOL (^src1)(uint32_t) = ^BOOL(uint32_t f) { return f >= 15 && f <= 18; };
     return b && b->enabled && (src1(b->src_rgb) || src1(b->dst_rgb) || src1(b->src_alpha) || src1(b->dst_alpha));
+}
+
+// Round 13: a GL program's uniform-buffer variant on the road, as the SPIR-V road makes its own of the translator's modules
+// (nvmtl_vk_pipeline_try_gl_uniform after a pipeline that has a GL uniform buffer, not a tessellation one): each stage with
+// a GL uniform buffer made again with NVMTL_AIR_NIR_GL_UNIFORM (its reads of that buffer from binding 641, its key with
+// the slot), the other stage the base's, the variant base's gl_uniform_alt; the draw takes it when the bound buffer holds
+// the bytes it reads (nvmtl_uniform_cbuf_pick), as on the SPIR-V road. A stage the frontend will not so make keeps its
+// table reads (the base's stage); no stage made so, no variant, as when the translator's promotion declines.
+static void nvmtl_air_nir_gl_variant(NVMTLFunction *vf, NVMTLFunction *ff, NSDictionary *vv, NSDictionary *fv,
+                                     NSDictionary *vkey, NSDictionary *fkey, void *vn, const struct nvmtl_air_nir_result *vres,
+                                     void *fn, const struct nvmtl_air_nir_result *fres, const nvk_rt *rt,
+                                     const nvk_vertex_input *vin, uint32_t samples, nvk_pipeline *base)
+{
+    const uint32_t gi[2] = { nvmtl_gl_uniform_index(vf), nvmtl_gl_uniform_index(ff) };
+    if ((gi[0] >= 32 && gi[1] >= 32) || !nvmtl_vk_gl_uniform_nir_on()) return;
+    NVMTLFunction *fs[2] = { vf, ff }; NSDictionary *vary[2] = { vv, fv }, *keys[2] = { vkey, fkey };
+    void *nir[2] = { vn, fn }, *made[2] = { NULL, NULL };
+    struct nvmtl_air_nir_result res[2] = { *vres, *fres };
+    uint32_t slot[2] = { 0, 0 }, extent[2] = { 0, 0 };
+    const uint32_t one[3] = { 1, 1, 1 };
+    for (int s = 0; s < 2; s++) {
+        if (gi[s] >= 32) continue;
+        NSMutableDictionary *k = [keys[s] mutableCopy]; k[@"gl_uniform"] = @(gi[s]);
+        NSString *why = nil, *path = nil, *memoKey = nil; BOOL hit = NO; uint32_t k8 = 0;
+        struct nvmtl_air_nir_result r;
+        if (nvmtl_air_nir_shader(fs[s], nil, NVMTL_AIR_NIR_ALIGN4 | NVMTL_AIR_NIR_GL_UNIFORM, one, vary[s], k, fs[s]->_samplerStates,
+                                 &r, &made[s], &why, &path, &memoKey, &hit, &k8) || !made[s]) {
+            nvlog("uniform-cbuf: %s slot %u stays physical on the AIR-to-NIR road: %s", s ? "fragment" : "vertex", gi[s], why.UTF8String ?: "?");
+            made[s] = NULL; continue;
+        }
+        if (k8 != base->kept8[s] || !r.gl_uniform_extent) { pnvk_air_nir_free(made[s]); made[s] = NULL; continue; }
+        res[s] = r; nir[s] = made[s]; slot[s] = gi[s] + 1; extent[s] = r.gl_uniform_extent;
+    }
+    nvmtl_vk_pipeline_gl_uniform_nir(nir[0], &res[0], nir[1], &res[1], slot, extent, rt, vin, samples, base);
+    if (base->gl_uniform_alt) {
+        nvk_pipeline *alt = (nvk_pipeline *)base->gl_uniform_alt;
+        alt->kept8[0] = base->kept8[0]; alt->kept8[1] = base->kept8[1];
+    }
+    for (int s = 0; s < 2; s++) if (made[s]) pnvk_air_nir_free(made[s]);
 }
 
 // The pipeline of vf and ff from their NIR into *out, or -1 and why not. Render stages promise no buffer alignment
@@ -1180,6 +1222,7 @@ int nvmtl_air_nir_render_pipeline(NVMTLFunction *vf, NVMTLFunction *ff, const nv
         if (!rc && nvmtl_vk_pipeline_create_nir(vn, &vres, fn, &fres, rt, vin, samples, td, out)) {
             *why = @"NVK would not make a pipeline of the two stages' NIR"; rc = -1; }
         if (!rc) { out->kept8[0] = vk8; out->kept8[1] = fk8; }
+        if (!rc && !td) nvmtl_air_nir_gl_variant(vf, ff, vv, fv, vkey, fkey, vn, &vres, fn, &fres, rt, vin, samples, out);
     }
     pnvk_air_nir_free(vn); pnvk_air_nir_free(fn);
     g_air_nir_hit = vhit && fhit;

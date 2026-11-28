@@ -206,6 +206,20 @@
                                                  * buffer indices meta::stage_input_bindings gives), and the result says
                                                  * no pipeline may be made of it (result.resource_flags
                                                  * NVMTL_AIR_NIR_RES_NO_PIPELINE). Without it such a member is refused. */
+#define NVMTL_AIR_NIR_GL_UNIFORM    (1u << 25)  /* the shader for the SPIR-V road's GL uniform-buffer variant (the plugin's
+                                                 * nvmtl_vk_pipeline_try_gl_uniform, the translator's wrapper
+                                                 * uniform_cbuf.rs): every read of [[buffer(gl_uniform_buffer)]] is a
+                                                 * 32-bit load at an offset known here, read instead from the dynamic
+                                                 * uniform buffer at binding NVMTL_AIR_NIR_GL_UNIFORM_BINDING of the
+                                                 * stage's set (the bytes the pipeline binds there from that buffer's
+                                                 * offset), result.gl_uniform_extent bytes, at most
+                                                 * NVMTL_AIR_NIR_GL_UNIFORM_LIMIT; the table no longer reads it. A
+                                                 * shader whose reads of it are anything else (a store, an offset not
+                                                 * known, a load of other than 32-bit components, past the limit) is
+                                                 * refused with the flag: the pipeline keeps reading it through the table
+                                                 * only, as the SPIR-V road's does when its promotion declines. */
+#define NVMTL_AIR_NIR_GL_UNIFORM_BINDING 641u  /* uniform_cbuf.rs BINDING */
+#define NVMTL_AIR_NIR_GL_UNIFORM_LIMIT 65536u  /* the plugin's g_cbuf_limit on this device (maxUniformBufferRange, 64 KiB) */
 #define NVMTL_AIR_NIR_A8_TARGETS    (1u << 22)  /* request.a8_targets names the A8Unorm colour attachments, bit per
                                                  * [[color(n)]]: Vulkan's R8 image holds Metal's alpha in its red lane, and
                                                  * a fragment's 32-bit float4 output to one stores its alpha in all four
@@ -331,7 +345,8 @@ struct nvmtl_air_nir_request {
     * the words nvmtl_translate_set_kernel_stage_in takes (the attribute count, then attribute, buffer, offset and
     * MTLAttributeFormat per attribute; the layout count, then buffer, stride, MTLStepFunction and step rate per layout) */
    uint32_t stage_in_count;
-   uint32_t reserved11;
+   uint32_t gl_uniform_buffer;       /* since version 11, read only with NVMTL_AIR_NIR_GL_UNIFORM (reserved before, 0): the
+                                      * [[buffer(n)]] slot of the GL uniform buffer */
    const uint32_t *stage_in_words;
 };
 #define NVMTL_AIR_NIR_REQUEST_V1_SIZE 176u   /* the request without the fc_* fields */
@@ -416,6 +431,11 @@ struct nvmtl_air_nir_result {
       uint32_t components;
       uint32_t array_length;
    } tess_inputs[NVMTL_AIR_NIR_TESS_INPUTS];   /* every input but the patch id, in the order they are declared */
+
+   /* Since version 11, written when the caller's size reaches it: with NVMTL_AIR_NIR_GL_UNIFORM, the bytes of the GL
+    * uniform buffer the shader reads through the uniform buffer (the end of its last word read) */
+   uint32_t gl_uniform_extent;
+   uint32_t reserved_v11;
 };
 #define NVMTL_AIR_NIR_RES_HEAP      (1u << 0)   /* the bindless heap (set 2) and the table's texture slots */
 #define NVMTL_AIR_NIR_RES_DESCRIPTORS (1u << 1) /* storage-buffer descriptors (descriptor_mask) */

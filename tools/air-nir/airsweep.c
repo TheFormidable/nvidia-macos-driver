@@ -432,6 +432,38 @@ main(int argc, char **argv)
                if (res.nir)
                   free_nir(res.nir);
                const bool render = l > 0;
+               /* round 13, AIRSWEEP_GL=1: a GL program's stage (its text names vs_uniform_buffer or fs_uniform_buffer at
+                * a [[buffer(n)]]) asked again as the plugin asks for its GL uniform-buffer variant (NVMTL_AIR_NIR_GL_UNIFORM,
+                * ALIGN4, no reflection): "GLU<TAB>file<TAB>function<TAB>stage<TAB>slot<TAB>OK extent|REFUSED message" */
+               if (!st && render && getenv("AIRSWEEP_GL") && data) {
+                  const char *want = l == 1 ? "!\"air.arg_name\", !\"vs_uniform_buffer\"" : "!\"air.arg_name\", !\"fs_uniform_buffer\"";
+                  const char *at = strstr((const char *)data, want);
+                  long slot = -1;
+                  if (at) {
+                     const char *line = at;
+                     while (line > (const char *)data && line[-1] != '\n')
+                        line--;
+                     const char *li = strstr(line, "!\"air.location_index\", i32 ");
+                     if (li && li < at)
+                        slot = strtol(li + strlen("!\"air.location_index\", i32 "), NULL, 10);
+                  }
+                  if (slot >= 0 && slot < 32) {
+                     struct nvmtl_air_nir_request gr = req;
+                     gr.flags = (req.flags & ~(NVMTL_AIR_NIR_REFLECT | NVMTL_AIR_NIR_REFLECT_ONLY)) | NVMTL_AIR_NIR_GL_UNIFORM | NVMTL_AIR_NIR_ALIGN4;
+                     gr.gl_uniform_buffer = (uint32_t)slot;
+                     struct nvmtl_air_nir_result gres = { sizeof gres };
+                     const int gst = to_nir(dev, &gr, &gres);
+                     if (gres.nir)
+                        free_nir(gres.nir);
+                     clean(name);
+                     clean(gres.message);
+                     if (gst)
+                        printf("GLU\t%s\t%s\t%s\t%ld\tREFUSED %s\n", path, name, lists[l][1], slot, gres.message);
+                     else
+                        printf("GLU\t%s\t%s\t%s\t%ld\tOK %u\n", path, name, lists[l][1], slot, gres.gl_uniform_extent);
+                     free(gres.reflection);
+                  }
+               }
                /* round 12: kept buffers the frontend decided itself, against the translator's module as the plugin lowers
                 * it: "KSELF<TAB>file<TAB>function<TAB>stage<TAB>frontend's<TAB>translator's (mask, then each kept one's
                 * elem bits, guarded)<TAB>SAME|DIFFERENT|ERR:why" */

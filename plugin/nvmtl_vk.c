@@ -7035,9 +7035,56 @@ static int nvmtl_air_nir_tese(const struct nvmtl_air_nir_result *r, nvt_tese *t,
     return 0;
 }
 
+static int nvmtl_vk_pipeline_create_nir_layout(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir,
+                                               const struct nvmtl_air_nir_result *fres, const nvk_rt *rt,
+                                               const nvk_vertex_input *vin, uint32_t samples, const nvk_tess_desc *td,
+                                               nvk_pipeline *out_, int uniform_layout);
 int nvmtl_vk_pipeline_create_nir(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir, const struct nvmtl_air_nir_result *fres,
                                  const nvk_rt *rt, const nvk_vertex_input *vin, uint32_t samples, const nvk_tess_desc *td,
                                  nvk_pipeline *out_)
+{
+    return nvmtl_vk_pipeline_create_nir_layout(vnir, vres, fnir, fres, rt, vin, samples, td, out_, 0);
+}
+
+// Round 13: the AIR-to-NIR road's GL uniform-buffer variant, as nvmtl_vk_pipeline_try_gl_uniform makes the SPIR-V road's
+// (the stages the frontend made with NVMTL_AIR_NIR_GL_UNIFORM read slot[s] - 1 from binding 641 of their set, extent[s]
+// bytes; a stage with slot 0 is the base's). Whether to ask the frontend for it at all: the promotion on, as the SPIR-V
+// road's, with the frontend's limit the device's.
+int nvmtl_vk_gl_uniform_nir_on(void)
+{
+    return nvmtl_uniform_cbuf_on() && g_glUniformLayout && g_cbuf_limit == NVMTL_AIR_NIR_GL_UNIFORM_LIMIT;
+}
+void nvmtl_vk_pipeline_gl_uniform_nir(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir,
+                                      const struct nvmtl_air_nir_result *fres, const uint32_t slot[2], const uint32_t extent[2],
+                                      const nvk_rt *rt, const nvk_vertex_input *vin, uint32_t samples, nvk_pipeline *base)
+{
+    if (!base || !base->pipe || base->gl_uniform_alt || !nvmtl_vk_gl_uniform_nir_on()) return;
+    base->gl_uniform_tracked = 1;
+    if (g_cbuf_stats) atomic_fetch_add_explicit(&g_cbuf_pipeline_attempts, 1, memory_order_relaxed);
+    if (!slot[0] && !slot[1]) return;
+    nvk_pipeline *candidate = calloc(1, sizeof *candidate);
+    if (!candidate) return;
+    if (nvmtl_vk_pipeline_create_nir_layout(vnir, vres, fnir, fres, rt, vin, samples, NULL, candidate, 1)) {
+        free(candidate);
+        if (g_cbuf_stats) syslog(LOG_NOTICE, "NullMoth: uniform-cbuf: optimized pipeline compilation refused on the AIR-to-NIR road; original kept");
+        nvlog("uniform-cbuf: optimized GL pipeline refused on the AIR-to-NIR road; original kept"); return;
+    }
+    memcpy(candidate->gl_uniform_slot, slot, sizeof candidate->gl_uniform_slot);
+    memcpy(candidate->gl_uniform_range, extent, sizeof candidate->gl_uniform_range);
+    base->gl_uniform_alt = candidate;
+    if (g_cbuf_stats) atomic_fetch_add_explicit(&g_cbuf_pipeline_promoted, 1, memory_order_relaxed);
+    nvlog("uniform-cbuf: GL pipeline ready on the AIR-to-NIR road (vertex slot %d, %u B; fragment slot %d, %u B); original retained",
+          (int)slot[0] - 1, extent[0], (int)slot[1] - 1, extent[1]);
+    static _Atomic unsigned reported;
+    if (atomic_fetch_add_explicit(&reported, 1, memory_order_relaxed) < 4 || g_cbuf_stats)
+        syslog(LOG_NOTICE, "NullMoth: uniform-cbuf: GL pipeline ready on the AIR-to-NIR road (vertex slot %d, %u B; fragment slot %d, %u B); original retained",
+               (int)slot[0] - 1, extent[0], (int)slot[1] - 1, extent[1]);
+}
+
+static int nvmtl_vk_pipeline_create_nir_layout(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir,
+                                               const struct nvmtl_air_nir_result *fres, const nvk_rt *rt,
+                                               const nvk_vertex_input *vin, uint32_t samples, const nvk_tess_desc *td,
+                                               nvk_pipeline *out_, int uniform_layout)
 {
     if (!vnir || !fnir || !vres || !fres || !rt || !out_ || !pnvk_air_to_nir || rt->ncol > NVMTL_NCOL) return -1;
     if (nvmtl_vk_init() || ensure_descriptors()) return -1;
@@ -7088,7 +7135,11 @@ int nvmtl_vk_pipeline_create_nir(void *vnir, const struct nvmtl_air_nir_result *
     if (cin && nvmtl_fetch_copy_on()) { nvlog("vk: AIR-to-NIR fragment reads [[color(n)]] while fetch is emulated by copies - not used"); free(tcs); free(tvs); return -1; }
     out->fetch_mask = nvmtl_fbfetch_on() ? cin : 0;
     out->fetch_zero = nvmtl_fbfetch_on() ? 0 : cin;
-    VkDescriptorSetLayout sl2[4] = { g_setLayout, g_setLayout, g_heapLayout, VK_NULL_HANDLE };
+    // a GL uniform-buffer variant's stage sets have binding 641 (g_glUniformLayout), as the SPIR-V road's variant's
+    const VkDescriptorSetLayout resourceLayout = uniform_layout ? g_glUniformLayout : g_setLayout;
+    if (uniform_layout && !g_glUniformLayout) { free(tcs); free(tvs); return -1; }
+    out->gl_uniform_layout = (uint32_t)uniform_layout;
+    VkDescriptorSetLayout sl2[4] = { resourceLayout, resourceLayout, g_heapLayout, VK_NULL_HANDLE };
     uint32_t nsl = g_heapSet ? 3 : 2;
     if (cin) {
         pthread_mutex_lock(&g_desc_lock); const int fl = nvmtl_fetch_layouts_locked(); pthread_mutex_unlock(&g_desc_lock);

@@ -154,7 +154,7 @@ def render_fallback(s):
 
 RENDER_REFUSALS = ('if (noFrag || !ff)', 'if (vf->_spirvOnly || ff->_spirvOnly)', 'if (getenv("NVMTL_BDA_PROBE_FILE"))',
                    'if (a8mask && !g_air_nir_v11)', 'if (amplified)', 'if (tess && !g_air_nir_v8)',
-                   'if (nvmtl_gl_uniform_index(vf) < 32 || nvmtl_gl_uniform_index(ff) < 32)',
+                   'if (!g_air_nir_v11 && (nvmtl_gl_uniform_index(vf) < 32 || nvmtl_gl_uniform_index(ff) < 32))',
                    'if (!ff->_spirvLazy && nvmtl_spirv_fetch_mask(ff->_spirv.bytes, ff->_spirv.length) && !nvmtl_air_nir_fetch_ok())',
                    'if (!g_air_nir_v11 && !ff->_spirvLazy && nvmtl_spirv_stencil_emu(ff->_spirv.bytes, ff->_spirv.length))',
                    'if (samplePayload && samplePayload != [NSNull null])', 'nvmtl_app_profile_edit_module(g_app_profile')
@@ -169,7 +169,7 @@ def tess_road(s):
     fl = body(an, 'static uint32_t nvmtl_air_nir_flags(uint32_t extra, BOOL render)')
     rp = body(an, 'int nvmtl_air_nir_render_pipeline(')
     spv = body(vk, 'const void *vin_, uint32_t samples, const nvk_tess_desc *td, const nvk_rt *rt, void *out_, int uniform_layout)\n{')
-    nirp = body(vk, 'int nvmtl_vk_pipeline_create_nir(')
+    nirp = body(vk, 'static int nvmtl_vk_pipeline_create_nir_layout(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir,\n                                               const struct nvmtl_air_nir_result *fres, const nvk_rt *rt,\n                                               const nvk_vertex_input *vin, uint32_t samples, const nvk_tess_desc *td,\n                                               nvk_pipeline *out_, int uniform_layout)\n{')
     m = body(dv, '- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err {')
     # the modes the SPIR-V road sets on its module, the same expressions in the road's request
     modes = ('td->partition == 2 ? 3' in spv and 'td->partition == 3 ? 2' in spv and '((td->winding == 0) != fl) ? 5 : 4' in spv
@@ -187,7 +187,7 @@ def tess_road(s):
 def fetch_road(s):
     an, vk = strip_comments(s["plugin/NVMTLAirNir.m"]), strip_comments(s["plugin/nvmtl_vk.c"])
     fl = body(an, 'static uint32_t nvmtl_air_nir_flags(uint32_t extra, BOOL render)')
-    nirp = body(vk, 'int nvmtl_vk_pipeline_create_nir(')
+    nirp = body(vk, 'static int nvmtl_vk_pipeline_create_nir_layout(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir,\n                                               const struct nvmtl_air_nir_result *fres, const nvk_rt *rt,\n                                               const nvk_vertex_input *vin, uint32_t samples, const nvk_tess_desc *td,\n                                               nvk_pipeline *out_, int uniform_layout)\n{')
     return ('(render && nvmtl_air_nir_fetch_ok() ? NVMTL_AIR_NIR_COLOR_INPUTS : 0)' in fl
             and 'return g_air_nir_v6 && !nvmtl_vk_fetch_copy_active();' in an
             and 'out->fetch_mask = nvmtl_fbfetch_on() ? cin : 0;' in nirp and 'out->fetch_zero = nvmtl_fbfetch_on() ? 0 : cin;' in nirp
@@ -221,7 +221,7 @@ def render_link(s):
 def fragment_set(s):
     fe = strip_comments(s["nvk/air/nvk_air_to_nir.c"])
     return ('t->set = t->stage == NVMTL_AIR_NIR_STAGE_FRAGMENT ? NVMTL_AIR_NIR_FRAGMENT_SET : 0;' in fe and
-            fe.count('.desc_set = t->set') == 2 and fe.count('descriptor_set = t->set') >= 2 and
+            fe.count('.desc_set = t->set') == 3 and fe.count('descriptor_set = t->set') >= 2 and
             not re.search(r'desc(riptor)?_set = 0', fe))
 
 # --- phase 4 (round 5): functions made without the translator --------------------------------------------------------

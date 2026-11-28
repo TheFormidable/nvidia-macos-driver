@@ -79,6 +79,10 @@ def reflect_main(args):
             if f[0] == "NOTEXT":
                 counts["file does not parse"] += 1
                 continue
+            if f[0] == "GLU":
+                # round 13 (AIRSWEEP_GL=1): a GL program's stage asked for its uniform-buffer variant
+                o.write(line if line.endswith("\n") else line + "\n")
+                continue
             if f[0] == "DSC" and len(f) >= 7:
                 # round 9: the buffers the translator keeps as descriptors (airsweep.c), asked for or (AIRSWEEP_KEPT_ALL) not
                 wanted, kept, st2 = f[4], f[5], f[6]

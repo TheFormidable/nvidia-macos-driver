@@ -492,6 +492,7 @@ struct air_tr {
    bool si_given, si_bad;
    bool si_zero;                /* a [[stage_in]] member read as 0 for the reflection only (NVMTL_AIR_NIR_REFLECT_ONLY) */
    nir_variable *vpidx_var;     /* round 13: a fragment's [[viewport_array_index]] input */
+   uint32_t gl_extent;          /* round 13: the GL uniform buffer's bytes read through binding 641 (NVMTL_AIR_NIR_GL_UNIFORM) */
    unsigned si_na, si_nl;
    struct { uint32_t attribute, buffer, offset, format; } si_attr[16];
    struct { uint32_t buffer, stride, step, rate; } si_layout[31];
@@ -10463,6 +10464,125 @@ air_guard_helpers(nir_shader *nir)
    nir_progress(true, impl, nir_metadata_none);
 }
 
+/* ---- round 13: the GL uniform buffer's variant (NVMTL_AIR_NIR_GL_UNIFORM) ---- */
+
+/* The SPIR-V road's GL uniform-buffer variant (the plugin's nvmtl_vk_pipeline_try_gl_uniform; the translator's wrapper
+ * uniform_cbuf.rs promote): the GL program's uniform buffer, only read, in 32-bit words at offsets known when the
+ * shader is made, is read from the dynamic uniform buffer the pipeline binds at binding 641 of the stage's set (from the
+ * buffer's offset, gl_extent bytes) instead of through its address. The draw takes this variant only when the bound
+ * buffer holds those bytes (nvmtl_uniform_cbuf_pick), so it reads what the address would. Every use of the table's
+ * entry of the slot must be an add of a constant or a load of 32-bit components at a word offset; anything else, and a
+ * shader that does not read the buffer, is refused, and the plugin keeps the pipeline that reads it through the table,
+ * as the SPIR-V road keeps its module when the promotion declines. */
+struct air_gl_load {
+   nir_intrinsic_instr *load;
+   uint32_t off;
+};
+
+static void
+air_gl_walk(struct air_tr *t, nir_def *addr, uint64_t off, struct util_dynarray *loads, unsigned depth)
+{
+   if (depth > 16)
+      unsupported(t, "the GL uniform buffer's address through more than 16 adds");
+   nir_foreach_use_including_if(src, addr) {
+      if (nir_src_is_if(src))
+         unsupported(t, "the GL uniform buffer's address as a condition");
+      nir_instr *u = nir_src_use_instr(src);
+      if (u->type == nir_instr_type_alu && nir_instr_as_alu(u)->op == nir_op_iadd) {
+         nir_alu_instr *alu = nir_instr_as_alu(u);
+         const unsigned other = &alu->src[0].src == src ? 1 : 0;
+         if (!nir_src_is_const(alu->src[other].src) || alu->def.num_components != 1)
+            unsupported(t, "the GL uniform buffer read at an offset not known when the shader is made");
+         const uint64_t k = nir_src_comp_as_uint(alu->src[other].src, alu->src[other].swizzle[0]);
+         if (k > NVMTL_AIR_NIR_GL_UNIFORM_LIMIT || off + k > NVMTL_AIR_NIR_GL_UNIFORM_LIMIT)
+            unsupported(t, "the GL uniform buffer read past %u bytes", NVMTL_AIR_NIR_GL_UNIFORM_LIMIT);
+         air_gl_walk(t, &alu->def, off + k, loads, depth + 1);
+         continue;
+      }
+      if (u->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(u);
+         if (in->intrinsic == nir_intrinsic_load_global && &in->src[0] == src) {
+            if (in->def.bit_size != 32 || in->def.num_components < 1 || in->def.num_components > 4 || (off & 3))
+               unsupported(t, "a load of the GL uniform buffer that is not 32-bit words at a word offset");
+            if (off + 4u * in->def.num_components > NVMTL_AIR_NIR_GL_UNIFORM_LIMIT)
+               unsupported(t, "the GL uniform buffer read past %u bytes", NVMTL_AIR_NIR_GL_UNIFORM_LIMIT);
+            struct air_gl_load l = { in, (uint32_t)off };
+            util_dynarray_append(loads, l);
+            t->gl_extent = MAX2(t->gl_extent, (uint32_t)off + 4u * in->def.num_components);
+            continue;
+         }
+      }
+      unsupported(t, "the GL uniform buffer's address is used other than to read it");
+   }
+}
+
+static void
+air_gl_uniform(struct air_tr *t)
+{
+   const uint32_t slot = t->req->size >= offsetof(struct nvmtl_air_nir_request, gl_uniform_buffer) + sizeof t->req->gl_uniform_buffer
+                         ? t->req->gl_uniform_buffer : ~0u;
+   if (slot >= 32)
+      unsupported(t, "a GL uniform buffer at [[buffer(%u)]]", slot);
+   if (t->table_mode != nir_var_mem_ubo)
+      unsupported(t, "the GL uniform buffer's variant with the table a storage buffer");
+   if (t->desc_mask & (1u << slot))
+      unsupported(t, "the GL uniform buffer read through its storage-buffer descriptor");
+   if (!t->table || !(t->buffer_mask & (1u << slot)))
+      unsupported(t, "the shader does not read the GL uniform buffer");
+   nir_function_impl *impl = nir_shader_get_entrypoint(t->nir);
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, t->nir, nir_opt_copy_prop);
+      NIR_PASS(progress, t->nir, nir_opt_constant_folding);
+      NIR_PASS(progress, t->nir, nir_opt_algebraic);
+      NIR_PASS(progress, t->nir, nir_opt_cse);
+      NIR_PASS(progress, t->nir, nir_opt_dce);
+   } while (progress);
+   struct util_dynarray loads;
+   util_dynarray_init(&loads, t->mem);
+   unsigned entries = 0;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic != nir_intrinsic_load_deref)
+            continue;
+         nir_deref_instr *d = nir_src_as_deref(in->src[0]);
+         nir_deref_instr *p = d && d->deref_type == nir_deref_type_array ? nir_deref_instr_parent(d) : NULL;
+         if (!p || p->deref_type != nir_deref_type_cast || !nir_deref_mode_is(p, nir_var_mem_ubo) ||
+             p->parent.ssa != t->table || !nir_src_is_const(d->arr.index) || nir_src_as_uint(d->arr.index) != slot)
+            continue;
+         entries++;
+         air_gl_walk(t, &in->def, 0, &loads, 0);
+      }
+   }
+   if (!entries || !t->gl_extent)
+      unsupported(t, "the shader does not read the GL uniform buffer");
+   nir_builder bb = nir_builder_at(nir_before_impl(impl));
+   const nir_address_format fmt = t->table_format;
+   nir_def *index = nir_vulkan_resource_index(&bb, nir_address_format_num_components(fmt), nir_address_format_bit_size(fmt),
+                                              nir_imm_int(&bb, 0), .desc_set = t->set, .binding = NVMTL_AIR_NIR_GL_UNIFORM_BINDING,
+                                              .desc_type = nir_descriptor_type_uniform_buffer);
+   nir_def *desc = nir_load_vulkan_descriptor(&bb, nir_address_format_num_components(fmt), nir_address_format_bit_size(fmt),
+                                              index, .desc_type = nir_descriptor_type_uniform_buffer);
+   const struct glsl_type *words = glsl_array_type(glsl_uint_type(), t->gl_extent / 4, 4);
+   util_dynarray_foreach(&loads, struct air_gl_load, l) {
+      nir_builder b = nir_builder_at(nir_before_instr(&l->load->instr));
+      nir_deref_instr *c = nir_build_deref_cast(&b, desc, nir_var_mem_ubo, words, 0);
+      c->cast.align_mul = 4;
+      c->cast.align_offset = 0;
+      nir_def *w[4];
+      for (unsigned k = 0; k < l->load->def.num_components; k++)
+         w[k] = nir_load_deref_with_access(&b, nir_build_deref_array_imm(&b, c, l->off / 4 + k),
+                                           ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def_replace(&l->load->def, nir_vec(&b, w, l->load->def.num_components));
+   }
+   NIR_PASS(_, t->nir, nir_opt_dce);
+   t->buffer_mask &= ~(1u << slot);
+}
+
 static nir_shader *
 air_translate(struct air_tr *t, const struct nvk_physical_device *pdev, const struct vk_pipeline_robustness_state *rs)
 {
@@ -10579,6 +10699,8 @@ air_translate(struct air_tr *t, const struct nvk_physical_device *pdev, const st
    }
    NIR_PASS(_, t->nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, t->nir, nir_opt_dce);
+   if (t->req->flags & NVMTL_AIR_NIR_GL_UNIFORM)
+      air_gl_uniform(t);
    if (!kernel)
       nir_shader_gather_info(t->nir, nir_shader_get_entrypoint(t->nir));
    nir_validate_shader(t->nir, "after AIR to NIR");
@@ -10988,6 +11110,8 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
          res->tess_inputs[i].array_length = t->tess_in[i].array_length;
       }
    }
+   if (res->size >= offsetof(struct nvmtl_air_nir_result, gl_uniform_extent) + sizeof res->gl_uniform_extent)
+      res->gl_uniform_extent = t->out ? t->gl_extent : 0;
    if (res->size >= offsetof(struct nvmtl_air_nir_result, reflection_why) + sizeof res->reflection_why &&
        (req->flags & NVMTL_AIR_NIR_REFLECT) && t->out) {
       if (t->rf_json) {

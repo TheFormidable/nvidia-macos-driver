@@ -442,6 +442,13 @@ void nvmtl_vk_pipeline_try_gl_uniform(const void *vs, size_t vn, const void *fs,
 int  nvmtl_vk_pipeline_create_nir(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir, const struct nvmtl_air_nir_result *fres,
                                   const nvk_rt *rt, const nvk_vertex_input *vin, uint32_t samples, const nvk_tess_desc *td,
                                   nvk_pipeline *out);
+/* Round 13: the road's GL uniform-buffer variant of base (nvmtl_vk_pipeline_try_gl_uniform's on the SPIR-V road): whether
+   to ask the frontend for its stages, and the variant made of them (slot[s]: the stage's GL slot + 1, 0 for the base's
+   stage; extent[s]: its bytes read through binding 641) */
+int  nvmtl_vk_gl_uniform_nir_on(void);
+void nvmtl_vk_pipeline_gl_uniform_nir(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir,
+                                      const struct nvmtl_air_nir_result *fres, const uint32_t slot[2], const uint32_t extent[2],
+                                      const nvk_rt *rt, const nvk_vertex_input *vin, uint32_t samples, nvk_pipeline *base);
 int  nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p);
 int  nvmtl_vk_fetch_copy(nvk_cmdbuf *c, const nvk_pass *ps, uint32_t mask);   /* after the pass has ended: copy the colour attachments in mask */
 int  nvmtl_vk_cmd_empty_pass(nvk_cmdbuf *c, const nvk_pass *ps);

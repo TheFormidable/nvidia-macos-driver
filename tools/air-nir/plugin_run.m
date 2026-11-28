@@ -1330,7 +1330,8 @@ run_render_test(const struct rtest *t)
          snprintf(why, sizeof why, "%s", r.why);
    }
    /* round 13: a pipeline the draw made (a pixel-sampler variant) must have taken the road, as the driver's log says */
-   if (ok && t->variant_log && !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0"))) {
+   if (ok && t->variant_log && !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0")) &&
+       !(t->needs_cbuf && getenv("NVMTL_UNIFORM_CBUF") && !strcmp(getenv("NVMTL_UNIFORM_CBUF"), "0"))) {
       char lp[2048], line[4096];
       snprintf(lp, sizeof lp, "%s/driver.log", out_dir);
       FILE *lf = fopen(lp, "r");
