@@ -584,6 +584,21 @@ ramp_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_vpidx (round 13) -------------------------------------------------------------------------------------------- */
+
+/* [[viewport_array_index]] read by the fragment: 0 (one viewport), every pixel (0.25, x / 64, 0.5, 1) */
+static bool
+rvp_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const float want[4] = { 0.25f, (px + 0.5f) / 64.0f, 0.5f, 1.0f };
+         if (!rwant(r, 0, px, py, want, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_a8 (round 13) ----------------------------------------------------------------------------------------------- */
 
 /* an A8Unorm attachment (0) holds the output's alpha, floor(x) / 64 at unorm8, and the float one (1) is as written */
@@ -2407,6 +2422,8 @@ static const struct rtest rtests[] = {
    { "r_stencil", "r_stencil", "rst_vs", "rst_fs", { F32 }, MTLPixelFormatDepth32Float_Stencil8, MTLPrimitiveTypeTriangle, 0, 6, 1, 0,
      NULL, NULL, setup_quad, rst_check, "exact; a [[stencil]] export, emulated per bit on both roads (round 13)", .road = true,
      .stencil = true },
+   { "r_vpidx", "r_vpidx", "rvp_vs", "rvp_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
+     NULL, setup_quad, rvp_check, "1e-6; a fragment's [[viewport_array_index]] (one viewport: 0) (round 13)", .road = true },
    { "r_amp", "r_amp", "ramp_vs", "ramp_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      NULL, setup_quad, ramp_check, "1e-6; [[amplification_id]] and [[amplification_count]] of a pipeline not amplified: 0 and 1, as the translator reads them (round 13)",
      .road = true },

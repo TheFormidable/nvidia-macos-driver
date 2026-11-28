@@ -491,6 +491,7 @@ struct air_tr {
    /* round 13: a kernel's stage-input layout (NVMTL_AIR_NIR_STAGE_IN), as the translator's wrapper parses it */
    bool si_given, si_bad;
    bool si_zero;                /* a [[stage_in]] member read as 0 for the reflection only (NVMTL_AIR_NIR_REFLECT_ONLY) */
+   nir_variable *vpidx_var;     /* round 13: a fragment's [[viewport_array_index]] input */
    unsigned si_na, si_nl;
    struct { uint32_t attribute, buffer, offset, format; } si_attr[16];
    struct { uint32_t buffer, stride, step, rate; } si_layout[31];
@@ -2252,6 +2253,21 @@ air_bind_stage_input(struct air_tr *t, const struct air_arg *a, unsigned i)
       if (ty.is_pointer || ty.is_float || ty.components != 1 || air_is_aggregate(lty) || ty.bits < 8 || ty.bits > 64)
          unsupported(t, "%s of type %s", k, a->type_name ? a->type_name : "?");
       air_set(t, a->param, nir_imm_intN_t(b, !strcmp(k, "air.amplification_count") ? 1 : 0, ty.bits), AIR_VALUE, 0);
+      return true;
+   }
+   /* Round 13: a fragment's [[viewport_array_index]], as the translator reads it (stage_input/mod.rs: a flat uint Input
+    * with BuiltIn ViewportIndex, converted to the argument's type), which spirv_to_nir makes a flat shader input at
+    * VARYING_SLOT_VIEWPORT */
+   if (fs && !strcmp(k, "air.viewport_array_index")) {
+      struct air_type ty = air_type_of(t, lty);
+      if (air_is_aggregate(lty) || ty.is_pointer || ty.is_float || ty.components != 1 || ty.bits > 32)
+         unsupported(t, "%s of type %s", k, a->type_name ? a->type_name : "?");
+      if (!t->vpidx_var) {
+         t->vpidx_var = nir_variable_create(t->nir, nir_var_shader_in, glsl_uint_type(), "air.viewport_array_index");
+         t->vpidx_var->data.location = VARYING_SLOT_VIEWPORT;
+         t->vpidx_var->data.interpolation = INTERP_MODE_FLAT;
+      }
+      air_set(t, a->param, air_io_narrow(b, nir_load_var(b, t->vpidx_var), &ty), AIR_VALUE, 0);
       return true;
    }
    if ((vs && !strcmp(k, "air.vertex_input")) || (fs && !strcmp(k, "air.fragment_input"))) {
