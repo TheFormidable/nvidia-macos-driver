@@ -487,6 +487,7 @@ struct air_tr {
    char *rf_json;
    const char *rf_why;
    struct air_tx *tx;           /* round 13: the translator's reflection-time evaluation of the static initializers */
+   uint32_t a8_targets;         /* round 13: the A8Unorm colour attachments (NVMTL_AIR_NIR_A8_TARGETS) */
    bool tx_ok;
 };
 
@@ -494,6 +495,7 @@ struct air_tr {
 struct air_output {
    bool dropped;                   /* it exists only under a function constant that is false: nothing is written */
    bool stencil;                   /* round 13: [[stencil]], emulated (NVMTL_AIR_NIR_STENCIL_EMU): no variable */
+   bool a8;                        /* round 13: a float4 output to an A8Unorm attachment: its alpha in all four lanes */
    nir_variable *var;
    unsigned array;                 /* clip distances: the length of the compact array, else 0 */
    enum glsl_base_type base;       /* of the variable's components (32-bit) */
@@ -2318,6 +2320,8 @@ air_bind_stage_input(struct air_tr *t, const struct air_arg *a, unsigned i)
                      air_has_fc_values(t) ? "the request does not give" : "(the request has no function-constant values)");
       if (a->rt_index >= 8)
          unsupported(t, "a [[color(%llu)]] input", (unsigned long long)a->rt_index);
+      if (t->a8_targets >> a->rt_index & 1)
+         unsupported(t, "a [[color(%llu)]] read of an A8Unorm attachment (the SPIR-V road remaps it)", (unsigned long long)a->rt_index);
       if (air_is_aggregate(lty))
          unsupported(t, "the [[color(n)]] input %s of type %s", name, a->type_name ? a->type_name : "?");
       const struct air_type ty = air_type_of(t, lty);
@@ -2559,6 +2563,10 @@ air_bind_outputs(struct air_tr *t)
       }
       o->var = nir_variable_create(t->nir, nir_var_shader_out, glsl_vector_type(o->base, o->components), vname);
       o->var->data.location = slot;
+      /* round 13: an output to an A8Unorm attachment (NVMTL_AIR_NIR_A8_TARGETS), not a dual source's second: a float4
+       * (32-bit once widened, as the translator's output variable is) stores its alpha in every lane (a8_splat_alpha) */
+      o->a8 = !vs && slot >= FRAG_RESULT_DATA0 && !rt_index && (t->a8_targets >> (slot - FRAG_RESULT_DATA0) & 1) &&
+              o->base == GLSL_TYPE_FLOAT && o->components == 4;
       o->var->data.index = !vs && slot >= FRAG_RESULT_DATA0 && rt_index ? 1 : 0;
       if (!vs && o->base != GLSL_TYPE_FLOAT && slot >= FRAG_RESULT_DATA0)
          o->var->data.interpolation = INTERP_MODE_FLAT;
@@ -2604,7 +2612,10 @@ air_store_outputs(struct air_tr *t, LLVMValueRef value)
          nir_terminate_if(b, nir_iand(b, missing, nir_ine_imm(b, bit, 0)));
          continue;
       }
-      nir_store_var(b, o->var, air_io_widen(b, e->def, o->base), BITFIELD_MASK(o->components));
+      nir_def *w = air_io_widen(b, e->def, o->base);
+      if (o->a8)
+         w = nir_swizzle(b, w, (unsigned[]){ 3, 3, 3, 3 }, 4);
+      nir_store_var(b, o->var, w, BITFIELD_MASK(o->components));
    }
 }
 
@@ -10273,6 +10284,9 @@ air_translate(struct air_tr *t, const struct nvk_physical_device *pdev, const st
       }
    }
 
+   if ((t->req->flags & NVMTL_AIR_NIR_A8_TARGETS) &&
+       t->req->size >= offsetof(struct nvmtl_air_nir_request, a8_targets) + sizeof t->req->a8_targets)
+      t->a8_targets = t->req->a8_targets;   /* round 13 */
    if (t->req->flags & NVMTL_AIR_NIR_ARGBUF)
       air_ab_detect(t, args_node);
    air_bind_arguments(t, args_node);

@@ -328,9 +328,21 @@ static void nvmtl_air_nir_local(NVMTLFunction *f, uint32_t local[3])
 // The buffers the translator's module keeps as storage-buffer descriptors, and how it reads and writes them (round 10)
 struct nvmtl_air_nir_kept { uint32_t mask, guarded; uint8_t bits[32]; };
 
+static int nvmtl_air_nir_translate_a8(NVMTLFunction *f, NSDictionary *tgLen, uint32_t flags, const uint32_t local[3],
+                                      NSDictionary<NSString *, NSNumber *> *varyings, NSDictionary *samplers,
+                                      const struct nvmtl_air_nir_kept *descriptors, const uint32_t *tess, uint32_t a8,
+                                      struct nvmtl_air_nir_result *res);
 static int nvmtl_air_nir_translate(NVMTLFunction *f, NSDictionary *tgLen, uint32_t flags, const uint32_t local[3],
                                    NSDictionary<NSString *, NSNumber *> *varyings, NSDictionary *samplers,
                                    const struct nvmtl_air_nir_kept *descriptors, const uint32_t *tess, struct nvmtl_air_nir_result *res)
+{
+    return nvmtl_air_nir_translate_a8(f, tgLen, flags, local, varyings, samplers, descriptors, tess, 0, res);
+}
+// ... with the A8Unorm colour attachments of the pipeline (round 13, version 11: NVMTL_AIR_NIR_A8_TARGETS)
+static int nvmtl_air_nir_translate_a8(NVMTLFunction *f, NSDictionary *tgLen, uint32_t flags, const uint32_t local[3],
+                                      NSDictionary<NSString *, NSNumber *> *varyings, NSDictionary *samplers,
+                                      const struct nvmtl_air_nir_kept *descriptors, const uint32_t *tess, uint32_t a8,
+                                      struct nvmtl_air_nir_result *res)
 {
     memset(res, 0, sizeof *res); res->size = sizeof *res;
     const char *text = f->_air.UTF8String;
@@ -389,6 +401,7 @@ static int nvmtl_air_nir_translate(NVMTLFunction *f, NSDictionary *tgLen, uint32
         req.descriptor_store_guarded = descriptors->guarded;
     }
     if (tess) { req.tess_spacing = tess[0]; req.tess_order = tess[1]; }   /* read with NVMTL_AIR_NIR_TESS only */
+    if (a8) { req.flags |= NVMTL_AIR_NIR_A8_TARGETS; req.a8_targets = a8; }
     return pnvk_air_to_nir((void *)g_dev, &req, res);
 }
 
@@ -567,7 +580,7 @@ static void nvmtl_nirwarm_kick(NVMTLFunction *f, NSString *mine) {
             NSDictionary *sm = [k[@"samplers"] isKindOfClass:[NSDictionary class]] ? k[@"samplers"] : nil;
             if (!size || ![k[@"flags"] isKindOfClass:[NSNumber class]] || (vy && ![k[@"stage"] isKindOfClass:[NSString class]])) continue;
             NSMutableDictionary *stageKey = vy ? [NSMutableDictionary dictionary] : nil;
-            for (NSString *sk in @[ @"stage", @"vertex_descriptor", @"tess" ]) if (vy && k[sk]) stageKey[sk] = k[sk];
+            for (NSString *sk in @[ @"stage", @"vertex_descriptor", @"tess", @"a8" ]) if (vy && k[sk]) stageKey[sk] = k[sk];
             tf->_stage = vy ? k[@"stage"] : @"kernel";
             const uint32_t flags = [k[@"flags"] unsignedIntValue];
             __block struct nvmtl_air_nir_kept kept; memset(&kept, 0, sizeof kept);
@@ -640,7 +653,9 @@ static int nvmtl_air_nir_shader_with(NVMTLFunction *f, NSDictionary *tgLen, uint
     NSArray *tk = [stageKey[@"tess"] isKindOfClass:[NSArray class]] && [stageKey[@"tess"] count] == 2 ? stageKey[@"tess"] : nil;
     const uint32_t tess[2] = { [tk[0] unsignedIntValue], [tk[1] unsignedIntValue] };
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    const int st = nvmtl_air_nir_translate(f, tgLen, flags, local, varyings, samplers, descriptors, tk ? tess : NULL, res);
+    // an A8Unorm target's fragment stage: its mask is in its key (stageKey "a8"), round 13
+    const uint32_t a8 = [stageKey[@"a8"] isKindOfClass:[NSNumber class]] ? [stageKey[@"a8"] unsignedIntValue] : 0;
+    const int st = nvmtl_air_nir_translate_a8(f, tgLen, flags, local, varyings, samplers, descriptors, tk ? tess : NULL, a8, res);
     if (warm && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 >= nvmtl_fcwarm_record_ns())
         nvmtl_nirwarm_record(nvmtl_air_state(f->_air), @"nir1", tail);
     if (st != NVMTL_AIR_NIR_OK) {
@@ -1152,7 +1167,7 @@ BOOL nvmtl_air_nir_render_wanted(NVMTLFunction *vf, NVMTLFunction *ff, BOOL noFr
     if (!vf->_air.length || !ff->_air.length) { *why = @"a stage has no AIR (a variant made from SPIR-V)"; return NO; }
     if (vf->_spirvOnly || ff->_spirvOnly) { *why = @"a stage's AIR is the translator's rewrite (a stage-in layout)"; return NO; }
     if (getenv("NVMTL_BDA_PROBE_FILE")) { *why = @"a replacement module may be configured (NVMTL_BDA_PROBE_FILE)"; return NO; }
-    if (a8mask) { *why = @"it renders to an A8 target (its fragment stage is the translator's A8 variant)"; return NO; }
+    if (a8mask && !g_air_nir_v11) { *why = @"it renders to an A8 target (its fragment stage is the translator's A8 variant) and this NVK's frontend is older than version 11"; return NO; }
     if (amplified) { *why = @"vertex amplification (its stages are the translator's multiview variants)"; return NO; }
     // A stage newFunctionWithName: made without the translator (phase 4) has no SPIR-V to read: the frontend translated it,
     // and it refuses [[stencil]] outputs, and [[color(n)]] inputs unless it was asked for them (nvmtl_air_nir_fetch_ok), so
@@ -1250,7 +1265,9 @@ static int nvmtl_air_nir_render_pipeline_marked(NVMTLFunction *vf, NVMTLFunction
     if (nvmtl_air_nir_shader(vf, nil, NVMTL_AIR_NIR_ALIGN4, one, vv, vkey,
                              vf->_samplerStates, &vres, &vn, &stageWhy, &path, &memoKey, &vhit, &vk8)) {
         *why = [NSString stringWithFormat:@"vertex %@: %@", vf->_fname, stageWhy ?: @"?"]; return -1; }
-    if (nvmtl_air_nir_shader(ff, nil, NVMTL_AIR_NIR_ALIGN4, one, fv, @{ @"stage": @"fragment" },
+    // round 13: a pipeline with A8Unorm attachments, its fragment stage storing alpha in their red lanes (version 11)
+    NSDictionary *fkey = rt->a8_mask ? @{ @"stage": @"fragment", @"a8": @(rt->a8_mask) } : @{ @"stage": @"fragment" };
+    if (nvmtl_air_nir_shader(ff, nil, NVMTL_AIR_NIR_ALIGN4, one, fv, fkey,
                              ff->_samplerStates, &fres, &fn, &stageWhy, &path, &memoKey, &fhit, &fk8)) {
         pnvk_air_nir_free(vn);
         *why = [NSString stringWithFormat:@"fragment %@: %@", ff->_fname, stageWhy ?: @"?"]; return -1; }

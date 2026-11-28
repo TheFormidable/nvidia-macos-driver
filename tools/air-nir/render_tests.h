@@ -579,6 +579,28 @@ ramp_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_a8 (round 13) ----------------------------------------------------------------------------------------------- */
+
+/* an A8Unorm attachment (0) holds the output's alpha, floor(x) / 64 at unorm8, and the float one (1) is as written */
+static bool
+ra8_check(struct rrun *r)
+{
+   const uint8_t *a = r->back[0].contents;
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const float x = (float)px / 64.0f;
+         const unsigned want = (unsigned)lrintf((float)(__fp16)x * 255.0f), got = a[py * RW + px];
+         if (got > want + 1 || got + 1 < want) {
+            snprintf(r->why, sizeof r->why, "A8 (%u, %u) = %u, expected %u", px, py, got, want);
+            return false;
+         }
+         const float want1[4] = { 0.25f, x, 0.75f, 0.5f };
+         if (!rwant(r, 1, px, py, want1, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_stencil (round 13) ------------------------------------------------------------------------------------------ */
 
 /* a fragment's [[stencil]] export: every pixel's stencil the value it exported, (7 x + 13 y) & 0xff, on both roads (the
@@ -2326,6 +2348,8 @@ static const struct rtest rtests[] = {
      NULL, setup_quad, rfc_check, "1e-6" },
    { "r_buffers", "r_buffers", "rb_vs", "rb_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      NULL, rb_setup, rb_check, "exact" },
+   { "r_a8", "r_a8", "ra8_vs", "ra8_fs", { MTLPixelFormatA8Unorm, F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0,
+     NULL, NULL, setup_quad, ra8_check, "1/255; an A8Unorm attachment beside an RGBA32Float one (round 13)", .road = true },
    { "r_stencil", "r_stencil", "rst_vs", "rst_fs", { F32 }, MTLPixelFormatDepth32Float_Stencil8, MTLPrimitiveTypeTriangle, 0, 6, 1, 0,
      NULL, NULL, setup_quad, rst_check, "exact; a [[stencil]] export, emulated per bit on both roads (round 13)", .road = true,
      .stencil = true },

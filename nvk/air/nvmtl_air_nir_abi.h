@@ -187,6 +187,12 @@
                                                  * NVMTL_AIR_NIR_FS_STENCIL_EMU). Without it such a function is refused, as
                                                  * before. */
 #define NVMTL_AIR_NIR_STENCIL_EMU_OFFSET 160u   /* native::stencil_export::STENCIL_EXPORT_PUSH_OFFSET */
+#define NVMTL_AIR_NIR_A8_TARGETS    (1u << 22)  /* request.a8_targets names the A8Unorm colour attachments, bit per
+                                                 * [[color(n)]]: Vulkan's R8 image holds Metal's alpha in its red lane, and
+                                                 * a fragment's 32-bit float4 output to one stores its alpha in all four
+                                                 * lanes (the translator's a8_render_target_mask, stage_output's
+                                                 * a8_splat_alpha); any other output there is stored as it is, and a
+                                                 * [[color(n)]] read of one is refused. Without it a8_targets is not read. */
 
 /* request.descriptor_elem_bits[n]: elements of more than one scalar width, typed member by member (round 11) */
 #define NVMTL_AIR_NIR_ELEM_MIXED     1u
@@ -299,7 +305,8 @@ struct nvmtl_air_nir_request {
     * refused. An older frontend reads NVMTL_AIR_NIR_ELEM_MIXED as a width it does not take, and refuses as before. */
    uint8_t descriptor_elem_bits[32];
    uint32_t descriptor_store_guarded;
-   uint32_t reserved8;
+   /* Since version 11, read only with NVMTL_AIR_NIR_A8_TARGETS (reserved before, 0) */
+   uint32_t a8_targets;
 };
 #define NVMTL_AIR_NIR_REQUEST_V1_SIZE 176u   /* the request without the fc_* fields */
 #define NVMTL_AIR_NIR_REQUEST_V3_SIZE 208u   /* the request without the varying_* fields */
