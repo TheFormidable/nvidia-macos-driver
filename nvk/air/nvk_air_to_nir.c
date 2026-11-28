@@ -4420,9 +4420,12 @@ air_bind_texture(struct air_tr *t, const struct air_arg *a, unsigned i)
    x->storage = !strcmp(access, "air.write") || !strcmp(access, "air.read_write");
    if (!strcmp(access, "air.write"))
       x->access = ACCESS_NON_READABLE;
-   /* a multisampled texture, a depth one too (round 11), is read by sample (txf_ms) and queried; one written stays
-    * refused */
-   if (x->dim == GLSL_SAMPLER_DIM_MS && x->storage)
+   /* a multisampled texture, a depth one too (round 11), is read by sample (txf_ms) and queried. Round 13: a
+    * read_write texture2d_ms (the attachments of the translator's tile rewrite of a multisampled tile function,
+    * tile_imageblock.rs) is a multisampled storage image read and written by sample, as the translator's OpImageRead
+    * and OpImageWrite with Sample (the device's shaderStorageImageMultisample, which the plugin's tile shading checks);
+    * a written array, a depth one or a write-only one stays refused */
+   if (x->dim == GLSL_SAMPLER_DIM_MS && x->storage && (x->array || x->depth || strcmp(access, "air.read_write")))
       unsupported(t, "the multisampled texture %s", a->type_name);
    /* a written texturecube (round 11: write-only; round 12: read_write too): the translator makes a cube it does not
     * sample by direction a 2D-array image (discovery.rs: Dim2D arrayed; a storage image is never sampled) and reads and
@@ -5698,9 +5701,16 @@ air_texture_call(struct air_tr *t, const char *name, LLVMValueRef call, unsigned
    if (write) {
       if (!x->storage)
          unsupported(t, "a write to a texture that is not access::write or read_write");
-      LLVMValueRef coord = ARG(1), layer = NULL, texel, lodv;
+      LLVMValueRef coord = ARG(1), layer = NULL, texel, lodv, samplev = NULL;
       nir_def *cube_layer = NULL;
-      if (x->dim == GLSL_SAMPLER_DIM_CUBE && x->array) {
+      if (x->dim == GLSL_SAMPLER_DIM_MS) {
+         /* round 13: write_texture_2d_ms(texture, coord, sample, texel, lod, access) */
+         samplev = ARG(2);
+         texel = ARG(3);
+         lodv = ARG(4);
+         if (!samplev)
+            unsupported(t, "%s without its sample", name);
+      } else if (x->dim == GLSL_SAMPLER_DIM_CUBE && x->array) {
          /* a texturecube_array (texture, coord, face, slice, texel, lod): the layer slice * 6 + face, as the
           * translator combines it (combine_cube_array_layer) */
          if (!ARG(2) || !ARG(3))
@@ -5732,7 +5742,7 @@ air_texture_call(struct air_tr *t, const char *name, LLVMValueRef call, unsigned
       else
          v = v->bit_size == 32 ? v : x->base == GLSL_TYPE_INT ? nir_i2i32(b, v) : nir_u2u32(b, v);
       nir_deref_instr *d = air_texture_deref(t, x);
-      nir_image_deref_store(b, &d->def, air_pad4(b, c), nir_undef(b, 1, 32), v, nir_imm_int(b, 0),
+      nir_image_deref_store(b, &d->def, air_pad4(b, c), samplev ? air_int32(t, samplev) : nir_undef(b, 1, 32), v, nir_imm_int(b, 0),
                             .image_dim = x->dim, .image_array = x->array, .format = PIPE_FORMAT_NONE,
                             .access = x->access | (x->heap_slot ? ACCESS_NON_UNIFORM : 0), .src_type = air_tex_type(x));
       return true;
@@ -5792,9 +5802,14 @@ air_texture_call(struct air_tr *t, const char *name, LLVMValueRef call, unsigned
       nir_def *color;
       nir_deref_instr *d = air_texture_deref(t, x);
       if (x->storage) {
-         if (lodv && !air_is_zero(lodv))
+         /* round 13: a read_write texture2d_ms's read_texture_2d_ms(texture, read sampler, coord, sample, access): the
+          * sample where a level would be */
+         const bool ms = x->dim == GLSL_SAMPLER_DIM_MS;
+         if (ms && !lodv)
+            unsupported(t, "%s without its sample", name);
+         if (!ms && lodv && !air_is_zero(lodv))
             unsupported(t, "a read of a level other than 0 of a storage texture");
-         color = nir_image_deref_load(b, 4, 32, &d->def, air_pad4(b, c), nir_undef(b, 1, 32), nir_imm_int(b, 0),
+         color = nir_image_deref_load(b, 4, 32, &d->def, air_pad4(b, c), ms ? air_int32(t, lodv) : nir_undef(b, 1, 32), nir_imm_int(b, 0),
                                       .image_dim = x->dim, .image_array = x->array, .format = PIPE_FORMAT_NONE,
                                       .access = x->access | (x->heap_slot ? ACCESS_NON_UNIFORM : 0),
                                       .dest_type = air_tex_type(x));

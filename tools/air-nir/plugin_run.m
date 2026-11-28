@@ -970,9 +970,13 @@ rencode(id<MTLCommandBuffer> cb, const struct rtest *t, struct rrun *r, id<MTLRe
    for (unsigned i = 0; i < RMAXCOL; i++) {
       if (!col[i])
          continue;
-      rp.colorAttachments[i].texture = col[i];
+      rp.colorAttachments[i].texture = r->mscol[i] ? r->mscol[i] : col[i];
       rp.colorAttachments[i].loadAction = MTLLoadActionClear;
       rp.colorAttachments[i].storeAction = MTLStoreActionStore;
+      if (r->mscol[i]) {   /* round 13: resolved into the target read back */
+         rp.colorAttachments[i].resolveTexture = col[i];
+         rp.colorAttachments[i].storeAction = MTLStoreActionMultisampleResolve;
+      }
       rp.colorAttachments[i].clearColor = MTLClearColorMake(clear_col[0], clear_col[1], clear_col[2], clear_col[3]);
    }
    if (r->tile_ps) {
@@ -1137,6 +1141,8 @@ run_render_test(const struct rtest *t)
    }
    for (unsigned i = 0; i < RMAXCOL; i++)
       d.colorAttachments[i].pixelFormat = t->col[i];
+   if (t->samples > 1)
+      d.rasterSampleCount = t->samples;   /* round 13 */
    d.depthAttachmentPixelFormat = t->depth ? t->depth : MTLPixelFormatInvalid;
    if (t->stencil)
       d.stencilAttachmentPixelFormat = t->depth;
@@ -1227,6 +1233,14 @@ run_render_test(const struct rtest *t)
    for (unsigned i = 0; i < RMAXCOL; i++)
       if (t->col[i]) {
          col[i] = rtarget(t->col[i]);
+         if (t->samples > 1) {   /* round 13: the multisampled target the pass draws into, resolved into col[i] */
+            MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t->col[i] width:RW height:RH mipmapped:NO];
+            md.textureType = MTLTextureType2DMultisample;
+            md.sampleCount = t->samples;
+            md.usage = MTLTextureUsageRenderTarget;
+            md.storageMode = MTLStorageModePrivate;
+            r.mscol[i] = [dev newTextureWithDescriptor:md];
+         }
          r.back[i] = rbuf(NULL, (size_t)RW * RH * rbpp(t->col[i]));
       }
    if (t->depth) {
@@ -1372,6 +1386,8 @@ run_render_test(const struct rtest *t)
    [depth release];
    [r.dback release];
    [r.sback release];
+   for (unsigned i = 0; i < RMAXCOL; i++)
+      [r.mscol[i] release];
    [ds release];
    [ps release];
    [vf release];

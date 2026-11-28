@@ -30,6 +30,7 @@ struct rrun {
    unsigned fbuf_off[RMAXBUF];                    /* the offset a fragment buffer is bound at (r_oob_misaligned) */
    id<MTLBuffer> back[RMAXCOL], dback;            /* the attachments, read back */
    id<MTLBuffer> sback;                           /* the stencil, read back (stencil tests) */
+   id<MTLTexture> mscol[RMAXCOL];                 /* the multisampled targets the pass draws into (t->samples > 1) */
    uint8_t tex[16 * 16 * 4];                      /* r_texture's texels */
    uint8_t texn[3][16 * 16 * 4];                  /* r_handlechoice's three textures */
    float pal[16][4];                              /* r_buffers' palette */
@@ -80,6 +81,8 @@ struct rtest {
    const char *needs_env;            /* run only with this variable set to 1 in the environment (skipped otherwise) */
    const char *variant_log;          /* round 13: with the road on, the driver's log must hold this line once the draw ran
                                       * (a pipeline the draw makes, such as a pixel-sampler variant) */
+   unsigned samples;                 /* round 13: multisampled colour targets of this many samples, resolved at the end of
+                                      * the pass into the targets read back (0: one sample) */
    bool stencil;                     /* round 13: depth is a depth-stencil format whose stencil the draw replaces
                                       * (compare always, write mask 0xff, depth compare always), read back into sback */
 };
@@ -2048,6 +2051,55 @@ rtms_setup(struct rrun *r)
    [kf release];
 }
 
+static int rtile_road(struct rrun *r);
+
+/* r_tile_ms_dispatch (round 13): the multisampled tile function over a 4-sample pass, each sample's red plus s / 8, the
+ * attachment resolved: its kernel is the translator's tile rewrite, read_write texture2d_ms attachments by sample */
+static void
+rtmd_setup(struct rrun *r)
+{
+   setup_quad(r);
+   NSError *e = nil;
+   id<MTLFunction> kf = [r->lib newFunctionWithName:@"rtm_tile"];
+   MTLTileRenderPipelineDescriptor *td = [MTLTileRenderPipelineDescriptor new];
+   td.tileFunction = kf;
+   td.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+   td.rasterSampleCount = 4;
+   td.threadgroupSizeMatchesTileSize = YES;
+   r->tile_ps = kf ? [dev newRenderPipelineStateWithTileDescriptor:td options:MTLPipelineOptionNone reflection:nil error:&e] : nil;
+   [kf release];
+   [td release];
+   if (!r->tile_ps)
+      snprintf(r->pre, sizeof r->pre, "no 4-sample tile pipeline of rtm_tile: %s", e.localizedDescription.UTF8String ?: "?");
+}
+
+static bool
+rtmd_check(struct rrun *r)
+{
+   if (r->pre[0]) {
+      snprintf(r->why, sizeof r->why, "%s", r->pre);
+      return false;
+   }
+   const int road = rtile_road(r);
+   const bool road_on = !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0"));
+   if (road < 0)
+      return snprintf(r->why, sizeof r->why, "the tile pipeline holds no compute pipeline"), false;
+   if (road_on && road != 1)
+      return snprintf(r->why, sizeof r->why, "the tile function's compute kernel took the SPIR-V road, which it must not with the "
+                      "road on"), false;
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const __fp16 hx = (__fp16)((px + 0.5f) / 64.0f), hy = (__fp16)((py + 0.5f) / 64.0f);
+         float sum = 0;
+         for (unsigned s = 0; s < 4; s++)
+            sum += (float)(__fp16)((float)hx + (float)(__fp16)(s * 0.125f));
+         const float want[4] = { sum / 4.0f, (float)hy, 0.25f, 1 };
+         if (!rwant(r, 0, px, py, want, 4, 1e-3f))
+            return false;
+      }
+   return true;
+}
+
 static bool
 rtms_check(struct rrun *r)
 {
@@ -2463,6 +2515,10 @@ static const struct rtest rtests[] = {
      rtile_setup, rtile_check, "exact; a tile function over 16x16 tiles after the draw (red times setTileBytes' 2, the second "
      "attachment plus one, a BGRA8Unorm third's red inverted), its compute kernel on the road", false, false, NULL, NULL, NULL, true, NULL, NULL,
      "NVMTL_TILE_SHADING" },
+   { "r_tile_ms_dispatch", "r_tile_ms", "rtm_vs", "rtm_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL,
+     rtmd_setup, rtmd_check, "1e-3 (half samples, averaged by the resolve); the multisampled tile function dispatched over a "
+     "4-sample pass, its kernel (read_write texture2d_ms attachments) on the road (round 13)", .needs_env = "NVMTL_TILE_SHADING",
+     .samples = 4 },
    { "r_tile_ms", "r_tile_ms", "rtm_vs", "rtm_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL,
      rtms_setup, rtms_check, "1e-6; a multisampled tile function that loops over its samples: it and its 4-sample tile "
      "pipeline are made (round 12: newFunctionWithName failed on both roads), not dispatched; the quad drawn as r_tile's",
