@@ -51,6 +51,8 @@ static char g_app_edit_ps_key;
 #include <sys/sysctl.h>
 #import <libproc.h>
 #import <mach-o/dyld.h>
+// round 13: boot argument nvairnir=0, as the accelerator publishes it (NVAccelAirNir false): the road is off everywhere
+static int nvmtl_air_nir_boot_off;
 #ifndef NVMTL_RELEASE
 #define NVMTL_RELEASE 0
 #endif
@@ -1001,6 +1003,17 @@ static void nvmtl_plane_selftest_early(void);
 #endif
     }
     if (!nvmtl_card_wanted(port)) return nvmtl_refuse_before_init(self);   // nvmultigpu=1 only: this process drives another card
+    {   /* round 13: the AIR-to-NIR road's safe start: the accelerator publishes boot argument nvairnir=0 as NVAccelAirNir
+           false (nvrm-accel.cpp), read here from the accelerator this process opens, a sandboxed one included */
+        CFTypeRef v = IORegistryEntryCreateCFProperty(port, CFSTR("NVAccelAirNir"), kCFAllocatorDefault, 0);
+        if (v) { if (CFGetTypeID(v) == CFBooleanGetTypeID() && !CFBooleanGetValue((CFBooleanRef)v)) nvmtl_air_nir_boot_off = 1; CFRelease(v); }
+#if !NVMTL_RELEASE
+        /* the test hook (development plugins): NVK_FAULT_INJECT=nvairnir:0 reads as the accelerator publishing nvairnir=0
+           (tools/air-nir/crash-run.sh); NVK ignores the mode */
+        const char *e = getenv("NVK_FAULT_INJECT");
+        if (e && !strcmp(e, "nvairnir:0")) nvmtl_air_nir_boot_off = 1;
+#endif
+    }
     self = [super initWithAcceleratorPort:port];
     if (!self) { nvlog("  super initWithAcceleratorPort: returned nil"); return nil; }
     {   /* one GPU per process: the plugin runs a single Vulkan device, so a second Metal device on another vendor's
@@ -2461,6 +2474,9 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
 // The AIR-to-NIR road for render pipelines (NVMTLAirNir.m, imported at the end of this file)
 BOOL nvmtl_air_nir_render_wanted(NVMTLFunction *vf, NVMTLFunction *ff, BOOL noFrag, uint32_t a8mask, BOOL amplified,
                                  id samplePayload, BOOL tess, NSString **why);
+int nvmtl_compile_spv_mark(NVMTLFunction *a, NVMTLFunction *b, const char *what, char path[PATH_MAX]);
+void nvmtl_compile_spv_unmark(char path[PATH_MAX]);
+static void nvmtl_compile_spv_unmark_at(char **p) { if (p && *p) nvmtl_compile_spv_unmark(*p); }
 int nvmtl_air_nir_render_pipeline(NVMTLFunction *vf, NVMTLFunction *ff, const nvk_rt *rt, const nvk_vertex_input *vin,
                                   uint32_t samples, NSString *vdesc, const nvk_tess_desc *td, nvk_pipeline *out, NSString **why);
 // A tessellation pipeline's description (nvk_tess_desc) for vertex function vf of patch type tpt, with tcps control
@@ -2660,7 +2676,11 @@ void nvmtl_air_nir_render_note(NVMTLFunction *vf, NVMTLFunction *ff, BOOL road, 
       // a pixel-sampler variant's stages made for the road only (NVMTLAirNir.m): the translator's variant is made instead
       if (vf->_roadOnly || ff->_roadOnly)
           return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: the AIR-to-NIR road does not make this sampler variant: %@", nirWhy ?: @"?"]); }
-    // The SPIR-V road: a stage newFunctionWithName: made without the translator (phase 4) is translated now
+    // The SPIR-V road: a stage newFunctionWithName: made without the translator (phase 4) is translated now; behind the
+    // pipeline's crash marker (round 13, NVMTLAirNir.m nvmtl_compile_mark), until the pipeline is made or refused
+    char spvMark[PATH_MAX];
+    (void)nvmtl_compile_spv_mark(vf, ff, [NSString stringWithFormat:@"pipeline %@+%@", vf->_fname ?: @"?", ff->_fname ?: @"?"].UTF8String, spvMark);
+    __attribute__((cleanup(nvmtl_compile_spv_unmark_at))) char *spvMarkAt = spvMark;
     NSData *vsp = nvmtl_function_spirv(vf, "its render pipeline takes the SPIR-V road");
     if (ffx == ff) (void)nvmtl_function_spirv(ff, "its render pipeline takes the SPIR-V road");
     if (!vsp.length || !ffx->_spirv.length)
@@ -3105,11 +3125,17 @@ void nvmtl_air_nir_note(NVMTLFunction *f, int road, BOOL variant, NSString *why,
     ps->_function = f;
     nvmtl_pipeline_key_log(f, "kernel", &ps->_p);
     ps->_attrT = nvmtl_air_max_tg(f);
-    // The SPIR-V road: a kernel newFunctionWithName: made without the translator (phase 4) is translated now
-    if (!nvmtl_function_spirv(f, nirWhy ? "its pipeline takes the SPIR-V road" : "its pipeline takes the SPIR-V road (the road is off)").length)
-        return nvmtl_fail(err, [NSString stringWithFormat:@"newComputePipelineState: %@ does not translate to SPIR-V", f->_fname]);
+    // The SPIR-V road: a kernel newFunctionWithName: made without the translator (phase 4) is translated now; behind its
+    // crash marker (round 13, NVMTLAirNir.m nvmtl_compile_mark)
+    char spvMark[PATH_MAX];
+    (void)nvmtl_compile_spv_mark(f, nil, [NSString stringWithFormat:@"kernel %@", f->_fname ?: @"?"].UTF8String, spvMark);
+    if (!nvmtl_function_spirv(f, nirWhy ? "its pipeline takes the SPIR-V road" : "its pipeline takes the SPIR-V road (the road is off)").length) {
+        nvmtl_compile_spv_unmark(spvMark);
+        return nvmtl_fail(err, [NSString stringWithFormat:@"newComputePipelineState: %@ does not translate to SPIR-V", f->_fname]); }
     if (nvmtl_vk_compute_pipeline_create(f->_spirv.bytes, f->_spirv.length, &ps->_p)) {
+        nvmtl_compile_spv_unmark(spvMark);
         return nvmtl_fail(err, @"newComputePipelineState: vkCreateComputePipelines FAILED"); }
+    nvmtl_compile_spv_unmark(spvMark);
     nvmtl_air_nir_note(f, 0, NO, nirWhy, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
     if (g_app_edit_last) {
         objc_setAssociatedObject(ps, &g_app_edit_ps_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);

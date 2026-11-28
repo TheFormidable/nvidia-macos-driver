@@ -190,7 +190,8 @@ static int nvmtl_air_nir_on(void)
         const char *off = NULL;
         Dl_info info; struct stat st;
         g_air_nir_ws = nvmtl_air_nir_is_ws(me);
-        if (!nvmtl_air_nir_switch(e, me)) off = "NVMTL_AIR_NIR=0";
+        if (nvmtl_air_nir_boot_off) off = "boot argument nvairnir=0, the safe start: every pipeline is made from SPIR-V in every process";
+        else if (!nvmtl_air_nir_switch(e, me)) off = "NVMTL_AIR_NIR=0";
         else if (nvmtl_vk_init() || !nvmtl_vk_air_nir_exports()) off = "this NVK has no AIR-to-NIR frontend, or was not opened directly";
         else if (!dladdr((const void *)&nvmtl_air_nir_on, &info) || !info.dli_fname ||
                  snprintf(g_air_nir_llvm, sizeof g_air_nir_llvm, "%s/air-runtime/libLLVM.dylib",
@@ -452,6 +453,11 @@ static void nvmtl_air_nir_key_t(NVMTLFunction *f, NSDictionary *tgLen, uint32_t 
 // the road does not take has its SPIR-V warmed as before; the road's descriptor retry, which asks the translator only
 // for the buffers its module keeps, warms no SPIR-V (g_fcwarm_quiet).
 static _Thread_local int g_nirwarm_job;   // inside a warm-up job: no kick and no join (the job's own entry)
+// round 13: the crash markers (below, nvmtl_compile_mark): a warm-up job is made behind one too
+static void nvmtl_compile_id(NVMTLFunction *a, NVMTLFunction *b, char out[33]);
+static int nvmtl_compile_left(const char *id, const char *road, char *who, size_t wn);
+static void nvmtl_compile_mark(const char *id, const char *road, const char *what, char path[PATH_MAX]);
+static void nvmtl_compile_unmark(char path[PATH_MAX]);
 static NSMutableSet<NSString *> *gNirWarmRecorded, *gNirWarmKicked, *gNirWarmMade;   // under gFcWarmLock
 static _Atomic unsigned long gNirWarmQueued, gNirWarmHits;
 static NSString *nvmtl_nirwarm_records_path(void) {
@@ -531,15 +537,23 @@ static void nvmtl_nirwarm_kick(NVMTLFunction *f, NSString *mine) {
         NVMTLFunction *tf = [NVMTLFunction new];
         tf->_air = f->_air; tf->_fname = k[@"entry"]; tf->_fc = k[@"constants"];
         NSString *expect = path;
+        // round 13: a recorded set whose making killed a process before is not made in the background again
+        char wid[33]; nvmtl_compile_id(tf, nil, wid);
+        if (nvmtl_compile_left(wid, "nir", NULL, 0)) continue;
+        NSString *wwhat = [NSString stringWithFormat:@"warm-up %@ %@", kind, tf->_fname];
+        NSString *widS = @(wid);
         void (^work)(void);
         if ([kind isEqualToString:@"nrf1"]) {
             if (![k[@"stage"] isKindOfClass:[NSString class]]) continue;
             tf->_stage = k[@"stage"];
             work = ^{
+                char wmark[PATH_MAX];
+                nvmtl_compile_mark(widS.UTF8String, "nir", wwhat.UTF8String, wmark);
                 g_nirwarm_job = 1;
                 NSString *no = nil;
                 (void)nvmtl_air_nir_function_reflection(tf, &no);
                 g_nirwarm_job = 0;
+                nvmtl_compile_unmark(wmark);
                 os_unfair_lock_lock(&gFcWarmLock); [gNirWarmMade addObject:expect]; os_unfair_lock_unlock(&gFcWarmLock);
             };
         } else {
@@ -564,10 +578,13 @@ static void nvmtl_nirwarm_kick(NVMTLFunction *f, NSString *mine) {
                 const uint32_t local[3] = { l0, l1, l2 };
                 struct nvmtl_air_nir_result res; void *nir = NULL; NSString *no = nil, *p = nil, *m = nil; BOOL hit = NO;
                 memset(&res, 0, sizeof res); res.size = sizeof res;
+                char wmark[PATH_MAX];
+                nvmtl_compile_mark(widS.UTF8String, "nir", wwhat.UTF8String, wmark);
                 g_nirwarm_job = 1;
                 (void)nvmtl_air_nir_shader_with(tf, tg, flags, local, vy, stageKey, sm.count ? sm : nil, desc ? &kept : NULL, &res, &nir,
                                                 &no, &p, &m, &hit);
                 g_nirwarm_job = 0;
+                nvmtl_compile_unmark(wmark);
                 if (nir) pnvk_air_nir_free(nir);
                 if (res.nir) pnvk_air_nir_free(res.nir);
                 free(res.reflection);
@@ -740,8 +757,171 @@ static int nvmtl_air_nir_statics_compare(NVMTLFunction *f, const struct nvmtl_ai
 
 // A pipeline state of the kernel on the road, translated with tgLen (nil: none), or nil and why not
 // (no autorelease pool of its own: *why is autoreleased, and must outlive this function)
+
+// ---- round 13: a crash while a pipeline is made, in any process ----------------------------------------------------
+//
+// Every pipeline the plugin makes is made behind a marker file, written before and removed after: on the road the
+// frontend's translation of its functions (their reflection at newFunctionWithName: too) and NVK's compile of the NIR;
+// on the SPIR-V road the translation the pipeline needs and NVK's compile of the SPIR-V. A marker is named by this
+// plugin build, the pipeline (its functions' AIR, entries and constants: nvmtl_compile_id), the road, this boot and the
+// process (.airnir-compile/ in the shader-cache folder, so a sandboxed app has its own). A marker whose process is gone
+// was left by a process that died while it made that pipeline: the System Information crash in NAK on 3.0.29 was one,
+// and an ordinary app would have crashed the same way at every launch. From then on, in every process of this build
+// that shares the folder, a pipeline whose road marker was left takes the SPIR-V road, and one whose SPIR-V marker was
+// left takes the road where the road takes it (as it would anyway); each says so in the log. The markers of other
+// builds are removed. Test hook (development plugins only): NVK_FAULT_INJECT=compile:<text> ends the process with SIGKILL
+// right after it sets a marker whose description holds text (tools/air-nir/crash-run.sh); NVK ignores the mode.
+static NSString *nvmtl_compile_dir(void)
+{
+    static NSString *dir; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *d = nvmtl_spvcache_dir();
+        if (!d) return;
+        d = [d stringByAppendingPathComponent:@".airnir-compile"];
+        if (mkdir(d.fileSystemRepresentation, 0755) != 0 && errno != EEXIST) return;
+        dir = d;
+    });
+    return dir;
+}
+// this plugin build (its image UUID), this boot (kern.boottime): the markers' names
+static const char *nvmtl_compile_build(void)
+{
+    static char build[33]; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        char u[33] = "unknown";
+        nvmtl_air_nir_image_uuid((const void *)&nvmtl_compile_build, u);
+        unsigned char h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(u, (CC_LONG)strlen(u), h);
+        for (int i = 0; i < 8; i++) snprintf(build + 2 * i, 3, "%02x", h[i]);
+        NSString *dir = nvmtl_compile_dir(); NSString *keep = @(build);
+        if (dir) nvmtl_cache_io(^{   // the markers of other builds
+            DIR *dh = opendir(dir.fileSystemRepresentation); if (!dh) return;
+            for (struct dirent *de; (de = readdir(dh));)
+                if (de->d_name[0] != '.' && strncmp(de->d_name, keep.UTF8String, 16))
+                    (void)unlink([dir stringByAppendingPathComponent:@(de->d_name)].fileSystemRepresentation);
+            closedir(dh);
+        });
+    });
+    return build;
+}
+static long long nvmtl_compile_boot(void)
+{
+    static long long sec = -1;
+    if (sec < 0) { struct timeval tv = { 0 }; size_t n = sizeof tv; sec = sysctlbyname("kern.boottime", &tv, &n, NULL, 0) == 0 ? (long long)tv.tv_sec : 0; }
+    return sec;
+}
+// The pipeline's identity: each function's AIR digest, entry and constants (b nil for a kernel or one function)
+static void nvmtl_compile_id(NVMTLFunction *a, NVMTLFunction *b, char out[33])
+{
+    CC_SHA256_CTX c; CC_SHA256_Init(&c);
+    for (int i = 0; i < 2; i++) {
+        NVMTLFunction *f = i ? b : a;
+        if (!f) { CC_SHA256_Update(&c, "-", 1); continue; }
+        NVMTLAirDigest *ad = f->_air ? nvmtl_air_state(f->_air) : nil;
+        NSString *hex = ad ? nvmtl_fcwarm_air_hex(ad) : @"no-air";
+        NSData *fc = [NSJSONSerialization dataWithJSONObject:f->_fc ?: @{} options:NSJSONWritingSortedKeys error:NULL];
+        const char *h = hex.UTF8String ?: "", *n = f->_fname.UTF8String ?: "";
+        CC_SHA256_Update(&c, h, (CC_LONG)strlen(h)); CC_SHA256_Update(&c, "\n", 1);
+        CC_SHA256_Update(&c, n, (CC_LONG)strlen(n)); CC_SHA256_Update(&c, "\n", 1);
+        if (fc) CC_SHA256_Update(&c, fc.bytes, (CC_LONG)fc.length);
+        CC_SHA256_Update(&c, "\n", 1);
+    }
+    unsigned char h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_Final(h, &c);
+    for (int i = 0; i < 16; i++) snprintf(out + 2 * i, 3, "%02x", h[i]);
+}
+// 1 when a marker of this pipeline on this road was left by a process that is gone (its first line in who)
+static int nvmtl_compile_left(const char *id, const char *road, char *who, size_t wn)
+{
+    NSString *dir = nvmtl_compile_dir();
+    if (!dir) return 0;
+    char pre[96]; const int pn = snprintf(pre, sizeof pre, "%s-%s.%s.", nvmtl_compile_build(), id, road);
+    DIR *dh = opendir(dir.fileSystemRepresentation); if (!dh) return 0;
+    int left = 0;
+    for (struct dirent *de; !left && (de = readdir(dh));) {
+        if (strncmp(de->d_name, pre, (size_t)pn)) continue;
+        long long boot = 0; int pid = 0;
+        if (sscanf(de->d_name + pn, "%lld.%d", &boot, &pid) != 2) continue;
+        if (boot == nvmtl_compile_boot() && (pid == getpid() || kill(pid, 0) == 0 || errno != ESRCH)) continue;   // still making it
+        left = 1;
+        if (who && wn) {
+            who[0] = 0;
+            const int fd = open([dir stringByAppendingPathComponent:@(de->d_name)].fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) { const ssize_t r = read(fd, who, wn - 1); close(fd); who[r > 0 ? r : 0] = 0; who[strcspn(who, "\n")] = 0; }
+        }
+    }
+    closedir(dh);
+    return left;
+}
+// Sets the marker (path for nvmtl_compile_unmark; "" when none could be written)
+static void nvmtl_compile_mark(const char *id, const char *road, const char *what, char path[PATH_MAX])
+{
+    path[0] = 0;
+    NSString *dir = nvmtl_compile_dir();
+    if (!dir || snprintf(path, PATH_MAX, "%s/%s-%s.%s.%lld.%d", dir.fileSystemRepresentation, nvmtl_compile_build(), id, road,
+                         nvmtl_compile_boot(), getpid()) >= PATH_MAX) { path[0] = 0; return; }
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) { path[0] = 0; return; }
+    char line[512]; const int n = snprintf(line, sizeof line, "%s pid %d made %s on the %s road at %ld\n", getprogname() ?: "?",
+                                           getpid(), what, !strcmp(road, "nir") ? "AIR-to-NIR" : "SPIR-V", (long)time(NULL));
+    (void)!write(fd, line, (size_t)MIN(n, (int)sizeof line - 1)); close(fd);
+#if !NVMTL_RELEASE
+    const char *e = getenv("NVK_FAULT_INJECT");
+    if (e && !strncmp(e, "compile:", 8) && e[8] && strstr(what, e + 8)) {
+        nvlog("air-nir: NVK_FAULT_INJECT=%s: this process ends now, leaving the marker of %s (%s)", e, what, path);
+        kill(getpid(), SIGKILL);
+    }
+#endif
+}
+static void nvmtl_compile_unmark(char path[PATH_MAX])
+{
+    if (path[0]) (void)unlink(path);
+    path[0] = 0;
+}
+// a pipeline left by a crash: said once per pipeline and road in the process
+static void nvmtl_compile_said(const char *id, const char *road, const char *what, const char *who, const char *then)
+{
+    static NSMutableSet *said; static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
+    NSString *k = [NSString stringWithFormat:@"%s.%s", id, road];
+    os_unfair_lock_lock(&lk);
+    if (!said) said = [NSMutableSet set];
+    const BOOL fresh = ![said containsObject:k];
+    if (fresh) [said addObject:k];
+    os_unfair_lock_unlock(&lk);
+    if (fresh) nvlog_notice("air-nir: a process died while it made %s on the %s road (%s): %s", what,
+                            !strcmp(road, "nir") ? "AIR-to-NIR" : "SPIR-V", who && *who ? who : "its marker was left", then);
+}
+// The SPIR-V road's markers (NVMTLDevice.m): 1 when the pipeline of a and b has a SPIR-V marker left (said once)
+int nvmtl_compile_spv_mark(NVMTLFunction *a, NVMTLFunction *b, const char *what, char path[PATH_MAX])
+{
+    char id[33], who[256];
+    nvmtl_compile_id(a, b, id);
+    const int left = nvmtl_compile_left(id, "spv", who, sizeof who);
+    if (left) nvmtl_compile_said(id, "spv", what, who, "the AIR-to-NIR road does not take it, so it is made on the SPIR-V road again");
+    nvmtl_compile_mark(id, "spv", what, path);
+    return left;
+}
+void nvmtl_compile_spv_unmark(char path[PATH_MAX]) { nvmtl_compile_unmark(path); }
+
+static NVMTLComputePipelineState *nvmtl_air_nir_make_marked(NVMTLFunction *f, NSDictionary *tgLen, NSDictionary *samplers, NSString **why,
+                                                            uint64_t *ns);
+// The kernel's pipeline on the road behind its marker (round 13); nil and *why when a crash left it
 static NVMTLComputePipelineState *nvmtl_air_nir_make(NVMTLFunction *f, NSDictionary *tgLen, NSDictionary *samplers, NSString **why,
                                                      uint64_t *ns)
+{
+    char id[33], who[256], mark[PATH_MAX];
+    nvmtl_compile_id(f, nil, id);
+    NSString *what = [NSString stringWithFormat:@"kernel %@", f->_fname ?: @"?"];
+    if (nvmtl_compile_left(id, "nir", who, sizeof who)) {
+        nvmtl_compile_said(id, "nir", what.UTF8String, who, "it takes the SPIR-V road");
+        *why = @"a process died while it made this kernel on the road (its crash marker was left): the SPIR-V road";
+        return nil;
+    }
+    nvmtl_compile_mark(id, "nir", what.UTF8String, mark);
+    NVMTLComputePipelineState *ps = nvmtl_air_nir_make_marked(f, tgLen, samplers, why, ns);
+    nvmtl_compile_unmark(mark);
+    return ps;
+}
+static NVMTLComputePipelineState *nvmtl_air_nir_make_marked(NVMTLFunction *f, NSDictionary *tgLen, NSDictionary *samplers, NSString **why,
+                                                            uint64_t *ns)
 {
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint32_t local[3];
@@ -1023,8 +1203,31 @@ static BOOL nvmtl_air_nir_dual_blend(const nvk_rt *rt)
 
 // The pipeline of vf and ff from their NIR into *out, or -1 and why not. Render stages promise no buffer alignment
 // above 4 bytes (NVMTL_AIR_NIR_ALIGN4), as the SPIR-V road builds every render module whose accesses promise more SAFE.
+static int nvmtl_air_nir_render_pipeline_marked(NVMTLFunction *vf, NVMTLFunction *ff, const nvk_rt *rt, const nvk_vertex_input *vin,
+                                                uint32_t samples, NSString *vdesc, const nvk_tess_desc *td, nvk_pipeline *out, NSString **why);
+// The render pipeline on the road behind its marker (round 13): -1 and *why when a crash left its marker or one of its
+// functions' (their reflection at newFunctionWithName:)
 int nvmtl_air_nir_render_pipeline(NVMTLFunction *vf, NVMTLFunction *ff, const nvk_rt *rt, const nvk_vertex_input *vin,
                                   uint32_t samples, NSString *vdesc, const nvk_tess_desc *td, nvk_pipeline *out, NSString **why)
+{
+    char id[33], fid[2][33], who[256], mark[PATH_MAX];
+    nvmtl_compile_id(vf, ff, id); nvmtl_compile_id(vf, nil, fid[0]); nvmtl_compile_id(ff, nil, fid[1]);
+    NSString *what = [NSString stringWithFormat:@"pipeline %@+%@", vf->_fname ?: @"?", ff->_fname ?: @"?"];
+    const char *ids[3] = { id, fid[0], fid[1] };
+    for (int i = 0; i < 3; i++) {
+        if (!nvmtl_compile_left(ids[i], "nir", who, sizeof who)) continue;
+        nvmtl_compile_said(ids[i], "nir", i ? [NSString stringWithFormat:@"function %@", i == 1 ? vf->_fname : ff->_fname].UTF8String : what.UTF8String,
+                           who, "its render pipelines take the SPIR-V road");
+        *why = @"a process died while it made this pipeline or one of its functions on the road (its crash marker was left): the SPIR-V road";
+        return -1;
+    }
+    nvmtl_compile_mark(id, "nir", what.UTF8String, mark);
+    const int rc = nvmtl_air_nir_render_pipeline_marked(vf, ff, rt, vin, samples, vdesc, td, out, why);
+    nvmtl_compile_unmark(mark);
+    return rc;
+}
+static int nvmtl_air_nir_render_pipeline_marked(NVMTLFunction *vf, NVMTLFunction *ff, const nvk_rt *rt, const nvk_vertex_input *vin,
+                                                uint32_t samples, NSString *vdesc, const nvk_tess_desc *td, nvk_pipeline *out, NSString **why)
 {
     // a post-tessellation stage's spacing and vertex order: the execution modes the SPIR-V road sets on its module
     // (nvmtl_vk_pipeline_create_impl_lifetime_body), NVMTL_TESS_ORDER_FLIP included
@@ -1338,8 +1541,19 @@ BOOL nvmtl_air_nir_lazy(NVMTLFunction *f)
     if (!nvmtl_air_nir_on() || !g_air_nir_v5) return NO;
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     NSString *why = nil;
-    NSDictionary *d;
+    NSDictionary *d = nil;
+    // round 13: behind the function's crash marker (nvmtl_compile_mark); a function whose marker was left is made with
+    // the translator, and its pipelines take the SPIR-V road
+    char id[33], who[256], mark[PATH_MAX];
+    nvmtl_compile_id(f, nil, id);
+    NSString *what = [NSString stringWithFormat:@"function %@", f->_fname ?: @"?"];
+    if (nvmtl_compile_left(id, "nir", who, sizeof who)) {
+        nvmtl_compile_said(id, "nir", what.UTF8String, who, "it is made with the translator and its pipelines take the SPIR-V road");
+        return NO;
+    }
+    nvmtl_compile_mark(id, "nir", what.UTF8String, mark);
     @autoreleasepool { d = nvmtl_air_nir_function_reflection(f, &why); }
+    nvmtl_compile_unmark(mark);
     const uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
     if (!d) {
         nvmtl_air_nir_line("air-nir: %s %s is made with the translator: %s", f->_stage.UTF8String ?: "?", f->_fname.UTF8String ?: "?",

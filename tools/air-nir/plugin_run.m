@@ -564,6 +564,27 @@ static Ivar road_ivar;
 
 enum outcome { PASS, FAIL, SKIPPED };
 
+/* round 13: PLUGIN_RUN_NO_SPIRV=1 checks every pipeline on the road: none of its functions' SPIR-V was made (their
+ * _spirvLazy still set), so the road was the only translation (the safe start's part a); a function made with the
+ * translator, or one whose SPIR-V something asked for (the descriptor retry of a bounds-checked buffer, a variant),
+ * fails with that reason */
+static const char *
+spirv_made(id fn)
+{
+   if (!fn)
+      return NULL;
+   Ivar lazy = class_getInstanceVariable(object_getClass(fn), "_spirvLazy");
+   if (!lazy)
+      return "the plugin's function has no _spirvLazy";
+   return *((const BOOL *)(__bridge void *)fn + ivar_getOffset(lazy)) ? NULL : "its SPIR-V was made: the translator ran for it";
+}
+static bool
+no_spirv_all(void)
+{
+   const char *e = getenv("PLUGIN_RUN_NO_SPIRV");
+   return e && !strcmp(e, "1");
+}
+
 static enum outcome
 run_test(const struct test *t)
 { @autoreleasepool {
@@ -626,8 +647,8 @@ run_test(const struct test *t)
    /* round 13: made without the translator, its SPIR-V never made (the frontend's own reflection and kept buffers). Not
     * with NVMTL_COMPUTE_ROBUST=1: a bounds-checked kernel that indexes a buffer by its grid position asks the translator's
     * module which buffers it keeps (the descriptor retry; the frontend decides few of them itself) */
-   if ((t->flags & NO_SPIRV) && !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0")) &&
-       !(getenv("NVMTL_COMPUTE_ROBUST") && !strcmp(getenv("NVMTL_COMPUTE_ROBUST"), "1"))) {
+   if (((t->flags & NO_SPIRV) || (no_spirv_all() && road == 1)) && !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0")) &&
+       !(getenv("NVMTL_COMPUTE_ROBUST") && !strcmp(getenv("NVMTL_COMPUTE_ROBUST"), "1") && !no_spirv_all())) {
       Ivar lazy = fn ? class_getInstanceVariable(object_getClass(fn), "_spirvLazy") : NULL;
       const bool none = lazy && *((const BOOL *)(__bridge void *)fn + ivar_getOffset(lazy));
       if (!ps || !none) {
@@ -1102,6 +1123,13 @@ run_render_test(const struct rtest *t)
    [d release];
    const int road = ps && rroad_ivar ? *((const uint8_t *)(__bridge void *)ps + ivar_getOffset(rroad_ivar)) : ps ? 0 : -1;
    const char *road_name = road == 1 ? "nir" : road == 0 ? "spirv" : "none";
+   if (ps && road == 1 && no_spirv_all() && (spirv_made(vf) || spirv_made(ff))) {
+      printf("%-16s FAIL     on the road, but %s (%s; PLUGIN_RUN_NO_SPIRV=1, not drawn)\n", name, spirv_made(vf) ? spirv_made(vf) : spirv_made(ff),
+             spirv_made(vf) ? "its vertex function" : "its fragment function");
+      fprintf(rtsv, "%s\tnir\tFAIL\t%.3f\t%.3f\t\t\t0\tthe translator ran\t%s\n", name, fn_ms, ps_ms, t->tolerance);
+      [ps release]; [vf release]; [ff release]; [lib release];
+      return FAIL;
+   }
    if (ps && t->spirv_road && road == 1) {
       /* not drawn: what the road must refuse may fault the GPU on it */
       printf("%-16s FAIL     took the AIR-to-NIR road, which must refuse it (not drawn)\n", name);
