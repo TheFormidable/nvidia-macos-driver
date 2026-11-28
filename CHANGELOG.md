@@ -1,5 +1,88 @@
 # Changelog
 
+## 3.0.32
+
+**AIR to NIR, round 13** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.31. A safe start
+for the road (a pipeline whose making crashed a process takes the other road; boot argument `nvairnir=0` turns the
+road off in every process); GL programs take the road with their uniform-buffer variant; linked visible functions and
+stage-in kernels are made without the translator; `[[stencil]]` export, A8Unorm attachments, `[[amplification_id]]`, a
+fragment's `[[viewport_array_index]]`, kernels with `[[stage_in]]` and a multisampled tile function's attachments take
+the road as the translator makes them; RenderBox's `primitive_custom_*` pipelines (iconservicesagent's one SPIR-V
+pipeline on 3.0.30) take the road. NVK's AIR-to-NIR ABI is version 11: the plugin and NVK change together.
+
+### What changed
+
+- **The safe start.** Every pipeline is made behind a marker file (in the shader-cache folder's `.airnir-compile/`, set
+  before and removed after, on both roads). A marker left by a process that died making that pipeline sends it to the
+  other road from then on, in every process of this build sharing that folder, and the plugin says so once. Test:
+  `crash-run.sh` (a test process killed while it makes a kernel and a render pipeline on the road; the next run makes
+  them on the SPIR-V road and says so, while other pipelines of the same functions keep the road).
+- **Boot argument `nvairnir=0`**: the accelerator publishes it (`NVAccelAirNir`) and the plugin reads it in every
+  process, sandboxed ones included; the road is then off everywhere, as with `NVMTL_AIR_NIR=0` in the settings file.
+  Nothing changes NVRAM or the installer. Test: `crash-run.sh`'s third scene (the development plugin's hook reading as
+  the boot argument).
+- **GL programs take the road** (a stage whose read-only constant buffer Apple's GL compiler names `vs_uniform_buffer`,
+  `fs_uniform_buffer` or `ANGLE_userUniforms`), with the uniform-buffer variant the SPIR-V road makes of them: the
+  buffer's 32-bit reads at known offsets from a uniform buffer, taken by a draw whose buffer holds those bytes. Over the
+  AIR cache's 397 GL functions every reflection equals the translator's, and 265 of 274 GL stages get the variant.
+  Test: `r_gluni`.
+- A function calling linked visible functions is made without the translator: deferred to its pipeline's link at once,
+  the linked function reflected by the road and translated to SPIR-V only when something needs it. Test: `vis_k`.
+- A kernel with `[[stage_in]]` is reflected by the road at `newFunctionWithName:` (before a pipeline gives its layout),
+  as the translator reflects it; the translator no longer runs for it. Test: `stage_in_k` made without the translator.
+- A fragment's `[[viewport_array_index]]` takes the road. Test: `r_vpidx`.
+- `[[stencil]]` export takes the road (the translator's lowering and the plugin's per-bit replay, ABI version 11).
+  Test: `r_stencil`.
+- A8Unorm attachments take the road (the alpha stored in every lane, as the translator's A8 variant). Test: `r_a8`.
+- `[[amplification_id]]` and `[[amplification_count]]` in a pipeline that is not amplified read 0 and 1, as the
+  translator reads them. Test: `r_amp`.
+- Kernels made with a stage-input layout take the road (the members read through the buffers' addresses, with the
+  translator's formats, step functions and refusals). Test: `stage_in_k`.
+- A multisampled tile function's attachments (`read_write texture2d_ms`) take the road. Test: `r_tile_ms_dispatch`
+  (a 4-sample tile dispatch, the same bytes on both roads).
+- RenderBox's `primitive_custom_*` pipelines drawn with pixel-coordinate samplers took the SPIR-V road ("no AIR at
+  reflection"): the draw-time variant of a pipeline whose stages are linked visible functions now takes the road.
+  Test: `r_linkpix`.
+- Still refused, with the reason: explicit imageblocks (CoreAnimation's variable blur in WindowServer among them), a
+  sampled cube read by texel (the SPIR-V road reads 0 there), instance acceleration structures, visible function tables,
+  programmable sample positions, mesh and object stages, amplified pipelines. The kept buffers of 433 cache functions
+  are still the translator's answer (the descriptor retry): the one case left where the translator runs for a pipeline
+  the road takes.
+
+### What ran where
+
+On the RTX 5050 (2026-11-28, macOS 26.7.3, the development plugin and this tree's NVK, round 12's translator, 3.0.30
+installed; the four fault counters 0 before and after every run; WindowServer logged no GPU error): with the road on
+152 tests pass twice and once from the first run's caches, on the SPIR-V road 151 twice; with corrupted outputs every
+test that dispatches or draws fails on both roads; compute with buffer robustness 90 on each road; the attachments are
+equal on both roads byte for byte (32 of 32); with `PLUGIN_RUN_NO_SPIRV=1` only the 21 tests whose buffers are indexed
+with data make SPIR-V on the road; each new test fails with 3.0.30's NVK or plugin. Offline, the AIR cache: 5,927 of
+10,814 functions translate with reflections equal to the translator's, 0 different, the refusals other than missing
+constants 58 (92 at 3.0.30); WindowServer's 179 of 211 and its 26 constant variants, CoreAnimation's and RenderBox's
+193 recorded constant sets all equal. Details: `docs/AIR-TO-NIR.md`, round 13.
+
+### The ways back
+
+| Way back | Kind | What it does |
+|---|---|---|
+| `nvairnir=0` | boot argument | Every Metal pipeline in every process is made from the translator's SPIR-V |
+| `NVMTL_AIR_NIR=0` | settings file | The same, as in 3.0.20 |
+
+## 3.0.31
+
+**AIR to NIR, round 13 checkpoint** (not released; packaged and signed for the owner's RTX 5050, not installed). On top
+of 3.0.30.
+
+### What changed
+
+- A function-constant gate the static initializer computes is reflected by the road, with the translator's value: the
+  road runs the translator's evaluation of the specialized text and asks the translator only where the two differ
+  (none found). 24 reflections at 3.0.30's boot came from the translator so. Tests: `fc_gate_on`, `fc_gate_off`,
+  `fc_gate_none`.
+- The function-constant warm-up runs on the road: the slow recorded sets of a function are made as the road's NIR
+  entries in the background, and the SPIR-V warm-up only for functions the road refuses. Test: `warm-run.sh` (a
+  recorded set is served from the warm cache).
+
 ## 3.0.30
 
 **AIR to NIR, round 12** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.29. CoreAnimation's
