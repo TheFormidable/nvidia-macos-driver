@@ -1838,6 +1838,28 @@ static void nvmtl_fc_refusal_note(NSString *key, NSString *why) {
 #define NVMTL_FCWARM_MAX_RECORDS 1024   // chosen: WindowServer held 67 such variants; bounds the file at ~1 MB
 #define NVMTL_FCWARM_JOIN_MS 5000       // chosen: above any measured translation (3.2 s), 1/8 of the 40 s watchdog
 #define NVMTL_FCWARM_WORKERS 2          // chosen: each uber-shader translation holds a few hundred MB
+// The time from which a set is recorded: NVMTL_FCWARM_RECORD_MS, or in a development plugin the test hook's
+// (NVK_FAULT_INJECT=warm:<ms>, which NVK ignores: a test makes the warm-up record its small shaders with warm:0,
+// tools/air-nir/warm-run.sh); the SPIR-V and the AIR-to-NIR warm-up alike
+static uint64_t nvmtl_fcwarm_record_ns(void) {
+    static long long ms = -1;
+    if (ms < 0) {
+        long long v = NVMTL_FCWARM_RECORD_MS;
+#if !NVMTL_RELEASE
+        const char *e = getenv("NVK_FAULT_INJECT"); char *end = NULL;
+        if (e && !strncmp(e, "warm:", 5)) {
+            const long long h = strtoll(e + 5, &end, 10);
+            if (end && end != e + 5 && !*end && h >= 0 && h <= 600000) v = h;
+        }
+#endif
+        ms = v;
+    }
+    return (uint64_t)ms * 1000000ull;
+}
+// Set while the AIR-to-NIR road asks the translator only for the buffers its module keeps (the descriptor retry): the
+// road takes that function, so its recorded siblings are not translated to SPIR-V in the background (the road's own
+// warm-up makes their entries)
+static _Thread_local int g_fcwarm_quiet;
 static int nvmtl_fcwarm_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_FCWARM_OFF"); on = (e && *e && *e != '0') ? 0 : 1; }
@@ -1863,6 +1885,7 @@ static NSString *nvmtl_fcwarm_air_hex(NVMTLAirDigest *ad) {
 @interface NVMTLFcWarmJob : NSObject {
 @public
     NSString *_path, *_ll, *_stage; NSData *_packed; size_t _n; BOOL _running; dispatch_group_t _done;
+    void (^_work)(void);   // since round 13: the road's entry (NVMTLAirNir.m nvmtl_nirwarm_kick), made instead of SPIR-V
 }
 @end
 @implementation NVMTLFcWarmJob
@@ -1880,8 +1903,9 @@ static unsigned gFcWarmWorkers;                            // workers started an
 static _Atomic unsigned long gFcWarmTaken, gFcWarmJoined, gFcWarmLate;
 static void nvmtl_fcwarm_load_locked(NSString *file) {
     if (gFcWarmRecorded) return;
-    gFcWarmRecorded = [NSMutableSet set]; gFcWarmKicked = [NSMutableSet set]; gFcWarmInFlight = [NSMutableDictionary dictionary];
-    gFcWarmPending = [NSMutableArray array];
+    gFcWarmRecorded = [NSMutableSet set]; gFcWarmKicked = [NSMutableSet set];
+    if (!gFcWarmInFlight) gFcWarmInFlight = [NSMutableDictionary dictionary];   // the road's jobs may have made them
+    if (!gFcWarmPending) gFcWarmPending = [NSMutableArray array];
     NSString *text = file ? [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:NULL] : nil;
     for (NSString *line in [text componentsSeparatedByString:@"\n"])
         if (line.length > 65 && [line characterAtIndex:64] == ' ' && gFcWarmRecorded.count < NVMTL_FCWARM_MAX_RECORDS)
@@ -1950,7 +1974,9 @@ static void nvmtl_fcwarm_work(void) {
         } else gFcWarmWorkers--;
         os_unfair_lock_unlock(&gFcWarmLock);
         if (!job) return;
-        @autoreleasepool {
+        if (job->_work) {
+            @autoreleasepool { if (![[NSFileManager defaultManager] fileExistsAtPath:job->_path]) job->_work(); }
+        } else @autoreleasepool {
             const uint32_t *idx = job->_packed.bytes, *sz = idx + job->_n;
             const uint8_t *const *pay = (const uint8_t *const *)(sz + job->_n);
             NSString *e = nil;
@@ -1971,7 +1997,7 @@ static void nvmtl_fcwarm_work(void) {
 // caller's own set (mine) is left to the caller, which translates it at once instead of queueing behind the others.
 static void nvmtl_fcwarm_kick(NSString *ll, NVMTLAirDigest *ad, NSString *mine) {
     NSString *file = nvmtl_fcwarm_records_path();
-    if (!file || !ad || !nvmtl_fcwarm_on()) return;
+    if (!file || !ad || !nvmtl_fcwarm_on() || g_fcwarm_quiet) return;
     NSString *hex = nvmtl_fcwarm_air_hex(ad);
     NSMutableArray<NSData *> *keys = [NSMutableArray array];
     os_unfair_lock_lock(&gFcWarmLock);
@@ -2045,6 +2071,27 @@ static BOOL nvmtl_fcwarm_take_or_join(NSString *path) {
     return !timedOut;
 }
 
+// Round 13: queues work that writes the cache entry path (the road's warm-up), on the same workers, queue and take-over
+// and join rules as the SPIR-V variants. NO when that entry is already queued or running.
+static BOOL nvmtl_fcwarm_enqueue(NSString *path, void (^work)(void)) {
+    if (!path || !work || !nvmtl_fcwarm_on()) return NO;
+    __attribute__((objc_precise_lifetime)) NVMTLFcWarmJob *job = [NVMTLFcWarmJob new];
+    job->_path = path; job->_work = [work copy]; job->_done = dispatch_group_create();
+    BOOL queued = NO; unsigned start = 0;
+    os_unfair_lock_lock(&gFcWarmLock);
+    if (!gFcWarmInFlight) gFcWarmInFlight = [NSMutableDictionary dictionary];   // the SPIR-V records not loaded yet
+    if (!gFcWarmPending) gFcWarmPending = [NSMutableArray array];
+    if (!gFcWarmInFlight[path]) {
+        gFcWarmInFlight[path] = job;
+        [gFcWarmPending addObject:job];
+        queued = YES;
+        if (gFcWarmWorkers < NVMTL_FCWARM_WORKERS) { gFcWarmWorkers++; start = 1; }
+    }
+    os_unfair_lock_unlock(&gFcWarmLock);
+    if (start) dispatch_async(nvmtl_fcwarm_queue(), ^{ nvmtl_fcwarm_work(); });
+    return queued;
+}
+
 NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *name, NSDictionary *constants,
                                        const uint32_t *idx, const uint32_t *sizes,
                                        const uint8_t *const *payloads, size_t n, NSString **err)
@@ -2098,7 +2145,7 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
     if (!result && nvmtl_fc_refusal_keep(refused, memoOn, memoKey != nil, gFcRefusalsKept))
         nvmtl_fc_refusal_note(memoKey, why ?: @"specialization failed");
     if (result && fcCacheOn && path && nvmtl_fcwarm_on() &&
-        clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 >= (uint64_t)NVMTL_FCWARM_RECORD_MS * 1000000ull)
+        clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 >= nvmtl_fcwarm_record_ns())
         nvmtl_fcwarm_record(airDigest, json);
     if (result) {
         if (path) {

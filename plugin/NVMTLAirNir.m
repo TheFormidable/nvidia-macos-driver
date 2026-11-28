@@ -405,11 +405,22 @@ static void nvmtl_air_nir_store(NSString *path, NSString *memoKey, int32_t statu
 // *path and *memoKey name its cache entry, for a refusal found later (NVK would not make the pipeline).
 // A render stage (varyings non-nil) adds its stage, its varyings and what else keys it (stageKey) to the entry's key.
 // The shader-cache entry of f's NIR translated with these flags, size, lengths, varyings and sampler states
+static void nvmtl_air_nir_key_t(NVMTLFunction *f, NSDictionary *tgLen, uint32_t flags, const uint32_t local[3], NSDictionary *varyings,
+                                NSDictionary *stageKey, NSDictionary *samplers, const struct nvmtl_air_nir_kept *descriptors,
+                                NSString **path, NSString **memoKey, NSData **tailOut);
 static void nvmtl_air_nir_key(NVMTLFunction *f, NSDictionary *tgLen, uint32_t flags, const uint32_t local[3], NSDictionary *varyings,
                               NSDictionary *stageKey, NSDictionary *samplers, const struct nvmtl_air_nir_kept *descriptors,
                               NSString **path, NSString **memoKey)
 {
+    nvmtl_air_nir_key_t(f, tgLen, flags, local, varyings, stageKey, samplers, descriptors, path, memoKey, NULL);
+}
+// ... and the key's JSON (the warm-up records it, round 13)
+static void nvmtl_air_nir_key_t(NVMTLFunction *f, NSDictionary *tgLen, uint32_t flags, const uint32_t local[3], NSDictionary *varyings,
+                                NSDictionary *stageKey, NSDictionary *samplers, const struct nvmtl_air_nir_kept *descriptors,
+                                NSString **path, NSString **memoKey, NSData **tailOut)
+{
     *path = nil; *memoKey = nil;
+    if (tailOut) *tailOut = nil;
     NVMTLAirDigest *ad = nvmtl_air_state(f->_air);
     NSMutableDictionary *k = [@{ @"abi": @8, @"entry": f->_fname ?: @"", @"constants": f->_fc ?: @{}, @"threadgroup": tgLen ?: @{},
                          @"size": @[ @(local[0]), @(local[1]), @(local[2]) ], @"flags": @(flags), @"ids": g_air_nir_ids ?: @"" } mutableCopy];
@@ -425,6 +436,152 @@ static void nvmtl_air_nir_key(NVMTLFunction *f, NSDictionary *tgLen, uint32_t fl
         *path = nvmtl_spvcache_path_air(ad, tail, @"nir1");
         *memoKey = *path ?: nvmtl_spvcache_memo_key_air(ad, tail, @"nir1");
     }
+    if (tailOut) *tailOut = tail;
+}
+
+// ---- round 13: the function-constant warm-up on the road ------------------------------------------------------------
+//
+// The road's entries of a function made with constants (the frontend's NIR of a pipeline's stage, nir1, and its
+// reflection, nrf1) are recorded beside the cache when making one took NVMTL_FCWARM_RECORD_MS or more (.nirwarm.v1:
+// the AIR text's digest, the entry's kind and its key as it was made), as the SPIR-V road records its slow sets
+// (.fcwarm.v1). The first time a process asks the road for an entry of that AIR text, every recorded sibling whose
+// entry is not on disk is made in the background, on the SPIR-V warm-up's workers and queue, by the same code from the
+// same key (the frontend's request rebuilt from it, with this NVK's and LLVM's identity), so its entry is the one a live
+// miss would write. A caller finds that entry, or joins a sibling a worker is making (at most NVMTL_FCWARM_JOIN_MS), or
+// takes over one no worker has started, exactly as the SPIR-V road's caller does (nvmtl_fcwarm_take_or_join). A function
+// the road does not take has its SPIR-V warmed as before; the road's descriptor retry, which asks the translator only
+// for the buffers its module keeps, warms no SPIR-V (g_fcwarm_quiet).
+static _Thread_local int g_nirwarm_job;   // inside a warm-up job: no kick and no join (the job's own entry)
+static NSMutableSet<NSString *> *gNirWarmRecorded, *gNirWarmKicked, *gNirWarmMade;   // under gFcWarmLock
+static _Atomic unsigned long gNirWarmQueued, gNirWarmHits;
+static NSString *nvmtl_nirwarm_records_path(void) {
+    NSString *d = nvmtl_spvcache_dir();
+    return d ? [d stringByAppendingPathComponent:@".nirwarm.v1"] : nil;   // a dot name, as .fcwarm.v1
+}
+static void nvmtl_nirwarm_load_locked(NSString *file) {
+    if (gNirWarmRecorded) return;
+    gNirWarmRecorded = [NSMutableSet set]; gNirWarmKicked = [NSMutableSet set]; gNirWarmMade = [NSMutableSet set];
+    NSString *text = file ? [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:NULL] : nil;
+    for (NSString *line in [text componentsSeparatedByString:@"\n"])
+        if (line.length > 70 && [line characterAtIndex:64] == ' ' && [line characterAtIndex:69] == ' ' &&
+            gNirWarmRecorded.count < NVMTL_FCWARM_MAX_RECORDS)
+            [gNirWarmRecorded addObject:line];
+}
+// "<airhex> nir1|nrf1 <base64 key>", once per entry, appended on the cache-io queue
+static void nvmtl_nirwarm_record(NVMTLAirDigest *ad, NSString *kind, NSData *tail) {
+    NSString *file = nvmtl_nirwarm_records_path();
+    if (!file || !ad || !tail || !nvmtl_fcwarm_on()) return;
+    NSString *line = [NSString stringWithFormat:@"%@ %@ %@", nvmtl_fcwarm_air_hex(ad), kind, [tail base64EncodedStringWithOptions:0]];
+    os_unfair_lock_lock(&gFcWarmLock);
+    nvmtl_nirwarm_load_locked(file);
+    const BOOL fresh = ![gNirWarmRecorded containsObject:line] && gNirWarmRecorded.count < NVMTL_FCWARM_MAX_RECORDS;
+    if (fresh) [gNirWarmRecorded addObject:line];
+    os_unfair_lock_unlock(&gFcWarmLock);
+    if (!fresh) return;
+    NSData *append = [[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    nvmtl_cache_io(^{
+        int fd = open(file.fileSystemRepresentation, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+        if (fd < 0) return;
+        if (write(fd, append.bytes, append.length) != (ssize_t)append.length) nvlog("air-nir warm-up: record write failed: %s", strerror(errno));
+        close(fd);
+    });
+}
+// an entry the background made in this process, found by a caller
+static void nvmtl_nirwarm_note_hit(NSString *path, NVMTLFunction *f, const char *kind) {
+    os_unfair_lock_lock(&gFcWarmLock);
+    const BOOL made = [gNirWarmMade containsObject:path];
+    if (made) [gNirWarmMade removeObject:path];
+    os_unfair_lock_unlock(&gFcWarmLock);
+    if (made) nvlog("air-nir warm-up: HIT %s %s made in the background [%lu so far]", kind, f->_fname.UTF8String ?: "?",
+                    atomic_fetch_add(&gNirWarmHits, 1) + 1);
+}
+static NSDictionary *nvmtl_air_nir_function_reflection(NVMTLFunction *f, NSString **why);
+static int nvmtl_air_nir_shader_with(NVMTLFunction *f, NSDictionary *tgLen, uint32_t flags, const uint32_t local[3],
+                                     NSDictionary *varyings, NSDictionary *stageKey, NSDictionary *samplers,
+                                     const struct nvmtl_air_nir_kept *descriptors,
+                                     struct nvmtl_air_nir_result *res, void **nir, NSString **why,
+                                     NSString **path, NSString **memoKey, BOOL *hit);
+// First road entry of this AIR text in this process: every recorded sibling whose entry is missing, made in the
+// background. mine is the caller's own entry, left to the caller.
+static void nvmtl_nirwarm_kick(NVMTLFunction *f, NSString *mine) {
+    NSString *file = nvmtl_nirwarm_records_path();
+    NVMTLAirDigest *ad = f->_air ? nvmtl_air_state(f->_air) : nil;
+    if (!file || !ad || !nvmtl_fcwarm_on() || g_nirwarm_job) return;
+    NSString *hex = nvmtl_fcwarm_air_hex(ad);
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    os_unfair_lock_lock(&gFcWarmLock);
+    nvmtl_nirwarm_load_locked(file);
+    if (![gNirWarmKicked containsObject:hex]) {
+        [gNirWarmKicked addObject:hex];
+        for (NSString *line in gNirWarmRecorded) if ([line hasPrefix:hex]) [lines addObject:line];
+    }
+    os_unfair_lock_unlock(&gFcWarmLock);
+    unsigned queued = 0;
+    for (NSString *line in lines) {
+        NSString *kind = [line substringWithRange:NSMakeRange(65, 4)];
+        NSData *tail = [[NSData alloc] initWithBase64EncodedString:[line substringFromIndex:70] options:0];
+        NSMutableDictionary *k = tail ? [[NSJSONSerialization JSONObjectWithData:tail options:NSJSONReadingMutableContainers error:NULL] mutableCopy] : nil;
+        if (![k isKindOfClass:[NSDictionary class]] || ![k[@"entry"] isKindOfClass:[NSString class]] ||
+            ![k[@"constants"] isKindOfClass:[NSDictionary class]] || !(([kind isEqualToString:@"nir1"]) || [kind isEqualToString:@"nrf1"]))
+            continue;
+        k[@"ids"] = g_air_nir_ids ?: @"";   // this NVK's and LLVM's identity, as a live miss keys it now
+        NSData *now = [NSJSONSerialization dataWithJSONObject:k options:NSJSONWritingSortedKeys error:NULL];
+        NSString *path = now ? nvmtl_spvcache_path_air(ad, now, kind) : nil;
+        if (!path || [path isEqualToString:mine] || [[NSFileManager defaultManager] fileExistsAtPath:path]) continue;
+        NVMTLFunction *tf = [NVMTLFunction new];
+        tf->_air = f->_air; tf->_fname = k[@"entry"]; tf->_fc = k[@"constants"];
+        NSString *expect = path;
+        void (^work)(void);
+        if ([kind isEqualToString:@"nrf1"]) {
+            if (![k[@"stage"] isKindOfClass:[NSString class]]) continue;
+            tf->_stage = k[@"stage"];
+            work = ^{
+                g_nirwarm_job = 1;
+                NSString *no = nil;
+                (void)nvmtl_air_nir_function_reflection(tf, &no);
+                g_nirwarm_job = 0;
+                os_unfair_lock_lock(&gFcWarmLock); [gNirWarmMade addObject:expect]; os_unfair_lock_unlock(&gFcWarmLock);
+            };
+        } else {
+            NSArray *size = [k[@"size"] isKindOfClass:[NSArray class]] && [k[@"size"] count] == 3 ? k[@"size"] : nil;
+            NSDictionary *vy = [k[@"varyings"] isKindOfClass:[NSDictionary class]] ? k[@"varyings"] : nil;
+            NSDictionary *tg = [k[@"threadgroup"] isKindOfClass:[NSDictionary class]] ? k[@"threadgroup"] : nil;
+            NSDictionary *sm = [k[@"samplers"] isKindOfClass:[NSDictionary class]] ? k[@"samplers"] : nil;
+            if (!size || ![k[@"flags"] isKindOfClass:[NSNumber class]] || (vy && ![k[@"stage"] isKindOfClass:[NSString class]])) continue;
+            NSMutableDictionary *stageKey = vy ? [NSMutableDictionary dictionary] : nil;
+            for (NSString *sk in @[ @"stage", @"vertex_descriptor", @"tess" ]) if (vy && k[sk]) stageKey[sk] = k[sk];
+            tf->_stage = vy ? k[@"stage"] : @"kernel";
+            const uint32_t flags = [k[@"flags"] unsignedIntValue];
+            __block struct nvmtl_air_nir_kept kept; memset(&kept, 0, sizeof kept);
+            const BOOL desc = (flags & NVMTL_AIR_NIR_DESCRIPTORS) && [k[@"descriptors"] isKindOfClass:[NSNumber class]];
+            if (desc) {
+                kept.mask = [k[@"descriptors"] unsignedIntValue]; kept.guarded = [k[@"descriptor_guarded"] unsignedIntValue];
+                NSArray *bits = [k[@"descriptor_bits"] isKindOfClass:[NSArray class]] ? k[@"descriptor_bits"] : @[];
+                for (NSUInteger i = 0; i < bits.count && i < 32; i++) kept.bits[i] = (uint8_t)[bits[i] unsignedIntValue];
+            }
+            const uint32_t l0 = [size[0] unsignedIntValue], l1 = [size[1] unsignedIntValue], l2 = [size[2] unsignedIntValue];
+            work = ^{
+                const uint32_t local[3] = { l0, l1, l2 };
+                struct nvmtl_air_nir_result res; void *nir = NULL; NSString *no = nil, *p = nil, *m = nil; BOOL hit = NO;
+                memset(&res, 0, sizeof res); res.size = sizeof res;
+                g_nirwarm_job = 1;
+                (void)nvmtl_air_nir_shader_with(tf, tg, flags, local, vy, stageKey, sm.count ? sm : nil, desc ? &kept : NULL, &res, &nir,
+                                                &no, &p, &m, &hit);
+                g_nirwarm_job = 0;
+                if (nir) pnvk_air_nir_free(nir);
+                if (res.nir) pnvk_air_nir_free(res.nir);
+                free(res.reflection);
+                if (![p isEqualToString:expect]) { nvlog("air-nir warm-up: a recorded entry of %s no longer keys as it was recorded", tf->_fname.UTF8String ?: "?"); return; }
+                os_unfair_lock_lock(&gFcWarmLock); [gNirWarmMade addObject:expect]; os_unfair_lock_unlock(&gFcWarmLock);
+            };
+        }
+        if (nvmtl_fcwarm_enqueue(path, work)) queued++;
+    }
+    if (queued) {
+        atomic_fetch_add(&gNirWarmQueued, queued);
+        nvlog("air-nir warm-up: %u recorded entr%s of %s made in the background", queued, queued == 1 ? "y" : "ies",
+              f->_fname.UTF8String ?: "?");
+    }
 }
 
 static int nvmtl_air_nir_shader_with(NVMTLFunction *f, NSDictionary *tgLen, uint32_t flags, const uint32_t local[3],
@@ -434,9 +591,17 @@ static int nvmtl_air_nir_shader_with(NVMTLFunction *f, NSDictionary *tgLen, uint
                                      NSString **path, NSString **memoKey, BOOL *hit)
 {
     *nir = NULL; *path = nil; *memoKey = nil; *hit = NO;
-    nvmtl_air_nir_key(f, tgLen, flags, local, varyings, stageKey, samplers, descriptors, path, memoKey);
+    NSData *tail = nil;
+    nvmtl_air_nir_key_t(f, tgLen, flags, local, varyings, stageKey, samplers, descriptors, path, memoKey, &tail);
+    const BOOL warm = f->_fc.count && !g_nirwarm_job;   // round 13: the warm-up of a function made with constants
+    if (warm) nvmtl_nirwarm_kick(f, *path);
     NSData *e = *memoKey ? [nvmtl_memo() objectForKey:*memoKey] : nil;
     if (!e) e = nvmtl_cache_read(*path);
+    if (!e && warm && *path && nvmtl_fcwarm_take_or_join(*path)) {
+        e = *memoKey ? [nvmtl_memo() objectForKey:*memoKey] : nil;
+        if (!e) e = nvmtl_cache_read(*path);
+    }
+    if (e && warm && *path) nvmtl_nirwarm_note_hit(*path, f, "nir1");
     int32_t status = 0; const uint8_t *blob = NULL; size_t bn = 0;
     if (e && !nvmtl_air_nir_entry_unpack(e.bytes, e.length, &status, res, &blob, &bn)) {
         res->reflection = NULL; res->reflection_size = 0;   /* a pointer of the process that wrote the entry */
@@ -453,7 +618,10 @@ static int nvmtl_air_nir_shader_with(NVMTLFunction *f, NSDictionary *tgLen, uint
     // a post-tessellation vertex stage's spacing and vertex order are in its key (stageKey "tess")
     NSArray *tk = [stageKey[@"tess"] isKindOfClass:[NSArray class]] && [stageKey[@"tess"] count] == 2 ? stageKey[@"tess"] : nil;
     const uint32_t tess[2] = { [tk[0] unsignedIntValue], [tk[1] unsignedIntValue] };
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     const int st = nvmtl_air_nir_translate(f, tgLen, flags, local, varyings, samplers, descriptors, tk ? tess : NULL, res);
+    if (warm && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 >= nvmtl_fcwarm_record_ns())
+        nvmtl_nirwarm_record(nvmtl_air_state(f->_air), @"nir1", tail);
     if (st != NVMTL_AIR_NIR_OK) {
         *why = @(res->message[0] ? res->message : "the frontend said no");
         if (st == NVMTL_AIR_NIR_UNSUPPORTED || st == NVMTL_AIR_NIR_BAD_AIR) nvmtl_air_nir_store(*path, *memoKey, st, res, NULL, 0);
@@ -494,7 +662,9 @@ static int nvmtl_air_nir_shader(NVMTLFunction *f, NSDictionary *tgLen, uint32_t 
         return rc;
     const uint32_t wanted = res->descriptor_wanted;
     extern int nvmtl_vk_descriptor_forms(const void *spv, size_t n, int render, uint32_t *mask, uint8_t bits[32], uint32_t *guarded);
+    g_fcwarm_quiet = 1;   // round 13: the road takes f; its siblings' SPIR-V is not warmed for this
     NSData *spv = nvmtl_function_spirv(f, "the AIR-to-NIR road reads the buffers the translator's module keeps as descriptors");
+    g_fcwarm_quiet = 0;
     struct nvmtl_air_nir_kept kept; memset(&kept, 0, sizeof kept);
     if (!spv || nvmtl_vk_descriptor_forms(spv.bytes, spv.length, varyings != nil, &kept.mask, kept.bits, &kept.guarded)) {
         *why = [NSString stringWithFormat:@"%@; the translator's module, which says which of them it keeps as descriptors, %s",
@@ -1010,8 +1180,15 @@ static NSDictionary *nvmtl_air_nir_function_reflection(NVMTLFunction *f, NSStrin
     NSData *tail = [NSJSONSerialization dataWithJSONObject:k options:NSJSONWritingSortedKeys error:NULL];
     NSString *path = ad && tail ? nvmtl_spvcache_path_air(ad, tail, @"nrf1") : nil;
     NSString *memoKey = path ?: (ad && tail ? nvmtl_spvcache_memo_key_air(ad, tail, @"nrf1") : nil);
+    const BOOL warm = f->_fc.count && !g_nirwarm_job;   // round 13: the warm-up of a function made with constants
+    if (warm) nvmtl_nirwarm_kick(f, path);
     NSData *e = memoKey ? [nvmtl_memo() objectForKey:memoKey] : nil;
     if (!e) e = nvmtl_cache_read(path);
+    if (!e && warm && path && nvmtl_fcwarm_take_or_join(path)) {
+        e = memoKey ? [nvmtl_memo() objectForKey:memoKey] : nil;
+        if (!e) e = nvmtl_cache_read(path);
+    }
+    if (e.length >= 1 && warm && path) nvmtl_nirwarm_note_hit(path, f, "nrf1");
     if (e.length >= 1) {
         const char tag = ((const char *)e.bytes)[0];
         NSData *body = [e subdataWithRange:NSMakeRange(1, e.length - 1)];
@@ -1031,7 +1208,10 @@ static NSDictionary *nvmtl_air_nir_function_reflection(NVMTLFunction *f, NSStrin
     uint32_t local[3] = { 1, 1, 1 };
     if (kernel) { local[0] = 64; }
     struct nvmtl_air_nir_result res;
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     const int st = nvmtl_air_nir_translate(f, nil, flags | NVMTL_AIR_NIR_REFLECT, local, nil, nil, NULL, NULL, &res);
+    if (warm && tail && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 >= nvmtl_fcwarm_record_ns())
+        nvmtl_nirwarm_record(ad, @"nrf1", tail);
     NSString *kpath = nil, *kmemo = nil;
     if (kernel) nvmtl_air_nir_key(f, nil, flags, local, nil, nil, nil, NULL, &kpath, &kmemo);
     NSDictionary *d = nil;
