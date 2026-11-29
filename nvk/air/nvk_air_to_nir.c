@@ -3773,7 +3773,10 @@ air_k16_graph(struct air_tr *t, LLVMValueRef fn, struct k16_graph *g)
       if (op == OP_SWITCH) {
          /* a switch on a value (a literal one is pruned, tir prune_literal_branch_dead_blocks), constant cases */
          LLVMValueRef c = L.LLVMGetOperand(term, 0);
-         if (!c || L.LLVMIsAConstantInt(c) || L.LLVMIsAUndefValue(c) || L.LLVMGetTypeKind(L.LLVMTypeOf(c)) != TY_INTEGER)
+         bool lit = false;
+         if (c)
+            air_k18_value(t, c, &lit);
+         if (!c || L.LLVMIsAConstantInt(c) || L.LLVMIsAUndefValue(c) || L.LLVMGetTypeKind(L.LLVMTypeOf(c)) != TY_INTEGER || lit)
             K16_NO("a switch on a constant");
          if (ns < 2 || ns > K16_MAX_CASES + 1)
             K16_NO("a switch of no case or of more than 16");
@@ -3787,7 +3790,10 @@ air_k16_graph(struct air_tr *t, LLVMValueRef fn, struct k16_graph *g)
          K16_NO("a br of another arity");
       } else if (ns == 2) {
          LLVMValueRef c = L.LLVMGetCondition(term);
-         if (!c || L.LLVMIsAConstantInt(c) || L.LLVMIsAUndefValue(c))
+         bool lit = false;
+         if (c)
+            air_k18_value(t, c, &lit);   /* round 18: a literal of the folds left (prune_literal_branch_dead_blocks) */
+         if (!c || L.LLVMIsAConstantInt(c) || L.LLVMIsAUndefValue(c) || lit)
             K16_NO("a branch on a constant");
       }
       for (unsigned k = 0; k < ns; k++) {
@@ -10961,6 +10967,7 @@ struct air_k18 {
    struct set *literal;          /* a terminator left conditional on a literal the fold made (not pruned) */
    struct set *gone;             /* functions prune_unreachable_function_bodies drops */
    struct set *zero;             /* the entry's parameters of disabled value arguments (ParamBinding::ZeroValue) */
+   struct hash_table *pre;       /* a load fold_static_init_struct_fields folds -> its literal (struct air_k18_val) */
    unsigned nsub, ndead, ngone;
 };
 
@@ -10991,26 +10998,6 @@ air_k18_set_del(struct set *s, const char *key)
    struct set_entry *e = _mesa_set_search(s, key);
    if (e)
       _mesa_set_remove(s, e);
-}
-
-/* meta/globals.rs candidate_structs over the text: any internal addrspace(2) zeroinitializer global, not externally
- * initialized, of a named or literal structure type (fold_static_init_struct_fields' candidates); the specialization
- * changes only externally initialized lines, so the text as given says the same */
-static bool
-air_k18_candidate_structs(struct air_tx *x)
-{
-   struct air_tx_s rest = x->text, line, name, r;
-   while (air_tx_next_line(&rest, &line)) {
-      struct air_tx_s l = air_tx_trim(line), g1, g2;
-      if (!air_tx_starts(l, "@") || !air_tx_split_once(l, " = ", &name, &r))
-         continue;
-      if (!air_tx_starts(r, "internal ") || air_tx_find(r, " addrspace(2) global ") < 0 ||
-          air_tx_find(r, " zeroinitializer") < 0 || air_tx_find(r, "externally_initialized") >= 0)
-         continue;
-      if (air_tx_split_once(r, " global ", &g1, &g2) && (air_tx_starts(g2, "%") || air_tx_starts(g2, "{")))
-         return true;
-   }
-   return false;
 }
 
 /* meta/globals.rs static_init_foldable_global_values over the specialized text, into k->foldable; false where the
@@ -11133,6 +11120,997 @@ air_k18_foldable(struct air_tx *x, struct air_k18 *k)
    return true;
 }
 
+/* ---- Round 18: fold_static_init_struct_fields (meta/globals.rs), line for line -----------------------------------
+ *
+ * Fields of an internal constant-address-space structure the one static initializer fills from function constants
+ * (CoreAnimation's FragmentShaderConfig), read through `select (has_config == 0), @config, %config_buffer`: the
+ * translator runs the static initializer (run_static_init, following its branches and phis) on the specialized
+ * constants and folds a load of a field whose address resolves to a stored field of the same type: the load becomes
+ * `%n = or ty 0, literal` and every use in its function the literal. The structure is folded only where every other
+ * use of it (or of a pointer selected or indexed from it) is a load, an index or a select. Here: the loads folded, by
+ * function and name (air_k18_sfold), which the view then reads as the text's literals (air_k18_struct_view). */
+
+struct air_sf_store {
+   uint64_t offset, size;
+   char *ty;
+   const struct air_tx_val *value;   /* NULL: not known */
+};
+
+struct air_sf_body {
+   bool init;
+   unsigned lo, hi;
+   char *fn;
+};
+
+struct air_sf_at {
+   char *g;
+   uint64_t off;
+};
+
+struct air_sf {
+   struct air_tx *x;
+   void *mem;
+   unsigned nstructs;
+   char *structs[16];
+   struct hash_table *named;          /* "%name" of a type -> its body (char *) */
+   struct hash_table *fields;         /* struct name -> struct util_dynarray of struct air_sf_store */
+};
+
+static bool
+air_sf_is_struct(const struct air_sf *f, struct air_tx_s s)
+{
+   for (unsigned i = 0; i < f->nstructs; i++)
+      if (air_tx_eq(s, f->structs[i]))
+         return true;
+   return false;
+}
+
+/* references_symbol of any candidate */
+static bool
+air_sf_refs_struct(const struct air_sf *f, struct air_tx_s s)
+{
+   for (unsigned i = 0; i < f->nstructs; i++)
+      if (air_k18_refs(s, f->structs[i]))
+         return true;
+   return false;
+}
+
+/* split_top_level: at commas outside {[<( and quotes, each piece trimmed, an empty last one dropped */
+static unsigned
+air_sf_split_top(struct air_tx_s list, struct air_tx_s *out, unsigned max)
+{
+   int depth = 0;
+   bool quoted = false;
+   size_t start = 0;
+   unsigned n = 0;
+   for (size_t i = 0; i < list.n; i++) {
+      const char c = list.p[i];
+      if (c == '"')
+         quoted = !quoted;
+      else if (!quoted && (c == '{' || c == '[' || c == '<' || c == '('))
+         depth++;
+      else if (!quoted && (c == '}' || c == ']' || c == '>' || c == ')'))
+         depth--;
+      else if (!quoted && c == ',' && depth == 0) {
+         if (n < max)
+            out[n] = air_tx_trim(air_tx_mk(list.p + start, i - start));
+         n++;
+         start = i + 1;
+      }
+   }
+   struct air_tx_s last = air_tx_trim(air_tx_mk(list.p + start, list.n - start));
+   if (last.n) {
+      if (n < max)
+         out[n] = last;
+      n++;
+   }
+   return n;
+}
+
+static bool
+air_sf_u64(struct air_tx_s s, uint64_t *v)
+{
+   return air_tx_parse_u64(air_tx_trim(s), v);
+}
+
+/* vector_align */
+static uint64_t
+air_sf_vector_align(uint64_t bits)
+{
+   switch (bits) {
+   case 16: return 2;
+   case 24: case 32: return 4;
+   case 48: case 64: return 8;
+   case 96: case 128: return 16;
+   case 192: case 256: return 32;
+   case 512: return 64;
+   case 1024: return 128;
+   default: return 0;
+   }
+}
+
+/* Layouts::size_align: (size, align) in bytes, false where the layout is not known */
+static bool
+air_sf_size_align(const struct air_sf *f, struct air_tx_s ty, unsigned depth, uint64_t *size, uint64_t *align)
+{
+   ty = air_tx_trim(ty);
+   if (depth > 32)
+      return false;
+   char *key = ralloc_strndup(f->mem, ty.p, ty.n);
+   struct hash_entry *e = _mesa_hash_table_search(f->named, key);
+   ralloc_free(key);
+   if (e)
+      return air_sf_size_align(f, air_tx_mk(e->data, strlen(e->data)), depth + 1, size, align);
+   if (air_tx_eq(ty, "half")) { *size = *align = 2; return true; }
+   if (air_tx_eq(ty, "float")) { *size = *align = 4; return true; }
+   if (air_tx_eq(ty, "double")) { *size = *align = 8; return true; }
+   if (air_tx_eq(ty, "ptr")) { *size = *align = 8; return true; }
+   if (air_tx_starts(ty, "ptr addrspace(")) { *size = *align = 8; return true; }
+   struct air_tx_s r = ty;
+   uint64_t bits;
+   if (air_tx_strip(&r, "i") && air_sf_u64(r, &bits)) {
+      switch (bits) {
+      case 1: case 8: *size = *align = 1; return true;
+      case 16: *size = *align = 2; return true;
+      case 32: *size = *align = 4; return true;
+      case 64: *size = *align = 8; return true;
+      default: return false;
+      }
+   }
+   struct air_tx_s fl[256];
+   if (air_tx_starts(ty, "<{") && ty.n >= 4 && ty.p[ty.n - 2] == '}' && ty.p[ty.n - 1] == '>') {
+      const unsigned nf = air_sf_split_top(air_tx_mk(ty.p + 2, ty.n - 4), fl, ARRAY_SIZE(fl));
+      if (nf > ARRAY_SIZE(fl))
+         return false;
+      uint64_t s = 0;
+      for (unsigned i = 0; i < nf; i++) {
+         uint64_t fs, fa;
+         if (!air_sf_size_align(f, fl[i], depth + 1, &fs, &fa))
+            return false;
+         s += fs;
+      }
+      *size = s, *align = 1;
+      return true;
+   }
+   if (air_tx_starts(ty, "<") && ty.p[ty.n - 1] == '>') {
+      struct air_tx_s inner = air_tx_mk(ty.p + 1, ty.n - 2), lanes, element;
+      uint64_t nl, es, ea;
+      if (!air_tx_split_once(inner, " x ", &lanes, &element) || !air_sf_u64(lanes, &nl) ||
+          !air_sf_size_align(f, element, depth + 1, &es, &ea) || air_tx_eq(air_tx_trim(element), "i1"))
+         return false;
+      const uint64_t b = nl * es * 8, a = air_sf_vector_align(b);
+      if (!a)
+         return false;
+      *size = b / 8 + (a - (b / 8) % a) % a, *align = a;
+      return true;
+   }
+   if (air_tx_starts(ty, "[") && ty.p[ty.n - 1] == ']') {
+      struct air_tx_s inner = air_tx_mk(ty.p + 1, ty.n - 2), count, element;
+      uint64_t c, es, ea;
+      if (!air_tx_split_once(inner, " x ", &count, &element) || !air_sf_u64(count, &c) ||
+          !air_sf_size_align(f, element, depth + 1, &es, &ea) || (es && c > UINT64_MAX / es))
+         return false;
+      *size = c * es, *align = ea;
+      return true;
+   }
+   if (air_tx_starts(ty, "{") && ty.p[ty.n - 1] == '}') {
+      const unsigned nf = air_sf_split_top(air_tx_mk(ty.p + 1, ty.n - 2), fl, ARRAY_SIZE(fl));
+      if (nf > ARRAY_SIZE(fl))
+         return false;
+      uint64_t s = 0, a = 1;
+      for (unsigned i = 0; i < nf; i++) {
+         uint64_t fs, fa;
+         if (!air_sf_size_align(f, fl[i], depth + 1, &fs, &fa))
+            return false;
+         s = (s + fa - 1) / fa * fa + fs;
+         a = MAX2(a, fa);
+      }
+      *size = (s + a - 1) / a * a, *align = a;
+      return true;
+   }
+   return false;
+}
+
+/* Layouts::gep_offset: the byte offset of a constant-index getelementptr over src_ty */
+static bool
+air_sf_gep_offset(const struct air_sf *f, struct air_tx_s src_ty, const int64_t *path, unsigned np, uint64_t *out)
+{
+   if (!np || path[0] != 0)
+      return false;
+   uint64_t offset = 0;
+   struct air_tx_s ty = air_tx_trim(src_ty);
+   for (unsigned k = 1; k < np; k++) {
+      if (path[k] < 0)
+         return false;
+      const uint64_t index = (uint64_t)path[k];
+      char *key = ralloc_strndup(f->mem, ty.p, ty.n);
+      struct hash_entry *e = _mesa_hash_table_search(f->named, key);
+      ralloc_free(key);
+      struct air_tx_s body = air_tx_trim(e ? air_tx_mk(e->data, strlen(e->data)) : ty), inner;
+      bool packed = false, is_struct = false;
+      if (air_tx_starts(body, "<{") && body.n >= 4 && body.p[body.n - 2] == '}' && body.p[body.n - 1] == '>')
+         packed = is_struct = true, inner = air_tx_mk(body.p + 2, body.n - 4);
+      else if (air_tx_starts(body, "{") && body.p[body.n - 1] == '}')
+         is_struct = true, inner = air_tx_mk(body.p + 1, body.n - 2);
+      if (is_struct) {
+         struct air_tx_s fl[256];
+         const unsigned nf = air_sf_split_top(inner, fl, ARRAY_SIZE(fl));
+         if (nf > ARRAY_SIZE(fl))
+            return false;
+         uint64_t cursor = 0;
+         bool found = false;
+         for (unsigned j = 0; j < nf; j++) {
+            uint64_t fs, fa;
+            if (!air_sf_size_align(f, fl[j], 0, &fs, &fa))
+               return false;
+            if (!packed)
+               cursor = (cursor + fa - 1) / fa * fa;
+            if (j == index) {
+               offset += cursor;
+               ty = fl[j];
+               found = true;
+               break;
+            }
+            cursor += fs;
+            if (j + 1 == nf)
+               return false;
+         }
+         (void)found;   /* a structure of no fields leaves offset and type as they are */
+      } else if (air_tx_starts(body, "[") && body.p[body.n - 1] == ']') {
+         struct air_tx_s count, element;
+         uint64_t c, es, ea;
+         if (!air_tx_split_once(air_tx_mk(body.p + 1, body.n - 2), " x ", &count, &element) || !air_sf_u64(count, &c) ||
+             index >= c || !air_sf_size_align(f, element, 0, &es, &ea))
+            return false;
+         offset += index * es;
+         ty = air_tx_trim(element);
+      } else {
+         return false;
+      }
+   }
+   *out = offset;
+   return true;
+}
+
+/* gep_parts: (base, source type, constant indices) of `getelementptr [inbounds] [(]TY, ptr addrspace(2) BASE, ...` */
+static bool
+air_sf_gep_parts(struct air_tx_s text, struct air_tx_s *base, struct air_tx_s *src_ty, int64_t *path, unsigned *np,
+                 unsigned max)
+{
+   struct air_tx_s body = air_tx_trim(text);
+   if (!air_tx_strip(&body, "getelementptr"))
+      return false;
+   body = air_tx_trim_start(body);
+   air_tx_strip(&body, "inbounds");
+   body = air_tx_trim_start(body);
+   air_tx_strip(&body, "(");
+   const ptrdiff_t at = air_tx_find(body, ", ptr addrspace(2) ");
+   if (at < 0)
+      return false;
+   *src_ty = air_tx_trim(air_tx_mk(body.p, (size_t)at));
+   struct air_tx_s rest = air_tx_mk(body.p + at + 19, body.n - (size_t)at - 19);
+   size_t be = 0;
+   while (be < rest.n && rest.p[be] != ',' && rest.p[be] != ')' && !air_tx_ws(rest.p[be]))
+      be++;
+   *base = air_tx_mk(rest.p, be);
+   struct air_tx_s tail = air_tx_trim_start(air_tx_mk(rest.p + be, rest.n - be));
+   if (tail.n && tail.p[tail.n - 1] == ')')
+      tail.n--;
+   *np = 0;
+   for (unsigned k = 0;; k++) {
+      struct air_tx_s part;
+      if (!air_tx_piece(tail, ',', k, &part))
+         break;
+      part = air_tx_trim(part);
+      if (!part.n)
+         continue;
+      struct air_tx_s ty, value;
+      int64_t v;
+      if (!air_tx_split_once(part, " ", &ty, &value) || !air_tx_starts(ty, "i") ||
+          !air_tx_parse_i64(air_tx_trim(value), &v) || *np == max)
+         return false;
+      path[(*np)++] = v;
+   }
+   return true;
+}
+
+/* struct_address: (structure, byte offset) of an address: the structure itself, or a constant GEP over it */
+static bool
+air_sf_struct_address(const struct air_sf *f, struct air_tx_s addr, char **global, uint64_t *offset)
+{
+   addr = air_tx_trim(addr);
+   if (air_sf_is_struct(f, addr)) {
+      *global = ralloc_strndup(f->mem, addr.p, addr.n);
+      *offset = 0;
+      return true;
+   }
+   struct air_tx_s base, src;
+   int64_t path[64];
+   unsigned np;
+   if (!air_sf_gep_parts(addr, &base, &src, path, &np, ARRAY_SIZE(path)) || !air_sf_is_struct(f, base) ||
+       !air_sf_gep_offset(f, src, path, np, offset))
+      return false;
+   *global = ralloc_strndup(f->mem, base.p, base.n);
+   return true;
+}
+
+/* access_size: the bytes an access of ty reads or writes (a vector's lanes, not its padded allocation) */
+static bool
+air_sf_access_size(const struct air_sf *f, struct air_tx_s ty, uint64_t *size)
+{
+   ty = air_tx_trim(ty);
+   uint64_t a;
+   if (air_tx_starts(ty, "<") && ty.p[ty.n - 1] == '>' && !air_tx_starts(ty, "<{")) {
+      struct air_tx_s lanes, element;
+      uint64_t nl, es;
+      if (!air_tx_split_once(air_tx_mk(ty.p + 1, ty.n - 2), " x ", &lanes, &element) || !air_sf_u64(lanes, &nl) ||
+          !air_sf_size_align(f, element, 0, &es, &a))
+         return false;
+      *size = nl * es;
+      return true;
+   }
+   return air_sf_size_align(f, ty, 0, size, &a);
+}
+
+/* zero_value */
+static const struct air_tx_val *
+air_sf_zero(struct air_tx *x, struct air_tx_s ty)
+{
+   ty = air_tx_trim(ty);
+   uint32_t w;
+   uint64_t m;
+   if (air_tx_starts(ty, "<") && ty.p[ty.n - 1] == '>') {
+      struct air_tx_s lanes, element;
+      uint64_t nl;
+      if (!air_tx_split_once(air_tx_mk(ty.p + 1, ty.n - 2), " x ", &lanes, &element) ||
+          !air_tx_width_mask(air_tx_trim(element), &w, &m) || !air_sf_u64(lanes, &nl) || nl > 64)
+         return NULL;
+      struct air_tx_val *v = air_tx_new(x, AIR_TX_VEC, 0);
+      v->lanes = (unsigned)nl;
+      v->lane = rzalloc_array(x->mem, uint64_t, MAX2(nl, 1));
+      return v;
+   }
+   return air_tx_width_mask(ty, &w, &m) ? air_tx_new(x, AIR_TX_INT, 0) : NULL;
+}
+
+/* field_value: the last store that touched those bytes, if it wrote exactly them with that type; zero if none did */
+static const struct air_tx_val *
+air_sf_field_value(struct air_sf *f, const char *global, uint64_t offset, uint64_t size, struct air_tx_s ty, bool *known)
+{
+   struct hash_entry *e = _mesa_hash_table_search(f->fields, global);
+   struct util_dynarray *st = e ? e->data : NULL;
+   *known = false;
+   if (st) {
+      for (int i = (int)util_dynarray_num_elements(st, struct air_sf_store) - 1; i >= 0; i--) {
+         const struct air_sf_store *s = util_dynarray_element(st, struct air_sf_store, i);
+         if (!(s->offset < offset + size && offset < s->offset + s->size))
+            continue;
+         if (s->offset == offset && s->size == size && air_tx_eq(ty, s->ty)) {
+            *known = s->value != NULL;
+            return s->value;
+         }
+         return NULL;
+      }
+   }
+   const struct air_tx_val *z = air_sf_zero(f->x, ty);
+   *known = z != NULL;
+   return z;
+}
+
+/* split_store: `store TY V, ptr addrspace(2) ADDR` -> (TY, V, ADDR) */
+static bool
+air_sf_split_store(struct air_tx_s rest, struct air_tx_s *ty, struct air_tx_s *value, struct air_tx_s *addr)
+{
+   const ptrdiff_t at = air_tx_find(rest, ", ptr addrspace(2) ");
+   if (at < 0)
+      return false;
+   struct air_tx_s v = air_tx_trim(air_tx_mk(rest.p, (size_t)at)), a = air_tx_mk(rest.p + at + 19, rest.n - (size_t)at - 19), a0, a1;
+   if (air_tx_split_once(a, ", align", &a0, &a1))
+      a = a0;
+   *addr = air_tx_trim(a);
+   ptrdiff_t space;
+   if (air_tx_starts(v, "<")) {
+      space = air_tx_find_c(v, '>');
+      if (space < 0)
+         return false;
+      space++;
+   } else {
+      space = air_tx_find_c(v, ' ');
+      if (space < 0)
+         return false;
+   }
+   *ty = air_tx_trim(air_tx_mk(v.p, (size_t)space));
+   *value = air_tx_trim(air_tx_mk(v.p + space, v.n - (size_t)space));
+   return true;
+}
+
+/* a token evaluated with env and memory standing in for the evaluator's maps */
+static const struct air_tx_val *
+air_sf_eval_token(struct air_tx *x, struct hash_table *env, struct hash_table *mem, struct air_tx_s tok)
+{
+   struct hash_table *se = x->env, *sg = x->globals;
+   x->env = env, x->globals = mem;
+   const struct air_tx_val *v = air_tx_token(x, tok);
+   x->env = se, x->globals = sg;
+   return v;
+}
+
+static const struct air_tx_val *
+air_sf_eval_rhs(struct air_tx *x, struct hash_table *env, struct hash_table *mem, struct air_tx_s rhs)
+{
+   struct hash_table *se = x->env, *sg = x->globals;
+   x->env = env, x->globals = mem;
+   const struct air_tx_val *v = air_tx_rhs(x, rhs);
+   x->env = se, x->globals = sg;
+   return v;
+}
+
+/* eval_bool_operand */
+static int
+air_sf_eval_bool(struct air_tx *x, struct hash_table *env, struct hash_table *mem, struct air_tx_s s)
+{
+   const struct air_tx_val *v = air_sf_eval_token(x, env, mem, air_tx_value_token(s));
+   if (!v || v->k == AIR_TX_VEC)
+      return -1;
+   return v->v != 0;
+}
+
+static void
+air_sf_put(struct hash_table *h, void *mem, struct air_tx_s name, const struct air_tx_val *v)
+{
+   char *z = ralloc_strndup(mem, name.p, name.n);
+   if (v) {
+      _mesa_hash_table_insert(h, z, (void *)v);
+   } else {
+      struct hash_entry *e = _mesa_hash_table_search(h, z);
+      if (e)
+         _mesa_hash_table_remove(h, e);
+   }
+}
+
+#define AIR_SF_STEPS 200000
+#define AIR_SF_MAX_LINES (1u << 20)
+
+/* run_static_init over the initializer's lines [lo, hi) of `lines`: true and f->fields filled, false where it cannot
+ * be run exactly */
+static bool
+air_sf_run(struct air_sf *f, struct air_tx_s *lines, unsigned lo, unsigned hi, struct hash_table *globals)
+{
+   struct air_tx *x = f->x;
+   void *mem = f->mem;
+   /* blocks: label -> instruction lines (a multi-line switch joined into one) */
+   struct hash_table *blocks = _mesa_hash_table_create(mem, _mesa_hash_string, _mesa_key_string_equal);
+   char *first = NULL, *current = ralloc_strdup(mem, "%0");
+   char *pending = NULL;
+   for (unsigned li = lo; li < hi; li++) {
+      struct air_tx_s line = air_tx_code(lines[li]);
+      if (!line.n)
+         continue;
+      if (pending) {
+         ralloc_asprintf_append(&pending, " %.*s", (int)line.n, line.p);
+         if (air_tx_eq(line, "]")) {
+            struct hash_entry *e = _mesa_hash_table_search(blocks, current);
+            util_dynarray_append((struct util_dynarray *)e->data, pending);
+            pending = NULL;
+         }
+         continue;
+      }
+      if (line.p[line.n - 1] == ':') {
+         struct air_tx_s label = air_tx_mk(line.p, line.n - 1);
+         while (label.n && label.p[0] == '"')
+            label.p++, label.n--;
+         while (label.n && label.p[label.n - 1] == '"')
+            label.n--;
+         current = ralloc_asprintf(mem, "%%%.*s", (int)label.n, label.p);
+         continue;
+      }
+      struct hash_entry *e = _mesa_hash_table_search(blocks, current);
+      if (!e) {
+         struct util_dynarray *d = rzalloc(mem, struct util_dynarray);
+         util_dynarray_init(d, mem);
+         e = _mesa_hash_table_insert(blocks, current, d);
+         if (!first)
+            first = current;
+      }
+      char *l = ralloc_strndup(mem, line.p, line.n);
+      if (air_tx_starts(line, "switch ") && line.p[line.n - 1] == '[') {
+         pending = l;
+         continue;
+      }
+      util_dynarray_append((struct util_dynarray *)e->data, l);
+   }
+   if (!first)
+      return false;
+   struct hash_table *env = _mesa_hash_table_create(mem, _mesa_hash_string, _mesa_key_string_equal);
+   struct hash_table *memory = _mesa_hash_table_clone(globals, mem);
+   const char *block = first, *prev = "";
+   unsigned steps = 0;
+   for (;;) {
+      struct hash_entry *be = _mesa_hash_table_search(blocks, block);
+      if (!be)
+         return false;
+      const char *next = NULL;
+      util_dynarray_foreach((struct util_dynarray *)be->data, char *, ip) {
+         struct air_tx_s inst = air_tx_mk(*ip, strlen(*ip)), rest = inst, name, rhs;
+         if (++steps > AIR_SF_STEPS)
+            return false;
+         if (air_tx_eq(inst, "ret void"))
+            return true;
+         if (air_tx_strip(&rest, "br ")) {
+            struct air_tx_s r2 = rest, p0, p1, p2, tgt;
+            if (air_tx_strip(&r2, "label ")) {
+               next = ralloc_strndup(mem, air_tx_trim(r2).p, air_tx_trim(r2).n);
+            } else {
+               if (!air_tx_piece(rest, ',', 0, &p0))
+                  return false;
+               const int c = air_sf_eval_bool(x, env, memory, p0);
+               if (c < 0 || !air_tx_piece(rest, ',', c ? 1 : 2, c ? &p1 : &p2))
+                  return false;
+               tgt = air_tx_trim(c ? p1 : p2);
+               if (!air_tx_strip(&tgt, "label "))
+                  return false;
+               tgt = air_tx_trim(tgt);
+               next = ralloc_strndup(mem, tgt.p, tgt.n);
+            }
+            break;
+         }
+         rest = inst;
+         if (air_tx_strip(&rest, "switch ")) {
+            struct air_tx_s head, cases, h0, h1;
+            if (!air_tx_split_once(rest, "[", &head, &cases) || !air_tx_piece(head, ',', 0, &h0) ||
+                !air_tx_piece(head, ',', 1, &h1))
+               return false;
+            uint64_t sel;
+            const struct air_tx_val *sv = air_sf_eval_token(x, env, memory, air_tx_value_token(h0));
+            if (!sv || sv->k == AIR_TX_VEC)
+               return false;
+            sel = sv->v;
+            h1 = air_tx_trim(h1);
+            if (!air_tx_strip(&h1, "label "))
+               return false;
+            h1 = air_tx_trim(h1);
+            const char *chosen = ralloc_strndup(mem, h1.p, h1.n);
+            cases = air_tx_trim(cases);
+            while (cases.n && cases.p[cases.n - 1] == ']')
+               cases.n--;
+            struct air_tx_s tok[1024];
+            unsigned nt = 0;
+            for (struct air_tx_s r = cases;;) {
+               r = air_tx_trim_start(r);
+               if (!r.n)
+                  break;
+               size_t i = 0;
+               while (i < r.n && !air_tx_ws(r.p[i]))
+                  i++;
+               if (nt == ARRAY_SIZE(tok))
+                  return false;
+               tok[nt++] = air_tx_mk(r.p, i);
+               r = air_tx_mk(r.p + i, r.n - i);
+            }
+            if (nt % 4)
+               return false;
+            for (unsigned c = 0; c < nt; c += 4) {
+               uint64_t v, mask;
+               uint32_t w;
+               if (!air_tx_parse_int(air_tx_trim_end_commas(tok[c + 1]), &v) || !air_tx_width_mask(tok[c], &w, &mask) ||
+                   !air_tx_eq(tok[c + 2], "label"))
+                  return false;
+               if ((v & mask) == (sel & mask)) {
+                  chosen = ralloc_strndup(mem, tok[c + 3].p, tok[c + 3].n);
+                  break;
+               }
+            }
+            next = chosen;
+            break;
+         }
+         rest = inst;
+         if (air_tx_strip(&rest, "store ")) {
+            struct air_tx_s ty, value, addr;
+            if (!air_sf_split_store(rest, &ty, &value, &addr))
+               return false;
+            const struct air_tx_val *ev = air_sf_eval_token(x, env, memory, value);
+            char *g;
+            uint64_t off, size;
+            if (air_sf_struct_address(f, addr, &g, &off)) {
+               if (!air_sf_access_size(f, ty, &size))
+                  return false;
+               struct hash_entry *fe = _mesa_hash_table_search(f->fields, g);
+               if (!fe) {
+                  struct util_dynarray *d = rzalloc(mem, struct util_dynarray);
+                  util_dynarray_init(d, mem);
+                  fe = _mesa_hash_table_insert(f->fields, g, d);
+               }
+               struct air_sf_store s = { off, size, ralloc_strndup(mem, ty.p, ty.n), ev };
+               util_dynarray_append((struct util_dynarray *)fe->data, s);
+               continue;
+            }
+            if (air_sf_refs_struct(f, addr))
+               return false;   /* an address into a structure this cannot place */
+            if (air_tx_starts(addr, "@") && air_tx_find_c(addr, ' ') < 0) {
+               air_sf_put(memory, mem, addr, ev);
+               continue;
+            }
+            return false;   /* a store through a computed pointer */
+         }
+         if (air_tx_starts(inst, "call ") || air_tx_find(inst, " = call ") >= 0) {
+            if (air_tx_split_once(inst, " = ", &name, &rhs)) {
+               const struct air_tx_val *v = air_sf_eval_rhs(x, env, memory, air_tx_trim(rhs));
+               if (v) {
+                  air_sf_put(env, mem, air_tx_trim(name), v);
+                  continue;
+               }
+            }
+            if (air_tx_find(inst, "ptr") >= 0)
+               return false;
+            continue;
+         }
+         if (!air_tx_split_once(inst, " = ", &name, &rhs))
+            return false;
+         name = air_tx_trim(name), rhs = air_tx_trim(rhs);
+         struct air_tx_s r = rhs;
+         if (air_tx_strip(&r, "phi ")) {
+            struct air_tx_s chosen = { NULL, 0 };
+            bool have = false;
+            for (unsigned k = 1;; k++) {
+               struct air_tx_s arm, a0, value, label;
+               if (!air_tx_piece(r, '[', k, &arm))
+                  break;
+               if (!air_tx_piece(arm, ']', 0, &a0))
+                  return false;
+               const ptrdiff_t comma = air_tx_rfind_c(a0, ',');
+               if (comma < 0)
+                  return false;
+               value = air_tx_mk(a0.p, (size_t)comma);
+               label = air_tx_trim(air_tx_mk(a0.p + comma + 1, a0.n - (size_t)comma - 1));
+               if (air_tx_eq(label, prev))
+                  chosen = air_tx_trim(value), have = true;
+            }
+            air_sf_put(env, mem, name, have ? air_sf_eval_token(x, env, memory, chosen) : NULL);
+            continue;
+         }
+         r = rhs;
+         if (air_tx_strip(&r, "load ")) {
+            const ptrdiff_t at = air_tx_find(r, ", ptr addrspace(2) ");
+            if (at >= 0) {
+               struct air_tx_s ty = air_tx_trim(air_tx_mk(r.p, (size_t)at)), addr = air_tx_mk(r.p + at + 19, r.n - (size_t)at - 19), a0, a1;
+               if (air_tx_split_once(addr, ", align", &a0, &a1))
+                  addr = a0;
+               addr = air_tx_trim(addr);
+               char *g;
+               uint64_t off, size;
+               if (air_sf_struct_address(f, addr, &g, &off)) {
+                  if (!air_sf_access_size(f, ty, &size))
+                     return false;
+                  bool known;
+                  const struct air_tx_val *v = air_sf_field_value(f, g, off, size, ty, &known);
+                  air_sf_put(env, mem, name, known ? v : NULL);
+                  continue;
+               }
+               if (air_sf_refs_struct(f, addr))
+                  return false;
+            }
+         }
+         air_sf_put(env, mem, name, air_sf_eval_rhs(x, env, memory, rhs));
+      }
+      if (!next)
+         return false;
+      prev = block;
+      block = next;
+   }
+}
+
+/* literal_for: the literal of a folded field's value, false where it has none (written into *lit) */
+static bool
+air_sf_literal(struct air_tx_s ty, const struct air_tx_val *v, struct air_k18_val *lit)
+{
+   ty = air_tx_trim(ty);
+   uint32_t w;
+   uint64_t mask;
+   if (air_tx_starts(ty, "<") && ty.p[ty.n - 1] == '>') {
+      struct air_tx_s lanes, element;
+      uint64_t nl;
+      if (!air_tx_split_once(air_tx_mk(ty.p + 1, ty.n - 2), " x ", &lanes, &element) || !air_sf_u64(lanes, &nl) ||
+          !air_tx_width_mask(air_tx_trim(element), &w, &mask) || v->k != AIR_TX_VEC || v->lanes != nl ||
+          nl > ARRAY_SIZE(lit->lane))
+         return false;
+      lit->k = K18_VEC;
+      lit->lanes = (unsigned)nl;
+      for (unsigned l = 0; l < nl; l++)
+         lit->lane[l] = v->lane[l] & mask;   /* `<i32 v, ...>`: SignedInt lanes of the unsigned decimals */
+      return true;
+   }
+   if (!air_tx_width_mask(ty, &w, &mask) || v->k == AIR_TX_VEC)
+      return false;
+   if (w == 1) {
+      lit->k = K18_BOOL;
+      lit->v = v->v & 1;
+   } else {
+      lit->k = K18_SINT;   /* "%u" of the masked value, which the TIR reads with parse_i64 first */
+      lit->v = v->v & mask;
+   }
+   return true;
+}
+
+/* fold_static_init_struct_fields over the specialized text: *any the folded loads (function name -> value name ->
+ * struct air_k18_val, in f_out); true where the translator's fold is followed (also when it folds nothing), false
+ * where this cannot say */
+static bool
+air_k18_sfold(struct air_tx *x, struct hash_table **folds_out)
+{
+   void *mem = x->mem;
+   *folds_out = NULL;
+   struct air_sf f = { x, mem };
+   /* candidate_structs */
+   struct air_tx_s rest = x->text, line;
+   while (air_tx_next_line(&rest, &line)) {
+      struct air_tx_s l = air_tx_trim(line), name, r, g1, g2;
+      if (!air_tx_starts(l, "@") || !air_tx_split_once(l, " = ", &name, &r))
+         continue;
+      if (!air_tx_starts(r, "internal ") || air_tx_find(r, " addrspace(2) global ") < 0 ||
+          air_tx_find(r, " zeroinitializer") < 0 || air_tx_find(r, "externally_initialized") >= 0)
+         continue;
+      if (air_tx_split_once(r, " global ", &g1, &g2) && (air_tx_starts(g2, "%") || air_tx_starts(g2, "{"))) {
+         if (f.nstructs == ARRAY_SIZE(f.structs))
+            return false;
+         f.structs[f.nstructs++] = ralloc_strndup(mem, air_tx_trim(name).p, air_tx_trim(name).n);
+      }
+   }
+   if (!f.nstructs)
+      return true;   /* nothing to fold: the text as it is */
+   /* the specialized lines */
+   unsigned nlines = 0, cap = 1024;
+   struct air_tx_s *lines = ralloc_array(mem, struct air_tx_s, cap);
+   rest = x->text;
+   while (air_tx_next_line(&rest, &line)) {
+      struct air_tx_s sl;
+      char *owned;
+      if (!air_tx_special_line(x, line, &sl, &owned))
+         return false;
+      if (nlines == cap) {
+         if (cap >= AIR_SF_MAX_LINES)
+            return false;
+         cap *= 2;
+         lines = reralloc(mem, lines, struct air_tx_s, cap);
+      }
+      lines[nlines++] = sl;   /* an owned line stays allocated in x->mem */
+   }
+   /* function_bodies: (static initializer, [start, end)) of every define */
+   unsigned nb = 0, binit = 0, bcap = 64;
+   struct air_sf_body *bodies = ralloc_array(mem, struct air_sf_body, bcap);
+   for (unsigned i = 0; i < nlines;) {
+      struct air_tx_s t = air_tx_trim_start(lines[i]);
+      if (air_tx_starts(t, "define ")) {
+         unsigned end = i + 1;
+         while (end < nlines) {
+            struct air_tx_s e = lines[end];
+            while (e.n && air_tx_ws(e.p[e.n - 1]))
+               e.n--;
+            if (air_tx_eq(e, "}"))
+               break;
+            end++;
+         }
+         if (nb == bcap) {
+            bcap *= 2;
+            bodies = reralloc(mem, bodies, struct air_sf_body, bcap);
+         }
+         bodies[nb].init = air_tx_static_init_define(air_tx_trim(t));
+         bodies[nb].lo = i + 1;
+         bodies[nb].hi = end;
+         /* the function's name: the first '@' to its '(' */
+         const ptrdiff_t at = air_tx_find_c(t, '@');
+         bodies[nb].fn = NULL;
+         if (at >= 0) {
+            size_t e2 = (size_t)at + 1;
+            while (e2 < t.n && t.p[e2] != '(')
+               e2++;
+            bodies[nb].fn = ralloc_strndup(mem, t.p + at + 1, e2 - (size_t)at - 1);
+         }
+         binit += bodies[nb].init;
+         nb++;
+         i = end + 1;
+         continue;
+      }
+      i++;
+   }
+   if (binit != 1)
+      return true;   /* None: the text as it is */
+   /* parse_static_global_initializers over the specialized lines */
+   struct hash_table *globals = _mesa_hash_table_create(mem, _mesa_hash_string, _mesa_key_string_equal);
+   for (unsigned i = 0; i < nlines; i++) {
+      struct air_tx_s c = air_tx_code(lines[i]), name, init;
+      if (air_tx_starts(c, "@") && (air_tx_find(c, " global ") >= 0 || air_tx_find(c, " constant ") >= 0) &&
+          air_tx_split_once(c, " = ", &name, &init)) {
+         struct air_tx_val *v = air_tx_initializer(x, init);
+         if (v)
+            _mesa_hash_table_insert(globals, air_tx_dup(x, air_tx_trim(name)), v);
+      }
+   }
+   /* Layouts::new */
+   f.named = _mesa_hash_table_create(mem, _mesa_hash_string, _mesa_key_string_equal);
+   for (unsigned i = 0; i < nlines; i++) {
+      struct air_tx_s l = air_tx_trim(lines[i]), name, body;
+      if (air_tx_starts(l, "%") && air_tx_split_once(l, " = type ", &name, &body))
+         _mesa_hash_table_insert(f.named, air_tx_dup(x, air_tx_trim(name)), air_tx_dup(x, air_tx_trim(body)));
+   }
+   f.fields = _mesa_hash_table_create(mem, _mesa_hash_string, _mesa_key_string_equal);
+   unsigned initb = 0;
+   for (unsigned b = 0; b < nb; b++)
+      if (bodies[b].init)
+         initb = b;
+   if (!air_sf_run(&f, lines, bodies[initb].lo, bodies[initb].hi, globals))
+      return true;   /* `?`: None, the text as it is */
+   if (!_mesa_hash_table_num_entries(f.fields))
+      return true;
+   /* scalars: static_init_global_values' values of the foldable globals (air_k18_foldable's: the caller's) */
+   struct hash_table *scalars = _mesa_hash_table_create(mem, _mesa_hash_string, _mesa_key_string_equal);
+   {
+      struct air_k18 kk = { 0 };
+      if (!air_k18_foldable(x, &kk))
+         return false;
+      hash_table_foreach(kk.foldable, he)
+         _mesa_hash_table_insert(scalars, he->key, he->data);
+   }
+   /* safe: a candidate referenced outside the shader's functions only by its definition or a used-list */
+   bool safe[16];
+   for (unsigned s = 0; s < f.nstructs; s++)
+      safe[s] = true;
+   for (unsigned i = 0; i < nlines; i++) {
+      struct air_tx_s l = air_tx_trim(lines[i]), defined, r;
+      if (!air_tx_starts(l, "@"))
+         continue;
+      if (!air_tx_split_once(l, " = ", &defined, &r))
+         defined = l;
+      defined = air_tx_trim(defined);
+      if (air_tx_eq(defined, "@llvm.used") || air_tx_eq(defined, "@llvm.compiler.used"))
+         continue;
+      for (unsigned s = 0; s < f.nstructs; s++)
+         if (!air_tx_eq(defined, f.structs[s]) && air_k18_refs(l, f.structs[s]))
+            safe[s] = false;
+   }
+   /* per function: the loads that resolve to a stored field */
+   struct pend { unsigned li; char *name, *ty, *global; uint64_t off; unsigned body; };
+   struct util_dynarray loads;
+   util_dynarray_init(&loads, mem);
+   for (unsigned b = 0; b < nb; b++) {
+      if (bodies[b].init)
+         continue;
+      struct hash_table *derived = _mesa_hash_table_create(mem, _mesa_hash_string, _mesa_key_string_equal);
+      struct hash_table *owner_of = _mesa_hash_table_create(mem, _mesa_hash_string, _mesa_key_string_equal);
+      struct hash_table *env = _mesa_hash_table_create(mem, _mesa_hash_string, _mesa_key_string_equal);
+      for (unsigned li = bodies[b].lo; li < bodies[b].hi; li++) {
+         struct air_tx_s l = air_tx_code(lines[li]), name, rhs;
+         int owners[16];
+         unsigned no = 0;
+         for (unsigned s = 0; s < f.nstructs; s++)
+            if (air_k18_refs(l, f.structs[s]))
+               owners[no++] = (int)s;
+         hash_table_foreach(owner_of, he) {
+            const int o = (int)(intptr_t)he->data - 1;
+            bool have = false;
+            for (unsigned k = 0; k < no; k++)
+               have |= owners[k] == o;
+            if (!have && air_k18_refs(l, he->key))
+               owners[no++] = o;
+         }
+         if (!air_tx_split_once(l, " = ", &name, &rhs)) {
+            for (unsigned k = 0; k < no; k++)
+               safe[owners[k]] = false;
+            continue;
+         }
+         name = air_tx_trim(name), rhs = air_tx_trim(rhs);
+         char *nz = air_tx_dup(x, name);
+         if (!no) {
+            const struct air_tx_val *v = air_sf_eval_rhs(x, env, scalars, rhs);
+            if (v)
+               _mesa_hash_table_insert(env, nz, (void *)v);
+            continue;
+         }
+         struct air_tx_s r = rhs;
+         if (air_tx_strip(&r, "select ")) {
+            struct air_tx_s p0, p1, p2, p3;
+            const bool three = air_tx_piece(r, ',', 0, &p0) && air_tx_piece(r, ',', 1, &p1) &&
+                               air_tx_piece(r, ',', 2, &p2) && !air_tx_piece(r, ',', 3, &p3);
+            if (three && no == 1) {
+               _mesa_hash_table_insert(owner_of, nz, (void *)(intptr_t)(owners[0] + 1));
+               const int c = air_sf_eval_bool(x, env, scalars, p0);
+               struct air_sf_at *at = NULL;
+               if (c >= 0) {
+                  struct air_tx_s tok = air_tx_value_token(c ? p1 : p2);
+                  if (air_sf_is_struct(&f, tok)) {
+                     at = ralloc_size(mem, sizeof(*at));
+                     at->g = air_tx_dup(x, tok), at->off = 0;
+                  } else {
+                     char *tz = air_tx_dup(x, tok);
+                     struct hash_entry *de = _mesa_hash_table_search(derived, tz);
+                     at = de ? de->data : NULL;
+                  }
+               }
+               _mesa_hash_table_insert(derived, nz, at);
+               continue;
+            }
+         } else if (air_tx_starts(rhs, "getelementptr") && no == 1) {
+            struct air_tx_s base, src;
+            int64_t path[64];
+            unsigned np;
+            if (air_sf_gep_parts(rhs, &base, &src, path, &np, ARRAY_SIZE(path))) {
+               struct air_sf_at *bat = NULL, *at = NULL;
+               if (air_sf_is_struct(&f, base)) {
+                  bat = ralloc_size(mem, sizeof(*bat));
+                  bat->g = air_tx_dup(x, base), bat->off = 0;
+               } else {
+                  struct hash_entry *de = _mesa_hash_table_search(derived, air_tx_dup(x, base));
+                  bat = de ? de->data : NULL;
+               }
+               uint64_t go;
+               if (bat && air_sf_gep_offset(&f, src, path, np, &go)) {
+                  at = ralloc_size(mem, sizeof(*at));
+                  at->g = bat->g, at->off = bat->off + go;
+               }
+               _mesa_hash_table_insert(owner_of, nz, (void *)(intptr_t)(owners[0] + 1));
+               _mesa_hash_table_insert(derived, nz, at);
+               continue;
+            }
+         } else if (air_tx_strip(&r, "load ")) {
+            const ptrdiff_t at = air_tx_find(r, ", ptr addrspace(2) ");
+            if (at >= 0) {
+               struct air_tx_s ty = air_tx_trim(air_tx_mk(r.p, (size_t)at)), addr = air_tx_mk(r.p + at + 19, r.n - (size_t)at - 19), a0, a1;
+               if (air_tx_split_once(addr, ", align", &a0, &a1))
+                  addr = a0;
+               addr = air_tx_trim(addr);
+               if (air_tx_find_c(ty, ' ') < 0 || air_tx_starts(ty, "<")) {
+                  char *g = NULL;
+                  uint64_t off = 0;
+                  bool key = air_sf_struct_address(&f, addr, &g, &off);
+                  if (!key) {
+                     struct hash_entry *de = _mesa_hash_table_search(derived, air_tx_dup(x, addr));
+                     const struct air_sf_at *d = de ? de->data : NULL;
+                     if (d)
+                        key = true, g = d->g, off = d->off;
+                  }
+                  if (key) {
+                     struct pend p = { li, nz, air_tx_dup(x, ty), g, off, b };
+                     util_dynarray_append(&loads, p);
+                  }
+                  continue;
+               }
+            }
+         }
+         for (unsigned k = 0; k < no; k++)
+            safe[owners[k]] = false;
+      }
+   }
+   /* the folds: function -> (value name -> literal) */
+   struct hash_table *folds = _mesa_hash_table_create(mem, _mesa_hash_string, _mesa_key_string_equal);
+   unsigned nf = 0;
+   util_dynarray_foreach(&loads, struct pend, p) {
+      int si = -1;
+      for (unsigned s = 0; s < f.nstructs; s++)
+         if (!strcmp(f.structs[s], p->global))
+            si = (int)s;
+      if (si < 0 || !safe[si])
+         continue;
+      uint64_t size;
+      struct air_tx_s ty = air_tx_mk(p->ty, strlen(p->ty));
+      if (!air_sf_access_size(&f, ty, &size))
+         continue;
+      bool known;
+      const struct air_tx_val *v = air_sf_field_value(&f, p->global, p->off, size, ty, &known);
+      struct air_k18_val *lit = rzalloc(mem, struct air_k18_val);
+      if (!known || !air_sf_literal(ty, v, lit))
+         continue;
+      if (!bodies[p->body].fn)
+         return false;
+      struct hash_entry *fe = _mesa_hash_table_search(folds, bodies[p->body].fn);
+      if (!fe)
+         fe = _mesa_hash_table_insert(folds, bodies[p->body].fn,
+                                      _mesa_hash_table_create(mem, _mesa_hash_string, _mesa_key_string_equal));
+      _mesa_hash_table_insert(fe->data, p->name, lit);
+      nf++;
+   }
+   *folds_out = nf ? folds : NULL;
+   return true;
+}
+
 /* an operand as the fold reads it (resolved_value: a value of the function through the substitutions made so far) */
 static struct air_k18_val
 air_k18_operand(struct air_k18 *k, LLVMValueRef v, bool *unsure)
@@ -11140,6 +12118,9 @@ air_k18_operand(struct air_k18 *k, LLVMValueRef v, bool *unsure)
    struct air_k18_val r = { K18_OTHER };
    if (!v)
       return r;
+   struct hash_entry *pe = k->pre ? _mesa_hash_table_search(k->pre, v) : NULL;
+   if (pe)
+      return *(const struct air_k18_val *)pe->data;   /* a literal of the text fold_static_init_struct_fields wrote */
    if (L.LLVMIsAInstruction(v) || L.LLVMIsAArgument(v)) {
       r.k = K18_LOCAL;
       r.local = v;
@@ -11174,6 +12155,25 @@ air_k18_operand(struct air_k18 *k, LLVMValueRef v, bool *unsure)
       r.k = K18_FLOAT;
    }
    return r;
+}
+
+/* every use of the pointer v is a GEP or a cast whose uses are such, ending in loads the structure fold folded */
+static bool
+air_k18_dead_ptr(const struct air_k18 *k, LLVMValueRef v, unsigned depth)
+{
+   if (depth > 16 || !k->pre)
+      return false;
+   for (LLVMUseRef u = L.LLVMGetFirstUse(v); u; u = L.LLVMGetNextUse(u)) {
+      LLVMValueRef user = L.LLVMGetUser(u);
+      const int op = L.LLVMIsAInstruction(user) ? L.LLVMGetInstructionOpcode(user) : -1;
+      if (op == OP_LOAD && _mesa_hash_table_search(k->pre, user))
+         continue;
+      if ((op == OP_GEP || op == OP_BITCAST || op == OP_ADDRSPACECAST) && L.LLVMGetOperand(user, 0) == v &&
+          air_k18_dead_ptr(k, user, depth + 1))
+         continue;
+      return false;
+   }
+   return true;
 }
 
 /* static_init.rs constant_int */
@@ -11297,12 +12297,25 @@ air_k18_fold_fn(struct air_tr *t, struct air_k18 *k, LLVMValueRef fn)
             if (air_k18_int(&c, &cv) && !(L.LLVMCanValueUseFastMathFlags(i) && L.LLVMGetFastMathFlags(i))) {
                r = air_k18_operand(k, L.LLVMGetOperand(i, cv ? 1 : 2), &unsure);
                folded = true;
-               if (L.LLVMGetTypeKind(ty) == TY_POINTER || r.k == K18_OTHER || r.k == K18_VEC)
-                  unsure = true;   /* a folded pointer, a global or a constant expression, a folded vector */
+               /* a folded pointer, a global or a constant expression, a folded vector: not followed, but where every
+                * use of the pointer is a GEP or cast whose uses end in loads fold_static_init_struct_fields folded
+                * (CoreAnimation's `select (has_config == 0), @config, %config_buffer`): dead code once folded
+                * (prune_unused_geps), nothing the port reads */
+               LLVMValueRef chosen = L.LLVMGetOperand(i, cv ? 1 : 2);
+               /* ... or a global's address chosen (no buffer: the port's buffer masks never pass the folded select,
+                * as the translator's pointer is then the global's) */
+               const bool global = L.LLVMGetTypeKind(ty) == TY_POINTER && r.k == K18_OTHER && L.LLVMIsAGlobalVariable(chosen);
+               if ((L.LLVMGetTypeKind(ty) == TY_POINTER || r.k == K18_OTHER || r.k == K18_VEC) && !global &&
+                   !air_k18_dead_ptr(k, i, 0))
+                  unsure = true;
             }
          }
          if (unsure) {
             t->k18_why = "a function-constant fold the port does not model (a vector literal, a folded pointer)";
+            if (getenv("NVMTL_AIR_NIR_DEBUG"))
+               fprintf(stderr, "air-nir: function-constant folding (round 18) not followed at %s's %s (opcode %d), %u "
+                       "structure loads folded\n", air_name(fn, NULL), air_name(i, NULL), op,
+                       k->pre ? _mesa_hash_table_num_entries(k->pre) : 0);
             return false;
          }
          if (folded) {
@@ -11390,6 +12403,45 @@ air_k18_fold_fn(struct air_tr *t, struct air_k18 *k, LLVMValueRef fn)
    return true;
 }
 
+/* the loads air_k18_sfold folds, as the module's instructions: a function by its name, a value by the text's name
+ * ("%N" in the function's numbering, or its own name); NULL where one is not found */
+static struct hash_table *
+air_k18_sfold_view(struct air_tr *t, struct hash_table *folds)
+{
+   struct hash_table *pre = _mesa_pointer_hash_table_create(t->mem);
+   hash_table_foreach(folds, fe) {
+      LLVMValueRef fn = L.LLVMGetNamedFunction(t->module, fe->key);
+      if (!fn || L.LLVMIsDeclaration(fn))
+         return NULL;
+      struct hash_table *names = _mesa_hash_table_create(t->mem, _mesa_hash_string, _mesa_key_string_equal);
+      long slot = 0;
+      for (unsigned i = 0; i < L.LLVMCountParams(fn); i++) {
+         size_t len = 0;
+         L.LLVMGetValueName2(L.LLVMGetParam(fn, i), &len);
+         slot += !len;
+      }
+      for (LLVMBasicBlockRef b = L.LLVMGetFirstBasicBlock(fn); b; b = L.LLVMGetNextBasicBlock(b)) {
+         const char *bn = L.LLVMGetBasicBlockName(b);
+         slot += !(bn && *bn);
+         for (LLVMValueRef ins = L.LLVMGetFirstInstruction(b); ins; ins = L.LLVMGetNextInstruction(ins)) {
+            size_t len = 0;
+            const char *n = L.LLVMGetValueName2(ins, &len);
+            if (L.LLVMGetTypeKind(L.LLVMTypeOf(ins)) == TY_VOID)
+               continue;
+            char *key = len ? ralloc_asprintf(t->mem, "%%%.*s", (int)len, n) : ralloc_asprintf(t->mem, "%%%ld", slot++);
+            _mesa_hash_table_insert(names, key, ins);
+         }
+      }
+      hash_table_foreach((struct hash_table *)fe->data, ve) {
+         struct hash_entry *ie = _mesa_hash_table_search(names, ve->key);
+         if (!ie || L.LLVMGetInstructionOpcode(ie->data) != OP_LOAD)
+            return NULL;
+         _mesa_hash_table_insert(pre, ie->data, ve->data);
+      }
+   }
+   return pre;
+}
+
 /* the view of the module the request's entry `entry` is in, or NULL (t->k16_why says why) */
 static struct air_k18 *
 air_k18_build(struct air_tr *t, LLVMValueRef entry)
@@ -11405,8 +12457,10 @@ air_k18_build(struct air_tr *t, LLVMValueRef entry)
       t->k18_why = "function constants with air.is_function_constant_defined";
       return NULL;
    }
-   if (air_k18_candidate_structs(x)) {
-      t->k18_why = "function constants with a static initializer's structure (fold_static_init_struct_fields)";
+   /* fold_static_init_struct_fields first (air_k18_sfold): the loads it folds read as the text's literals */
+   struct hash_table *sfolds = NULL;
+   if (!air_k18_sfold(x, &sfolds)) {
+      t->k18_why = "function constants with a static initializer's structure the port does not read as the translator";
       return NULL;
    }
    struct air_k18 *k = rzalloc(t->mem, struct air_k18);
@@ -11416,6 +12470,11 @@ air_k18_build(struct air_tr *t, LLVMValueRef entry)
    k->literal = _mesa_pointer_set_create(t->mem);
    k->gone = _mesa_pointer_set_create(t->mem);
    k->zero = _mesa_pointer_set_create(t->mem);
+   k->pre = sfolds ? air_k18_sfold_view(t, sfolds) : NULL;
+   if (sfolds && !k->pre) {
+      t->k18_why = "a structure fold whose loads the port does not find in the module";
+      return NULL;
+   }
    if (!air_k18_foldable(x, k)) {
       t->k18_why = "function constants with a global the port does not name as the translator does";
       return NULL;
@@ -11468,10 +12527,10 @@ air_k18_build(struct air_tr *t, LLVMValueRef entry)
          k->ngone++;
       }
    if (getenv("NVMTL_AIR_NIR_DEBUG")) {
-      fprintf(stderr, "air-nir: function-constant folding (round 18): %u foldable globals, %u values substituted, %u "
-              "blocks dropped, %u branches made one, %u left on a literal, %u functions dropped\n",
-              _mesa_hash_table_num_entries(k->foldable), k->nsub, k->ndead, _mesa_hash_table_num_entries(k->to),
-              k->literal->entries, k->ngone);
+      fprintf(stderr, "air-nir: function-constant folding (round 18): %u foldable globals, %u structure loads folded, %u "
+              "values substituted, %u blocks dropped, %u branches made one, %u left on a literal, %u functions dropped\n",
+              _mesa_hash_table_num_entries(k->foldable), k->pre ? _mesa_hash_table_num_entries(k->pre) : 0, k->nsub,
+              k->ndead, _mesa_hash_table_num_entries(k->to), k->literal->entries, k->ngone);
       /* the blocks each kept function keeps, beside the translator's planner (METAL2VULKAN_RETRY_DEBUG=1 "blocks=",
        * counted after its switch ladders: compared where no switch is left) */
       for (LLVMValueRef g = L.LLVMGetFirstFunction(t->module); g; g = L.LLVMGetNextFunction(g)) {
@@ -11559,6 +12618,10 @@ static LLVMValueRef
 air_k18_value(const struct air_tr *t, LLVMValueRef v, bool *literal)
 {
    if (t->k18 && v && _mesa_set_search(t->k18->zero, v)) {
+      *literal = true;
+      return NULL;
+   }
+   if (t->k18 && v && t->k18->pre && _mesa_hash_table_search(t->k18->pre, v)) {
       *literal = true;
       return NULL;
    }

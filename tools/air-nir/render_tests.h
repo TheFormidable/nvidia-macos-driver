@@ -1841,6 +1841,42 @@ rk18d_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k18e (round 18): a constant structure the static initializer fills from constants (the structure fold) ---- */
+
+static float rk18e_w[8][4];
+static const int32_t rk18e_dyncfg[3] = { 0, 7, 0 };   /* never read: rk18e_dyn false */
+/* rk18e_mode 1, rk18e_pick 2, rk18e_dyn false */
+static const struct fcset fc_k18e = { 3, { { 0, 4, { 1, 0, 0, 0 } }, { 1, 4, { 2, 0, 0, 0 } }, { 2, 1, { 0 } } } };
+
+static void
+rk18e_setup(struct rrun *r)
+{
+   setup_quad(r);
+   for (unsigned i = 0; i < 8; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk18e_w[i][c] = (float)(int)(rnd() % 64) / 64.0f;
+   r->fbuf[0] = rbuf(rk18e_w, sizeof rk18e_w);
+   r->fbuf[1] = rbuf(rk18e_dyncfg, sizeof rk18e_dyncfg);
+}
+
+static bool
+rk18e_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         float v[4];
+         for (unsigned c = 0; c < 4; c++) {
+            v[c] = rk18e_w[2][c];
+            for (unsigned i = 0; i < 3; i++)
+               v[c] += rk18e_w[i][c];
+            v[c] *= 0.5f;
+         }
+         if (!rwant(r, 0, px, py, v, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_texlocal (round 15): a texture handle stored into a local structure nothing reads it back from ------------------ */
 
 static const float rtl_k[2] = { 0.5f, 0.75f };   /* the array's m[i] = k * (i + 1) */
@@ -3167,6 +3203,12 @@ static const struct rtest rtests[] = {
      rk18d_check, "1e-6 (exact sums); a device buffer and an index buffer passed, as the entry's arguments themselves, to "
      "a helper with branches (not inlined by Apple's compiler) that reads the first at indices it loads from the second: "
      "the translator keeps the first a descriptor and not the others, and with round 18's part 2 the road says so itself "
+     "(no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
+   { "r_k18e", "r_k18e", "rk18e_vs", "rk18e_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_k18e, NULL,
+     rk18e_setup, rk18e_check, "1e-6 (exact sums); a constant structure the static initializer fills from function "
+     "constants, read through a select on another constant (CoreAnimation's FragmentShaderConfig): the translator "
+     "folds the loads of its stored fields (fold_static_init_struct_fields), the index of w a literal and the branch on "
+     "the mode one arm, and keeps no descriptor; with round 18 the road reads the module as so folded and says so itself "
      "(no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
    { "r_texlocal", "r_texlocal", "rtl_vs", "rtl_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rtl_setup,
      rtl_check, "1e-6; a texture handle stored into a local structure (as RenderBox's RB::Layer) that nothing reads back, "
