@@ -424,6 +424,8 @@ struct air_tr {
                                  * its module only reads (air_dd_before_passes, NVMTL_AIR_NIR_KEPT_SELF) */
    uint32_t pre_sure_not;       /* ... and the ones it is sure not to keep */
    bool kept_self;              /* the kept buffers are this frontend's own answer (NVMTL_AIR_NIR_RES_KEPT_SELF) */
+   bool reflect_kept;           /* round 14: refused only for want of the kept buffers, reflected all the same
+                                 * (NVMTL_AIR_NIR_REFLECT_ONLY): no pipeline may be made of the result */
    uint32_t desc_ro_mask;       /* the descriptor buffers the translator declares NonWritable */
    bool pre_done;
    nir_address_format ssbo_format;
@@ -2885,6 +2887,20 @@ air_dd_before_passes(struct air_tr *t)
       const char *kind = c >= 2 ? air_md_string(ops[1]) : NULL;
       if (!kind || !air_md_int(ops[0], &index) || index >= params)
          continue;
+      /* round 14: an argument that exists only under a function constant ({index, "air.function_constant", constant,
+       * kind, ...}, as air_read_arg reads it): its kind and keys after the constant; one the constant leaves out is not
+       * bound. Before, such a buffer was never asked about: RenderBox's gradient fragments, whose [[buffer(3)]] is a
+       * constant block or a device buffer of stops by a constant, read the device one through its address in two of
+       * iconservicesagent's recorded sets where the translator keeps it a bounds-checked descriptor. */
+      unsigned first = 2;
+      if (!strcmp(kind, "air.function_constant") && c >= 4 && air_md_string(ops[3])) {
+         struct air_arg fa = { 0 };
+         fa.fc_node = ops[2];
+         if (air_fc_arg_present(t, &fa) == 0)
+            continue;
+         kind = air_md_string(ops[3]);
+         first = 4;
+      }
       LLVMValueRef param = L.LLVMGetParam(f, (unsigned)index);
       if (stage == 0 ? (!strcmp(kind, "air.thread_position_in_grid") || !strcmp(kind, "air.threadgroup_position_in_grid") ||
                         !strcmp(kind, "air.threads_per_grid") || !strcmp(kind, "air.threadgroups_per_grid"))
@@ -2894,7 +2910,7 @@ air_dd_before_passes(struct air_tr *t)
          continue;
       uint32_t bit = 0;
       bool sized = false;
-      for (unsigned k = 2; k < c; k++) {
+      for (unsigned k = first; k < c; k++) {
          const char *key = air_md_string(ops[k]);
          uint64_t loc;
          if (key && !strcmp(key, "air.buffer_size"))
@@ -3435,7 +3451,13 @@ air_bind_arguments(struct air_tr *t, LLVMValueRef args_node)
          unsupported(t, "parameter %u of the function has no description in its metadata", p);
    }
    air_assign_static_samplers(t);
-   if (want && !t->desc_given) {
+   if (want && !t->desc_given && (t->req->flags & NVMTL_AIR_NIR_REFLECT_ONLY)) {
+      /* round 14: for its reflection only, which does not depend on the buffers kept as descriptors (the translator
+       * reflects the module before its wrapper's lowering decides them): they are read through the table here, the
+       * result says which it would ask about, and no pipeline may be made of it */
+      t->reflect_kept = true;
+      t->desc_wanted = want;
+   } else if (want && !t->desc_given) {
       t->desc_wanted = want;
       unsupported(t, "buffer(s) %#x of the %s function are indexed with a value read from memory or a texture: the "
                   "SPIR-V road may keep them bounds-checked storage-buffer descriptors, and the request does not say "
@@ -11091,7 +11113,7 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
       res->resource_flags = (t->heap_textures ? NVMTL_AIR_NIR_RES_HEAP : 0) |
                             (t->desc_mask ? NVMTL_AIR_NIR_RES_DESCRIPTORS : 0) |
                             (t->kept_self ? NVMTL_AIR_NIR_RES_KEPT_SELF : 0) |
-                            (t->si_zero ? NVMTL_AIR_NIR_RES_NO_PIPELINE : 0);
+                            (t->si_zero || t->reflect_kept ? NVMTL_AIR_NIR_RES_NO_PIPELINE : 0);
    }
    if (res->size >= offsetof(struct nvmtl_air_nir_result, descriptor_wanted) + sizeof res->descriptor_wanted) {
       res->descriptor_mask = t->out ? t->desc_mask : 0;

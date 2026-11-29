@@ -205,7 +205,12 @@
                                                  * it without a layout (a KernelStageInput binding per member, at the
                                                  * buffer indices meta::stage_input_bindings gives), and the result says
                                                  * no pipeline may be made of it (result.resource_flags
-                                                 * NVMTL_AIR_NIR_RES_NO_PIPELINE). Without it such a member is refused. */
+                                                 * NVMTL_AIR_NIR_RES_NO_PIPELINE). Without it such a member is refused.
+                                                 * Since version 12 (round 14), likewise, a function refused only for
+                                                 * want of the buffers the translator keeps as descriptors (what
+                                                 * descriptor_wanted names, written too) is reflected: the translator's
+                                                 * reflection does not depend on them, and those buffers are read
+                                                 * through the table in the result, of which no pipeline may be made. */
 #define NVMTL_AIR_NIR_GL_UNIFORM    (1u << 25)  /* the shader for the SPIR-V road's GL uniform-buffer variant (the plugin's
                                                  * nvmtl_vk_pipeline_try_gl_uniform, the translator's wrapper
                                                  * uniform_cbuf.rs): every read of [[buffer(gl_uniform_buffer)]] is a
@@ -442,7 +447,8 @@ struct nvmtl_air_nir_result {
 #define NVMTL_AIR_NIR_RES_KEPT_SELF (1u << 2)   /* since version 10: descriptor_mask (0 included) is the frontend's own
                                                  * answer (NVMTL_AIR_NIR_KEPT_SELF), every one 32-bit words, read only */
 #define NVMTL_AIR_NIR_RES_NO_PIPELINE (1u << 3) /* since version 11: made for its reflection only (NVMTL_AIR_NIR_REFLECT_ONLY
-                                                 * read a [[stage_in]] member as 0): no pipeline may be made of it */
+                                                 * read a [[stage_in]] member as 0, or, since version 12, a function
+                                                 * refused only for want of its kept buffers): no pipeline may be made of it */
 #define NVMTL_AIR_NIR_RESULT_V1_SIZE 288u    /* the result up to its message */
 #define NVMTL_AIR_NIR_RESULT_V2_SIZE 1128u   /* the result up to global_align */
 #define NVMTL_AIR_NIR_RESULT_V3_SIZE 1136u   /* the result up to stage */
@@ -478,7 +484,7 @@ typedef void *(*nvmtl_air_nir_deserialize_v1_fn)(void *device, const void *data,
  * NVMTL_AIR_NIR_KEPT_SELF (it always refuses with descriptor_wanted) and reads a constant the request does not give as
  * not known (it refuses what depends on it). */
 typedef int (*nvmtl_air_nir_version_v1_fn)(void);
-#define NVMTL_AIR_NIR_VERSION 11
+#define NVMTL_AIR_NIR_VERSION 12
 #ifdef __cplusplus
 }
 #endif

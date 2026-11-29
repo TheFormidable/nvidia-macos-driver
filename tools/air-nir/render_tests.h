@@ -733,6 +733,44 @@ rq_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_fckept (round 14) ------------------------------------------------------------------------------------------ */
+
+/* a palette of RFCK_PAL floats indexed by data (idx[p] = p % 80): past its end 0, on both roads (the translator's module
+ * keeps it a bounds-checked descriptor; the road reads it through the same descriptor after the kept-buffer retry) */
+#define RFCK_PAL 64u
+static const struct fcset fc_fckept_a = { 1, { { 0, 4, { 0x00, 0x00, 0x00, 0x40 } } } };   /* fck_scale 2.0 */
+static const struct fcset fc_fckept_b = { 1, { { 0, 4, { 0x00, 0x00, 0x00, 0x3f } } } };   /* fck_scale 0.5 */
+static float rfck_pal(uint32_t i) { return (float)(i * 3u + 1u) * 0.25f; }
+
+static void
+rfck_setup(struct rrun *r)
+{
+   setup_quad(r);
+   uint32_t idx[RW * RH];
+   for (uint32_t p = 0; p < RW * RH; p++)
+      idx[p] = p % 80u;
+   r->fbuf[0] = rbuf(idx, sizeof idx);
+   float pal[RFCK_PAL];
+   for (uint32_t i = 0; i < RFCK_PAL; i++)
+      pal[i] = rfck_pal(i);
+   r->fbuf[1] = rbuf(pal, sizeof pal);
+}
+
+static bool
+rfck_check_scale(struct rrun *r, float scale)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const uint32_t k = (py * RW + px) % 80u;
+         const float want[4] = { k < RFCK_PAL ? rfck_pal(k) * scale : 0.0f, (float)k, scale, 1 };
+         if (!rwant(r, 0, px, py, want, 4, 0))
+            return false;
+      }
+   return true;
+}
+static bool rfck_check_a(struct rrun *r) { return rfck_check_scale(r, 2.0f); }
+static bool rfck_check_b(struct rrun *r) { return rfck_check_scale(r, 0.5f); }
+
 /* ---- r_fcin ------------------------------------------------------------------------------------------------------- */
 
 /* the constants: fci_col true, fci_junk false (its attribute and its varying do not exist) */
@@ -2546,6 +2584,12 @@ static const struct rtest rtests[] = {
    { "r_rog", "r_rog", "rrog_vs", "rrog_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 2, 0, NULL, NULL, rrog_setup, rrog_check,
      "1e-6; raster order groups on [[color(0)]], a written texture and a device buffer (WindowServer's inplace_copy): "
      "bound as without them, no interlock, on both roads", false, false, NULL, NULL, NULL, true, NULL },
+   { "r_fckept_a", "r_fckept", "fck_vs", "fck_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_fckept_a,
+     NULL, rfck_setup, rfck_check_a, "exact; a kept buffer of a function made with constants, read past its end (round 14)",
+     false, false, NULL, NULL, NULL, true },
+   { "r_fckept_b", "r_fckept", "fck_vs", "fck_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_fckept_b,
+     NULL, rfck_setup, rfck_check_b, "exact; r_fckept_a with the other constant set (round 14)",
+     false, false, NULL, NULL, NULL, true },
    { "r_kept", "r_kept", "rk_vs", "rk_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk_setup, rk_check,
      "exact; buffers the translator keeps descriptors: a ulong palette past its end and straddling it (0), a float and a "
      "ulong buffer written, past their ends (dropped, the straddling ulong whole)", false, false, NULL, NULL, NULL, true },

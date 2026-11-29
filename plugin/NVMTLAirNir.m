@@ -236,6 +236,33 @@ static int nvmtl_air_nir_on(void)
 
 // ---- the road's counts and its reasons --------------------------------------------------------------------------
 
+// Round 14: every pipeline or function that goes to the SPIR-V road while the road is on, with why, once per function per
+// process (up to 4096 functions): at the system log's default level in every build, release builds included, in the
+// style of the "AIR to NIR ON" line, so a process whose caches cannot be read (SecurityAgent's are _securityagent's)
+// says at its next start which of its functions took that road and why. what is the stage or "pipeline", name the
+// function's (or a pipeline's two), why the frontend's refusal or the plugin's reason; never shader data.
+static void nvmtl_air_nir_spirv_notice(const char *what, NSString *name, NSString *why)
+{
+    if (!g_air_nir_started || !name.length) return;
+    static NSMutableSet *said; static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&lock);
+    if (!said) said = [NSMutableSet new];
+    const BOOL first = said.count < 4096 && ![said containsObject:name];
+    if (first) [said addObject:name];
+    os_unfair_lock_unlock(&lock);
+    if (!first) return;
+    char t[640];
+    snprintf(t, sizeof t, "SPIR-V road in %s: %s %s: %s", getprogname() ?: "?", what ?: "function", name.UTF8String ?: "?",
+             why.length ? why.UTF8String : "no reason given");
+#if NVMTL_RELEASE
+    syslog(LOG_NOTICE, "NullMoth: %s", t);   /* the default level, whatever words the reason holds */
+    if (!nvmtl_process_env_on()) return;
+    FILE *f = fopen(nvmtl_log_path(), "a"); if (f) { fprintf(f, "pid %d NVMTL: %s\n", getpid(), t); fclose(f); }
+#else
+    nvlog_line(t);
+#endif
+}
+
 static _Atomic unsigned long long g_air_nir_roads[2], g_air_nir_variants[2], g_air_nir_fallbacks;
 // Each compute pipeline counts on its road; the first time a function takes the road, or falls back with a reason, a
 // line says so (up to 1024 functions), and the counts are logged at every power of two of their sum.
@@ -260,6 +287,7 @@ void nvmtl_air_nir_note(NVMTLFunction *f, int road, BOOL variant, NSString *why,
             nvmtl_air_nir_line("air-nir: kernel %s%s stays on the SPIR-V road: %s", f->_fname.UTF8String ?: "?",
                                variant ? " (variant)" : "", why.UTF8String ?: "?");
     }
+    if (f && !road && why) nvmtl_air_nir_spirv_notice(variant ? "kernel variant" : "kernel", f->_fname, why);   // round 14
     const unsigned long long n = atomic_load(&g_air_nir_roads[0]) + atomic_load(&g_air_nir_roads[1]) +
                                  atomic_load(&g_air_nir_variants[0]) + atomic_load(&g_air_nir_variants[1]);
     if (n && !(n & (n - 1)))
@@ -597,9 +625,9 @@ static int nvmtl_air_nir_shader(NVMTLFunction *f, NSDictionary *tgLen, uint32_t 
         return rc;
     const uint32_t wanted = res->descriptor_wanted;
     extern int nvmtl_vk_descriptor_forms(const void *spv, size_t n, int render, uint32_t *mask, uint8_t bits[32], uint32_t *guarded);
-    g_fcwarm_quiet = 1;   // round 13: the road takes f; its siblings' SPIR-V is not warmed for this
+    const int quiet = g_fcwarm_quiet; g_fcwarm_quiet = 1;   // round 13: the road takes f; its siblings' SPIR-V is not warmed for this
     NSData *spv = nvmtl_function_spirv(f, "the AIR-to-NIR road reads the buffers the translator's module keeps as descriptors");
-    g_fcwarm_quiet = 0;
+    g_fcwarm_quiet = quiet;
     struct nvmtl_air_nir_kept kept; memset(&kept, 0, sizeof kept);
     if (!spv || nvmtl_vk_descriptor_forms(spv.bytes, spv.length, varyings != nil, &kept.mask, kept.bits, &kept.guarded)) {
         *why = [NSString stringWithFormat:@"%@; the translator's module, which says which of them it keeps as descriptors, %s",
@@ -995,6 +1023,14 @@ void nvmtl_air_nir_render_note(NVMTLFunction *vf, NVMTLFunction *ff, BOOL road, 
         else if (first)
             nvmtl_air_nir_line("air-nir: pipeline %s / %s stays on the SPIR-V road: %s", vf->_fname.UTF8String ?: "?",
                                ff ? ff->_fname.UTF8String ?: "?" : "-", why.UTF8String ?: "?");
+    }
+    // round 14: the function a stage's refusal names ("vertex f: ...", "fragment f: ..."), or the pipeline's two
+    if (vf && !road && why) {
+        NSString *vp = [NSString stringWithFormat:@"vertex %@: ", vf->_fname ?: @"?"];
+        NSString *fp = ff ? [NSString stringWithFormat:@"fragment %@: ", ff->_fname ?: @"?"] : nil;
+        if ([why hasPrefix:vp]) nvmtl_air_nir_spirv_notice("vertex", vf->_fname, [why substringFromIndex:vp.length]);
+        else if (fp && [why hasPrefix:fp]) nvmtl_air_nir_spirv_notice("fragment", ff->_fname, [why substringFromIndex:fp.length]);
+        else nvmtl_air_nir_spirv_notice("pipeline", [NSString stringWithFormat:@"%@ / %@", vf->_fname ?: @"?", ff ? ff->_fname ?: @"?" : @"-"], why);
     }
     const unsigned long long n = atomic_load(&g_air_nir_rroads[0]) + atomic_load(&g_air_nir_rroads[1]);
     if (n && !(n & (n - 1)))
@@ -1605,6 +1641,7 @@ BOOL nvmtl_air_nir_lazy(NVMTLFunction *f)
     if (!d) {
         nvmtl_air_nir_line("air-nir: %s %s is made with the translator: %s", f->_stage.UTF8String ?: "?", f->_fname.UTF8String ?: "?",
                            why.UTF8String ?: "?");
+        nvmtl_air_nir_spirv_notice(f->_stage.UTF8String, f->_fname, [@"made with the translator at newFunctionWithName: " stringByAppendingString:why ?: @"?"]);
         return NO;
     }
     f->_spirv = nil; f->_spirvLazy = YES; f->_nrefl = d; f->_refl = d;
@@ -1664,7 +1701,12 @@ NSData *nvmtl_function_spirv(NVMTLFunction *f, const char *why)
             }
             for (NSUInteger k = 0; k < n; k++) pay[k] = (const uint8_t *)bytes.bytes + [offs[k] unsignedLongValue];
             nvmtl_fc_expect_link(1);
+            // round 14: the road took this function (its reflection is the frontend's), so the warm-up of its recorded
+            // constant sets is the road's (nvmtl_nirwarm_kick at its reflection and at its pipelines' stages): its
+            // siblings' SPIR-V is not warmed for the one pipeline that needs SPIR-V
+            const int quiet = g_fcwarm_quiet; g_fcwarm_quiet = 1;
             spv = nvmtl_translate_with_fc_cached(f->_air, f->_stage, f->_fname, f->_fc, idx, sz, pay, n, &e);
+            g_fcwarm_quiet = quiet;
             nvmtl_fc_expect_link(0);
         } else if ([f->_lib isKindOfClass:[NVMTLLibrary class]]) {
             NSError *err = nil;
@@ -1674,6 +1716,7 @@ NSData *nvmtl_function_spirv(NVMTLFunction *f, const char *why)
         f->_spirv = spv; f->_spirvLazy = NO;
         const uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
         atomic_fetch_add(&g_lazy_spirv, 1); atomic_fetch_add(&g_lazy_spirv_ns, ns);
+        nvmtl_air_nir_spirv_notice(f->_stage.UTF8String, f->_fname, [NSString stringWithFormat:@"its SPIR-V made after the road took it: %s", why ?: "?"]);
         if (spv) nvmtl_air_nir_line("air-nir: %s %s translated to SPIR-V now (%.2f ms): %s", f->_stage.UTF8String ?: "?",
                                     f->_fname.UTF8String ?: "?", (double)ns / 1e6, why ?: "?");
         else nvlog("air-nir: %s %s does NOT translate to SPIR-V (%s), which %s needed: %s", f->_stage.UTF8String ?: "?",
