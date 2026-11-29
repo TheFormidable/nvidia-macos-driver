@@ -1,5 +1,61 @@
 # Changelog
 
+## 3.0.40
+
+**AIR to NIR, round 17** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.39. More of the
+translator's kept-buffer decision ported exactly, part by part. NVK's AIR-to-NIR ABI is unchanged (version 12); the
+plugin and the translator are unchanged.
+
+### What changed
+
+- **Helpers with branches** (part 6): a helper's CFG is read with the class the entry's is (the translator plans every
+  function alike), and its splice at the call (`inline_multiblock`) is ported where the call's block ends in a branch to
+  one block or a return and is no loop header.
+- **Loops entered from a conditional branch** (part 7: a loop's guard), with the regional dispatch
+  `requires_loop_exit_sibling_dispatch` would choose ported as a check.
+- **Selection arms two tests share** (part 8: `if (a && b) X else Y`): the deep shared continuations the planner clones
+  first (`privatize_deep_shared_continuations`) are cloned in the port's graph too; switches of up to 16 cases are read.
+- The AIR cache: the road decides 269 of the 450 functions the decision concerns (268 at 3.0.39, 173 at 3.0.38), 181
+  still ask, all the same as the translator. Function constants with branches keep the retry: the translator prunes the
+  branches a constant decides before it plans (`fold_static_initializer_constants`), measured on `r_k17d`; that port is
+  next. Tests: `r_k17b`, `r_k17c`, `r_k17e`; kept-port-stress has 50 fragments (37 decided, 0 different).
+
+### What ran where
+
+On the card at the final code (2026-11-29; the four fault counters 0 before and after every run; WindowServer logged no
+GPU error): 166 tests on the road and 165 on the SPIR-V road, each twice and with the first run's caches; corrupted
+outputs fail on both; compute with buffer robustness 90 of 90 on each; with `PLUGIN_RUN_NO_SPIRV=1` 153 pass and 13
+make SPIR-V; 55 render and 3 tile dumps the same bytes on both roads. The sweeps: reflections 5,929 equal, 0 different;
+kept buffers 269 decided, 0 different; WindowServer 179 of 211, its variants 26 of 26, CoreAnimation and RenderBox 193
+of 193, the desktop's 456 of 456 (none of its 50 asking records decided yet).
+
+## 3.0.39
+
+**AIR to NIR, round 17, checkpoint** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.38.
+NVK's AIR-to-NIR ABI is unchanged (version 12); the plugin and the translator are unchanged.
+
+### What changed
+
+- **Switches, splits and loops inside selections** (part 5, `nvk_air_to_nir.c` `air_k16_graph`): the port reads the CFG
+  as the planner does, the switches `emit_function` lowers to ladders lowered (when any switch's default is its merge)
+  and the others kept as selections, `forest_loop_merges`' pass-through blocks in front of a loop's exit when it is a
+  latch or a selection's merge (with the exit's phis carried), a loop inside a selection when its exit is in the
+  selection's region.
+- **Constant buffers kept**: an unsized constant buffer of one 32-bit scalar type without `air.struct_type_info`, indexed
+  with a value loaded through a buffer, is kept (its block a runtime array in the translator's module), decided when the
+  function's CFG is in the ported class, read as round 12's kept buffers.
+- The AIR cache: the road decides 268 of the 450 functions the decision concerns (173 at 3.0.38), among them SceneKit's 95
+  post-tessellation vertex functions of 37 and 47 blocks, all the same as the translator. Test: `r_k17`.
+
+### What ran where
+
+On the card at 494672d2 (2026-11-29; the four fault counters 0 before and after every run; WindowServer logged no GPU
+error): 163 tests on the road and 162 on the SPIR-V road, each twice and with the first run's caches; corrupted outputs
+fail on both; compute with buffer robustness 90 of 90 on each; with `PLUGIN_RUN_NO_SPIRV=1` 150 pass and 13 make SPIR-V;
+52 render and 3 tile dumps the same bytes on both roads. The sweeps: reflections 5,929 equal, 0 different; kept buffers
+268 decided, 0 different; WindowServer 179 of 211, its variants 26 of 26, CoreAnimation and RenderBox 193 of 193, the
+desktop's 456 of 456.
+
 ## 3.0.38
 
 **AIR to NIR, round 16** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.37. The road

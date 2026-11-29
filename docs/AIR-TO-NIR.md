@@ -2250,6 +2250,129 @@ on both with `PLUGIN_RUN_CORRUPT=1`.
 - Host: `test_air_nir_plugin.py` (67 ok), `test_refusal_reasons.py` and `test_switch_registry.py` pass. The translator
   did not change.
 
+## The kept-buffer port, parts 5 to 8: switches, splits, constant buffers kept, helpers with branches, guarded loops, shared arms (round 17)
+
+Packages: 3.0.39 (checkpoint, part 5) and 3.0.40 (the round). NVK's AIR-to-NIR ABI is unchanged (version 12); the
+plugin and the translator are unchanged.
+
+Part A (3.0.34 on the desktop since the boot at 03:34Z on 2026-11-29, read only): the four counters 0; no Xid, channel
+recovery or device loss; no crash or hang report; no WindowServer GPU line; every "AIR to NIR off" line is round 16's
+own `plugin_run`. The SPIR-V road's records: 41 kept-buffer retries (RenderBox's path, stroke, gradient, mask, alpha and
+custom effect stages, CoreAnimation's `fixed_frag_lpf_cpf` in Finder and WindowServer, RustDesk's `fragmentMain`), 4
+`custom_effect_fragment` links with `@llvm.global_ctors` twice (fixed in 3.0.35) and their vertex partners, and two
+mediaanalysisd softmax kernels the frontend refuses (an argument's index computed from a function constant, the request
+giving none: a binding question, not the CFG folding below, left for a later round).
+
+**Part 5: the CFG the planner reads** (`air_k16_graph`). The port's model of a function's CFG is now the translator's
+after the transforms that run before planning, as a graph of the source blocks in layout order, named as the text names
+them (the label's number), successors in the translator's order:
+
+- *Switches* (`emitter/functions.rs` `emit_function`, `native/cfg/blocks.rs`): when any switch's default is its
+  inferred merge (`switch_default_is_inferred_merge`; `infer_switch_merges`: the first block after the switch in layout
+  that every target reaches on every path, `all_paths_reach_target` with its memo), every switch goes through
+  `lower_switches`: one whose merge is missing, is its default, or whose case order requires it
+  (`switch_case_order_requires_ladder`, `first_reachable_case_targets`) becomes a ladder (the switch block tests the
+  first case, one block per further case, a middle one's false edge through a pass-through, the last one's to the
+  default); the others stay `OpSwitch` selections. A bypass merge `normalize_switch_bypass_merges` would rewrite is not
+  ported; a switch inside a loop is not ported.
+- *Splits* (`forest_loop_merges`, loops by body size and header name): a loop whose one exit is a latch
+  (`MergeIsEnclosingContinue`) or the merge of a selection whose header is outside its body
+  (`merge_collides_with_outer_selection_from`) gets a pass-through block in front of the exit, carrying the exit's phis'
+  incoming values in new phis when it has phis (`split_phi_overlap`; `split_no_phi_overlap` otherwise). A loop exiting
+  into a latch whose loop the planner takes first is not ported (its latch is then the synthesized continue).
+- A loop inside a selection is ported when its exit (the split) lies in the selection's region:
+  `selection:straddle-loop-merge` does not fire. A phi's value is counted, in the 96-id budget, with the phis the
+  splits and synthesized merges may put in front of its block (one per selection whose post-dominator it is, one per
+  split).
+
+*Constant buffers kept* (`air_k16_part1`'s constant buffers). An unsized constant buffer without `air.struct_type_info`,
+read only through GEPs of one 32-bit scalar type, indexed with a value loaded through a buffer, is a block of a runtime
+array in the translator's module (`passes/stage_input` buffer binding: a pointee of no structure without a layout is
+`struct { elem[] }`, a raw one `struct { uint[] }`; `ir/metadata_pointees.rs` gives a structure only with a layout or a
+pointer phi), its index data, its pointers only GEPs and loads: kept, decided when the function's CFG is in the ported
+class, read as round 12's kept buffers (32-bit words, no guarded store). SceneKit's 37- and 47-block post-tessellation
+vertex functions (95: buffer 14 kept, 7 and 15 not) are decided.
+
+**Part 6: helpers with branches.** `emit_function` plans every function as it plans the entry and
+`inline_all_emitted_helpers` splices a helper with branches at its call (`inline_multiblock`: the block split at the call,
+the returns a branch to the continuation with an `OpPhi` of the returned values). A helper's CFG is read with the entry's
+class, and its splice is ported where it is plain: the call in a block of the entry or of another such helper, that
+ends in a branch to one block or a return and is no loop header (no merge instruction to lift past the call). The text
+inliners that would merge a helper into the entry before planning do not run on the modules the port covers.
+
+**Part 7: loops entered from a conditional branch** (a guard: Apple's compiler branches from it to the loop's header
+or to its exit): the guard is a selection whose arm holds the loop, the exit split in front of its merge as part 5 ports;
+the regional dispatch `requires_loop_exit_sibling_dispatch` would choose instead is ported as a check (not decided).
+
+**Part 8: selection arms two tests share** (`if (a && b) X else Y`; `air_k16_privatize`). `structured_plan` first
+privatizes the deep shared continuations (`privatize_shared_continuations_for_ladder`,
+`privatize_deep_shared_continuations`): a selection header that does not dominate its post-dominator, branching from a
+block it dominates to one it does not (other than that post-dominator, and reaching it), has that block's dominated
+region cloned for its side (`find_deep_shared_continuations`' order: headers deepest first, then block and successor
+order; `privatize_dominated_region`'s limits; again until none, at most 64 rounds), and plans the result. The port clones
+the same blocks in its graph (kept in the translator's block order: a ladder's blocks after their switch, clones at the
+end) when the region holds no loop header or switch; an index through a phi of a block a clone branches into is not
+ported (the clone's copy of the value adds ids the budget does not count). Switches of up to 16 cases are read.
+
+**What it decides.** Of the AIR cache's 450 functions the decision concerns, the road decides 269 (265 of the 446 asked,
+round 12's 4; 173 at 3.0.38), all the same as the translator's lowered module and `kept_facts.py`; the translator's
+planner admitted every SceneKit function on its ordinary path. 181 still ask: arguments of kinds not ported (75: GL's
+vertex inputs and front-facing 52, VFX particles' argument buffers 13, `edr_scale`'s colour inputs), GL `__main` (73:
+its `#internal_main` has about 2,100 blocks, past the planner's local budget, so the translator does not plan its
+source CFG, and its blocks are named), function constants with branches (16: RenderBox's path, stroke and mask stages, which parts 6 to 8
+brought that far), merges shared across regions (3), a cursor argument (2), byte buffers read at mixed widths (4), and
+8 others. The desktop's recorded sets: none of
+the 50 asking records yet (RenderBox's gradients and masks: arguments gated by a constant and colour inputs, and the
+constants' branches; path and stroke: a cursor argument, a shared arm, a pointer phi).
+
+**Function constants, measured.** The translator prunes a constant's branch before planning even when no static
+initializer's structure is folded: `r_k17d`'s shape (`if (constant) { loop }`) plans 8 blocks with the constant true
+and 6 with it false. The pipeline is the specialization (`fc_air_specialize.rs`), `fold_static_init_struct_fields`,
+then `static_init_foldable_global_values` and `fold_static_initializer_constants` (`native/ir/static_init.rs`: loads of
+the initializer's globals, extracts, `icmp eq`/`ne` and against 0, selects, then `prune_constant_cfg_edges`), then
+`prune_literal_branch_dead_blocks`. An attempt that read such a module's CFG as the AIR has it decided `r_k17d` the same
+as the translator, but on a CFG that is not the translator's, so it was not kept; the module keeps the retry.
+
+**What is left, in rounds.** Function constants (the pipeline above, then the gated arguments and colour inputs of
+RenderBox's gradients and masks): two rounds. Cursor arguments (`emitter/body/calls.rs`' byte-cursor refusal over the raw
+offsets): one round. Cloned regions with loops, merges shared across regions, `privatize_trivial_cross_arm`: one round.
+Pointer phis and selects (`phi_merge.rs`, `raw_select.rs`): one round. GL needs the construction path (`reloop_nest`,
+the relooper's spills), several rounds.
+
+### Tested (round 17)
+
+| test | what | tolerance |
+|---|---|---|
+| r_k17 | SceneKit's 37-block shape: a kept switch, a switch lowered to a ladder whose cases hold self loops (one exiting into another), a self loop in an if exiting into its merge's phi; an index buffer read at a counter plus a switch's stride (not kept), a constant float buffer at twice the index read (kept, read past its end: 0) | 1e-6, exact sums |
+| r_k17b | a helper with branches and a loop (not inlined by Apple's compiler) called from the entry's last block, the entry reading a constant buffer at a self loop's counter | 1e-5 |
+| r_k17c | loops of a run-time count entered from their guards' branches, in the entry (reading a constant buffer at its counter) and in a helper with branches | 1e-6, exact sums |
+| r_k17e | `if (a && b) X else Y`, Y shared by both tests (the second reads a device buffer at the pixel's row), X reading a constant buffer at a self loop's counter | 1e-5 |
+
+With `PLUGIN_RUN_NO_SPIRV=1` each makes no SPIR-V (the road decided its kept set); on the NVK before its part (3.0.38's,
+then 3.0.39's, part 6's, part 7's) each makes SPIR-V. Each fixture's decision is the translator's (airsweep `KSELF` on its
+AIR). They pass on both roads with the same bytes and fail on both with `PLUGIN_RUN_CORRUPT=1`. `r_k17d` (in the work
+folder, `w22/k17d`) is the function-constant measurement above, not a test of the road: it keeps the retry.
+
+- `sweep.py --reflect` over the AIR cache (`w22/sweeps.sh`): reflections 5,929 equal, 0 different, the same refusals as
+  round 16 and its two MPS timeouts. Kept buffers: 181 functions ask, 269 decided by the road, all the same as the
+  translator (`kept_port_check.py` against the lowered module and `kept_facts.py`). WindowServer's functions on disk 179
+  of 211 equal (7 ask, 6 decided); their constant variants 26 of 26 (3 ask); CoreAnimation's and RenderBox's recorded
+  sets 193 of 193 (33 ask); the desktop's recorded sets 456 of 456 (50 ask, none decided yet). At the checkpoint one MPS
+  kernel timed out while a build ran beside the sweep (28 s alone, refused as before).
+- `tools/air-nir/kept-port-stress` (50 fragments, compiled and swept, nothing on the GPU): 37 decided, all the same as
+  the translator; the 13 others ask.
+- On the card (`w22/cp-runs.sh`: the checkpoint in `w22/cp1`, part 7's code in `w22/cp2`, the final code in `w22/cp2b`;
+  the development plugin, this tree's NVK, round 14's translator, `MESA_SHADER_CACHE_DISABLE=true`; the four fault
+  counters 0 before and after every run; WindowServer logged no GPU error): with `NVMTL_AIR_NIR=1` 166 tests pass twice
+  and with the first run's caches, with `NVMTL_AIR_NIR=0` 165; `PLUGIN_RUN_CORRUPT=1` fails every test that draws or
+  dispatches on both roads; compute with buffer robustness 90 of 90 on each road; `PLUGIN_RUN_NO_SPIRV=1` 153 pass and
+  13 make SPIR-V (the retries the port does not decide yet); the dumped attachments 55 render and 3 tile the same bytes on
+  both roads; the `ws_marker` trio, the warm-up, kept warm-up, SPIR-V log and crash scripts pass; `airrun` 7 pass, 59
+  refused, 0 fail; pixel-coordinate, framebuffer-fetch and 50-times argument-buffer tests as round 16.
+- Host: `test_air_nir_plugin.py` (67 ok), `test_refusal_reasons.py` and `test_switch_registry.py` pass. The translator
+  did not change.
+
+
 ## Phases
 
 1. The frontend and its Linux test; then its test on the card (round 1), function constants and textures (round 2).
