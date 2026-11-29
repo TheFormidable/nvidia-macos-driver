@@ -424,6 +424,8 @@ struct air_tr {
                                  * its module only reads (air_dd_before_passes, NVMTL_AIR_NIR_KEPT_SELF) */
    uint32_t pre_sure_not;       /* ... and the ones it is sure not to keep */
    uint32_t pre_part1;          /* round 16: of those, the ones part 1 of the port decides (air_k16_part1) */
+   uint32_t pre_part2;          /* ... and part 2 (air_k16_cfg's class) */
+   const char *k16_why;         /* ... or why the port did not decide them */
    bool kept_self;              /* the kept buffers are this frontend's own answer (NVMTL_AIR_NIR_RES_KEPT_SELF) */
    bool reflect_kept;           /* round 14: refused only for want of the kept buffers, reflected all the same
                                  * (NVMTL_AIR_NIR_REFLECT_ONLY): no pipeline may be made of the result */
@@ -2914,6 +2916,7 @@ air_pre_direct(struct air_pre *p, LLVMValueRef v, uint32_t nbufs)
 struct air_k16 {
    struct air_pre *p;
    LLVMValueRef entry;
+   bool phis;                   /* part 2: the entry's phis are OpPhi (its structured plan admitted), followed */
    struct set *inputs;          /* entry parameters the translator reads with an OpLoad of an Input variable */
    struct hash_table *calls;    /* a defined function other than the entry -> struct util_dynarray of its call sites */
    struct hash_table *param_of; /* a helper's parameter -> (its index + 1) */
@@ -2994,6 +2997,16 @@ air_k16_index(struct air_k16 *k, LLVMValueRef v, struct set *seen, unsigned *ids
       if (!L.LLVMIsAConstantInt(L.LLVMGetOperand(v, 1)))
          return false;
       break;
+   case OP_PHI:
+      /* part 2: an OpPhi (emitter/pointers/phi_compare.rs emit_phi_resolved: one OpPhi, its values by phi_value_id,
+       * a constant a global id); data_dependent follows its values, not its labels */
+      if (!k->phis)
+         return false;
+      *ids += K16_INST_IDS;
+      for (unsigned i = 0; i < L.LLVMCountIncoming(v); i++)
+         if (!air_k16_index(k, L.LLVMGetIncomingValue(v, i), seen, ids, depth + 1))
+            return false;
+      return true;
    case OP_CALL: {
       LLVMValueRef callee = L.LLVMGetCalledValue(v);
       if (!callee || !L.LLVMIsAFunction(callee) || !L.LLVMIsDeclaration(callee) || !air_k16_call_ok(air_name(callee, NULL)))
@@ -3057,25 +3070,265 @@ air_k16_chain(struct air_k16 *k, LLVMValueRef gep, struct set *seen, unsigned *i
    return false;
 }
 
+/* Part 2 (w20/port-order.md): the structured plan the translator's emitter admits for a CFG of self loops and nested
+ * single-entry single-exit selections, so that every phi stays an OpPhi and no value is spilled. The class, and the
+ * translator's code each condition stands for (cfg/structured_emit, emitter/functions.rs emit_function):
+ * - at most 128 blocks, and blocks x branches at most 4096 (plan.rs exceeds_local_structured_plan_budget: past it the
+ *   source CFG is not planned); every block reachable, one `ret`; every other terminator a `br`, a conditional one on a
+ *   value (tir prune_literal_branch_dead_blocks prunes a literal one) between two different blocks; no switch;
+ * - the only loops are self loops (loopforest.rs analyze: a back edge is an edge to a dominator): a block L ending
+ *   `br c, L, X` (either order) whose other predecessor P is one block ending `br L`, X's one predecessor L, X no self
+ *   loop itself (structured_plan_ignoring_exits: one latch, one exit, the exit no latch: no Restructure; the
+ *   forward-predecessor count of requires_shared_loop_entry_ownership is 1). forest_loop_merges then takes its do-while
+ *   path: merge_collides_with_outer_selection_from is false (X, with one predecessor, is no selection's merge), and
+ *   synth_dowhile_continue adds the continue block, the header's phis' back-edge predecessor renamed to it;
+ * - every other conditional block h is a selection: its immediate post-dominator m (loopforest.rs selection_merges:
+ *   post_idom) is dominated by h and is no other header's (unique_selection_merges_with_loop_exit_and_forced_inner: no
+ *   collision, no synthesized merge), no self loop; each successor of h is m or dominated by h (reject.rs
+ *   selection:cross-arm-shared, merge-not-dominated); every edge that leaves a block's dominator subtree goes to the merge
+ *   of the innermost selection the block is in (ordinary_selection_enclosing_boundary_target finds no boundary;
+ *   reject.rs nested-exit-bypass and cross-arm-edge do not fire; clone_crossarm find_deep_shared_continuations finds
+ *   none, since every merge is dominated by its header); no self loop inside a selection (requires_loop_exit_sibling_dispatch
+ *   is false, no straddle-loop-merge).
+ * The plan is then admitted on the ordinary path's first attempt (structured_plan: privatize_shared_continuations_for_ladder
+ * leaves the blocks, structured_plan_ladder's first structured_plan_inner4), the emitter emits OpLoopMerge and
+ * OpSelectionMerge for every header, so construct_cfg_functions_module selects nothing (no plan rejection, no unowned
+ * header or back edge), and no later tier is the one that makes the module (construction.rs needs_raw_construction:
+ * no plan rejection; its raw tier, were it taken, keeps the plan and its phis). Returns 1 for one block, 2 for the class,
+ * 0 for anything else. */
+#define K16_MAX_BLOCKS 128
+/* a gate that does not cover the function: why, for NVMTL_AIR_NIR_DEBUG and the sweeps */
+#define K16_NO(why) do { t->k16_why = (why); return 0; } while (0)
+
+static bool
+air_k16_dominates(const uint64_t (*dom)[2], unsigned a, unsigned b)
+{
+   return (dom[b][a >> 6] >> (a & 63)) & 1;
+}
+
+static unsigned
+air_k16_cfg(struct air_tr *t, LLVMValueRef fn)
+{
+   LLVMBasicBlockRef first = L.LLVMGetFirstBasicBlock(fn);
+   if (!first)
+      K16_NO("no block");
+   if (!L.LLVMGetNextBasicBlock(first))
+      return 1;
+   LLVMBasicBlockRef bb[K16_MAX_BLOCKS];
+   unsigned n = 0;
+   struct hash_table *index = _mesa_pointer_hash_table_create(t->mem);
+   for (LLVMBasicBlockRef b = first; b; b = L.LLVMGetNextBasicBlock(b)) {
+      if (n == K16_MAX_BLOCKS)
+         K16_NO("more than 128 blocks");
+      _mesa_hash_table_insert(index, b, (void *)(uintptr_t)(n + 1));
+      bb[n++] = b;
+   }
+   int succ[K16_MAX_BLOCKS][2];
+   unsigned nsucc[K16_MAX_BLOCKS] = { 0 }, npred[K16_MAX_BLOCKS] = { 0 }, rets = 0, ret = 0, branches = 0;
+   for (unsigned i = 0; i < n; i++) {
+      LLVMValueRef term = L.LLVMGetBasicBlockTerminator(bb[i]);
+      if (!term)
+         K16_NO("a block without a terminator");
+      const int op = L.LLVMGetInstructionOpcode(term);
+      if (op == OP_RET) {
+         rets++;
+         ret = i;
+         continue;
+      }
+      if (op != OP_BR)
+         K16_NO("a terminator other than br and ret");
+      const unsigned ns = L.LLVMGetNumSuccessors(term);
+      if (ns < 1 || ns > 2)
+         K16_NO("a br of another arity");
+      if (ns == 2) {
+         LLVMValueRef c = L.LLVMGetCondition(term);
+         if (!c || L.LLVMIsAConstantInt(c) || L.LLVMIsAUndefValue(c))
+            K16_NO("a branch on a constant");
+         branches++;
+      }
+      for (unsigned k = 0; k < ns; k++) {
+         struct hash_entry *e = _mesa_hash_table_search(index, L.LLVMGetSuccessor(term, k));
+         if (!e)
+            K16_NO("a branch out of the function");
+         succ[i][k] = (int)(uintptr_t)e->data - 1;
+      }
+      if (ns == 2 && succ[i][0] == succ[i][1])
+         K16_NO("a branch with two equal targets");
+      nsucc[i] = ns;
+      for (unsigned k = 0; k < ns; k++)
+         npred[succ[i][k]]++;
+   }
+   if (rets != 1 || n * (branches ? branches : 1) > 4096)
+      K16_NO("not one ret, or the plan budget");
+   /* reachability, then dominators and post-dominators (one exit: the ret) as bit sets */
+   uint64_t reach[2] = { 1, 0 };
+   for (bool changed = true; changed; ) {
+      changed = false;
+      for (unsigned i = 0; i < n; i++)
+         if ((reach[i >> 6] >> (i & 63)) & 1)
+            for (unsigned k = 0; k < nsucc[i]; k++) {
+               const unsigned s2 = (unsigned)succ[i][k];
+               if (!((reach[s2 >> 6] >> (s2 & 63)) & 1)) {
+                  reach[s2 >> 6] |= 1ull << (s2 & 63);
+                  changed = true;
+               }
+            }
+   }
+   for (unsigned i = 0; i < n; i++)
+      if (!((reach[i >> 6] >> (i & 63)) & 1))
+         K16_NO("an unreachable block");
+   uint64_t all[2] = { n >= 64 ? ~0ull : (1ull << n) - 1, n > 64 ? (n >= 128 ? ~0ull : (1ull << (n - 64)) - 1) : 0 };
+   uint64_t dom[K16_MAX_BLOCKS][2], pdom[K16_MAX_BLOCKS][2];
+   for (unsigned i = 0; i < n; i++) {
+      dom[i][0] = i == 0 ? 1 : all[0];
+      dom[i][1] = i == 0 ? 0 : all[1];
+      pdom[i][0] = i == ret ? (ret < 64 ? 1ull << ret : 0) : all[0];
+      pdom[i][1] = i == ret ? (ret >= 64 ? 1ull << (ret - 64) : 0) : all[1];
+   }
+   for (bool changed = true; changed; ) {
+      changed = false;
+      for (unsigned i = 1; i < n; i++) {
+         uint64_t d[2] = { all[0], all[1] };
+         for (unsigned p = 0; p < n; p++)
+            for (unsigned k = 0; k < nsucc[p]; k++)
+               if ((unsigned)succ[p][k] == i) {
+                  d[0] &= dom[p][0];
+                  d[1] &= dom[p][1];
+               }
+         d[i >> 6] |= 1ull << (i & 63);
+         if (d[0] != dom[i][0] || d[1] != dom[i][1]) {
+            dom[i][0] = d[0];
+            dom[i][1] = d[1];
+            changed = true;
+         }
+      }
+      for (unsigned i = 0; i < n; i++) {
+         if (i == ret)
+            continue;
+         uint64_t d[2] = { all[0], all[1] };
+         for (unsigned k = 0; k < nsucc[i]; k++) {
+            d[0] &= pdom[succ[i][k]][0];
+            d[1] &= pdom[succ[i][k]][1];
+         }
+         d[i >> 6] |= 1ull << (i & 63);
+         if (d[0] != pdom[i][0] || d[1] != pdom[i][1]) {
+            pdom[i][0] = d[0];
+            pdom[i][1] = d[1];
+            changed = true;
+         }
+      }
+   }
+   /* self loops, selections and their merges */
+   int merge[K16_MAX_BLOCKS], idom[K16_MAX_BLOCKS];
+   bool self[K16_MAX_BLOCKS] = { false };
+   for (unsigned i = 0; i < n; i++) {
+      merge[i] = -1;
+      idom[i] = -1;
+      /* the immediate dominator: the strict dominator every other strict dominator dominates */
+      for (unsigned d = 0; i && d < n; d++) {
+         if (d == i || !air_k16_dominates(dom, d, i))
+            continue;
+         bool imm = true;
+         for (unsigned e = 0; imm && e < n; e++)
+            if (e != i && e != d && air_k16_dominates(dom, e, i) && !air_k16_dominates(dom, e, d))
+               imm = false;
+         if (imm)
+            idom[i] = (int)d;
+      }
+      for (unsigned k = 0; k < nsucc[i]; k++) {
+         const unsigned s2 = (unsigned)succ[i][k];
+         if (s2 != i && air_k16_dominates(dom, s2, i))
+            K16_NO("a loop of more than one block");   /* a back edge to another block: a loop of more than one block (part 3) */
+         if (s2 == i)
+            self[i] = true;
+      }
+   }
+   for (unsigned i = 0; i < n; i++) {
+      if (self[i]) {
+         const unsigned x = (unsigned)(succ[i][0] == (int)i ? succ[i][1] : succ[i][0]);
+         unsigned preds = 0, pre = 0;
+         for (unsigned p = 0; p < n; p++)
+            for (unsigned k = 0; k < nsucc[p]; k++)
+               if ((unsigned)succ[p][k] == i && p != i) {
+                  preds++;
+                  pre = p;
+               }
+         if (preds != 1 || nsucc[pre] != 1 || npred[x] != 1 || self[x])
+            K16_NO("a self loop not of the ported shape");
+         continue;
+      }
+      if (nsucc[i] != 2)
+         continue;
+      /* a selection: the immediate post-dominator, dominated by its header */
+      int m = -1;
+      for (unsigned d = 0; d < n; d++) {
+         if (d == i || !air_k16_dominates(pdom, d, i))
+            continue;
+         bool imm = true;
+         for (unsigned e = 0; imm && e < n; e++)
+            if (e != i && e != d && air_k16_dominates(pdom, e, i) && !air_k16_dominates(pdom, e, d))
+               imm = false;
+         if (imm)
+            m = (int)d;
+      }
+      if (m < 0 || !air_k16_dominates(dom, i, (unsigned)m) || self[m])
+         K16_NO("a selection whose merge is not its own");
+      for (unsigned j = 0; j < i; j++)
+         if (merge[j] == m)
+            K16_NO("a merge two selections share");   /* a merge two headers claim: the planner synthesizes one (not ported) */
+      for (unsigned k = 0; k < 2; k++)
+         if (succ[i][k] != m && !air_k16_dominates(dom, i, (unsigned)succ[i][k]))
+            K16_NO("a selection arm its header does not dominate");
+      merge[i] = m;
+   }
+   /* the blocks of a selection's region: dominated by its header, neither its merge nor after it */
+#define K16_IN_REGION(h, b) (merge[h] >= 0 && air_k16_dominates(dom, (h), (b)) && (int)(b) != merge[h] && \
+                             !air_k16_dominates(dom, (unsigned)merge[h], (b)))
+   for (unsigned u = 0; u < n; u++) {
+      for (unsigned h = 0; self[u] && h < n; h++)
+         if (K16_IN_REGION(h, u))
+            K16_NO("a self loop inside a selection");   /* a self loop inside a selection */
+      for (unsigned k = 0; k < nsucc[u]; k++) {
+         const unsigned v = (unsigned)succ[u][k];
+         if (v == u || air_k16_dominates(dom, u, v))
+            continue;
+         /* an edge out of u's subtree: the merge of the innermost selection u is in */
+         int h = (int)u;
+         while (h >= 0 && !K16_IN_REGION((unsigned)h, u))
+            h = idom[h];
+         if (h < 0 || merge[h] != (int)v)
+            K16_NO("an edge out of a selection region");
+      }
+   }
+#undef K16_IN_REGION
+   return 2;
+}
+
 /* Part 1: the buffers (of `asked`) that are surely not kept: every function one block, no construct that adds control
  * flow or another reading of the buffer, every use of a pointer into the buffer a GEP's base, a cast, a load's address
  * or a helper's argument, and every access chain's indices ported values within the budget. 0 when the module is not
  * one part 1 covers. */
 static uint32_t
-air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set *inputs, bool args_ok, uint32_t asked,
-              uint32_t nbufs)
+air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set *inputs, struct set *handles, bool args_ok,
+              uint32_t asked, uint32_t nbufs, unsigned *part)
 {
-   if (!asked || !args_ok || stage == 0)
-      return 0;
    struct air_tr *t = p->t;
-   struct air_k16 k = { p, entry, inputs, _mesa_pointer_hash_table_create(t->mem), _mesa_pointer_hash_table_create(t->mem),
-                        _mesa_pointer_hash_table_create(t->mem) };
+   *part = 0;
+   if (!asked || !args_ok || stage == 0)
+      K16_NO("not asked, an argument kind not ported, or a kernel");
+   struct air_k16 k = { p, entry, false, inputs, _mesa_pointer_hash_table_create(t->mem),
+                        _mesa_pointer_hash_table_create(t->mem), _mesa_pointer_hash_table_create(t->mem) };
+   /* part 1: every function one block; part 2: the entry a CFG of the class air_k16_cfg ports, every helper one block */
+   const unsigned shape = air_k16_cfg(t, entry);
+   if (!shape)
+      K16_NO("the CFG");
+   k.phis = shape == 2;
    for (LLVMValueRef g = L.LLVMGetFirstFunction(t->module); g; g = L.LLVMGetNextFunction(g)) {
       if (L.LLVMIsDeclaration(g))
          continue;
       LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(g);
-      if (!bb || L.LLVMGetNextBasicBlock(bb))
-         return 0;   /* a branch: the CFG construction decides (part 2) */
+      if (g != entry && (!bb || L.LLVMGetNextBasicBlock(bb)))
+         K16_NO("a helper with a branch");   /* a helper with a branch: its splice into the entry (inline_multiblock) is not ported */
       if (g != entry)
          for (unsigned i = 0; i < L.LLVMCountParams(g); i++) {
             _mesa_hash_table_insert(k.param_of, L.LLVMGetParam(g, i), (void *)(uintptr_t)(i + 1));
@@ -3088,25 +3341,44 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
       /* pointers made or read in ways the translator rewrites before or while it emits (vec_scalar_merge, inline.rs
        * inline_pointer_select_consumers, ptr_phi_load.rs, ptr_table_offsets.rs, device addresses), stores through a
        * buffer (the raw form's guarded stores), atomics and fences */
-      if (op == OP_PHI || op == OP_PTRTOINT || op == OP_INTTOPTR || op == 61 /* fence */ || op == 62 /* cmpxchg */ ||
-          op == 63 /* atomicrmw */ || (op == OP_SELECT && L.LLVMGetTypeKind(L.LLVMTypeOf(i)) == TY_POINTER) ||
-          (op == OP_STORE && air_pre_mask(p->ptr, L.LLVMGetOperand(i, 1))))
-         return 0;
+      if ((op == OP_PHI && (!k.phis || L.LLVMGetTypeKind(L.LLVMTypeOf(i)) == TY_POINTER)) || op == OP_PTRTOINT ||
+          op == OP_INTTOPTR || op == 61 /* fence */ || op == 62 /* cmpxchg */ || op == 63 /* atomicrmw */ ||
+          (op == OP_SELECT && L.LLVMGetTypeKind(L.LLVMTypeOf(i)) == TY_POINTER) ||
+          (op == OP_STORE && (air_pre_mask(p->ptr, L.LLVMGetOperand(i, 1)) ||
+                              L.LLVMGetTypeKind(L.LLVMTypeOf(L.LLVMGetOperand(i, 0))) == TY_POINTER)))
+         K16_NO("a pointer phi, select, store or cast, an atomic or a fence");
+      /* a texture or a sampler argument only sampled or read by an AIR call (passes/air_calls: an image instruction, no
+       * control flow); stored, chosen or passed on, the translator rewrites it (lower_resource_object_fields, handle
+       * choices): not ported */
+      for (int o = 0; o < L.LLVMGetNumOperands(i); o++) {
+         if (!_mesa_set_search(handles, L.LLVMGetOperand(i, o)))
+            continue;
+         LLVMValueRef callee = op == OP_CALL ? L.LLVMGetCalledValue(i) : NULL;
+         const char *name = callee && L.LLVMIsAFunction(callee) && L.LLVMIsDeclaration(callee) ? air_name(callee, NULL) : "";
+         if (!air_starts(name, "air.sample_texture_") && !air_starts(name, "air.read_texture_") &&
+             !air_starts(name, "air.get_width_texture") && !air_starts(name, "air.get_height_texture"))
+            K16_NO("a texture or sampler used other than sampled or read");
+      }
       if (op != OP_CALL)
          continue;
       LLVMValueRef callee = L.LLVMGetCalledValue(i);
       if (!callee || !L.LLVMIsAFunction(callee))
-         return 0;   /* an indirect call */
+         K16_NO("an indirect call");   /* an indirect call */
       if (L.LLVMIsDeclaration(callee)) {
          const char *name = air_name(callee, NULL);
          if (strstr(name, "atomic") || strstr(name, "imageblock") || strstr(name, "ray") || strstr(name, "intersection") ||
              strstr(name, "matrix") || strstr(name, "agx") || strstr(name, "simdgroup") || strstr(name, "memcpy") ||
              strstr(name, "memmove") || strstr(name, "memset"))
-            return 0;
+            K16_NO("a declaration call not ported (atomic, imageblock, ray, matrix, agx, simdgroup, mem*)");
          continue;
       }
       if (callee == entry)
-         return 0;
+         K16_NO("the entry called");
+      /* part 2: a buffer's pointer passed to a helper may be a byte cursor the emitter refuses to pass, whose call it
+       * splices and emits again with the relooper feed (emit_tiers.rs inline_cursor_call_sites): not ported */
+      for (unsigned a = 0; k.phis && a < L.LLVMGetNumArgOperands(i); a++)
+         if (air_pre_mask(p->ptr, L.LLVMGetOperand(i, a)))
+            K16_NO("a buffer pointer passed to a helper with branches present");
       struct hash_entry *ce = _mesa_hash_table_search(k.calls, callee);
       struct util_dynarray *sites = ce ? ce->data : NULL;
       if (!sites) {
@@ -3150,7 +3422,10 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
       }
       if (ok)
          covered |= bit;
+      else
+         t->k16_why = "a buffer used, or indexed, in a way not ported";
    }
+   *part = covered ? shape : 0;
    return covered;
 }
 
@@ -3201,7 +3476,7 @@ air_dd_before_passes(struct air_tr *t)
    uint32_t nunsure = 0, nbufs = 0;   /* buffers whose block the translator may not type a runtime array; every buffer */
    /* round 16, part 1: the stage inputs the translator reads with an OpLoad of an Input variable, and whether every
     * argument is of a kind part 1 ports (a buffer or one of those inputs, none under a function constant) */
-   struct set *k16_inputs = _mesa_pointer_set_create(t->mem);
+   struct set *k16_inputs = _mesa_pointer_set_create(t->mem), *k16_handles = _mesa_pointer_set_create(t->mem);
    unsigned k16_args = 0;
    bool k16_ok = na == params;
    for (unsigned i = 0; i < na; i++) {
@@ -3222,6 +3497,19 @@ air_dd_before_passes(struct air_tr *t)
             k16_args++;
          } else if (!strcmp(kind, "air.buffer") && !value) {
             k16_args++;
+         } else if (!value && (!strcmp(kind, "air.sampler") || !strcmp(kind, "air.texture"))) {
+            /* a texture or a sampler, its uses checked in air_k16_part1; an array of textures is not ported */
+            bool array = false;
+            for (unsigned q = 2; q < c; q++) {
+               const char *key = air_md_string(ops[q]);
+               array |= key && (strstr(key, "array") != NULL);
+            }
+            if (array)
+               k16_ok = false;
+            else {
+               _mesa_set_add(k16_handles, kp);
+               k16_args++;
+            }
          } else {
             k16_ok = false;
          }
@@ -3378,14 +3666,17 @@ air_dd_before_passes(struct air_tr *t)
     * lightfield_frag's calibration block, indexed only inside a member array), nothing that is not sure */
    t->pre_sure_not = nbufs & ~first_var & ~bad & ~sure;
    /* round 16: the parts of the translator's decision ported (air_k16_*) */
-   const uint32_t part1 = air_k16_part1(&p, f, stage, k16_inputs, k16_ok && k16_args == params,
-                                        t->pre_wanted & ~t->pre_sure, nbufs);
-   t->pre_sure_not |= part1;
-   t->pre_part1 = part1;
+   unsigned part = 0;
+   const uint32_t ported = air_k16_part1(&p, f, stage, k16_inputs, k16_handles, k16_ok && k16_args == params,
+                                         t->pre_wanted & ~t->pre_sure, nbufs, &part);
+   t->pre_sure_not |= ported;
+   t->pre_part1 = part == 1 ? ported : 0;
+   t->pre_part2 = part == 2 ? ported : 0;
    if (getenv("NVMTL_AIR_NIR_DEBUG"))
       fprintf(stderr, "air-nir: kept buffers: asked %#x, sure %#x, surely not %#x, not sure %#x (not an unsized device "
-              "buffer %#x, words %#x, first index walked %#x; port part 1 %#x)\n", t->pre_wanted, t->pre_sure,
-              t->pre_sure_not, bad, nunsure, words, first_var, t->pre_part1);
+              "buffer %#x, words %#x, first index walked %#x; port part 1 %#x, part 2 %#x%s%s)\n", t->pre_wanted, t->pre_sure,
+              t->pre_sure_not, bad, nunsure, words, first_var, t->pre_part1, t->pre_part2, t->k16_why ? ", not ported: " : "",
+              t->k16_why ? t->k16_why : "");
 }
 
 /* The buffers the translator may keep as storage-buffer descriptors: a buffer argument that a GEP indexes with a value
