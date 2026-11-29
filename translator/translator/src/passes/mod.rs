@@ -116,6 +116,10 @@ pub struct TransformOptions {
     /// `min_lod_clamp` is its MinLod operand, an explicit level is raised to it. Without it a non-gradient sample's
     /// clamp is not applied (as before).
     pub min_lod_clamp: bool,
+    /// The plugin keeps the bindless heap's last sampler slot (reflect::BINDLESS_READ_SAMPLER_SLOT) for a nearest read
+    /// sampler: a sampled cube read by texel is sampled at the texel's centre at the read's level through it. Without
+    /// it such a read samples level 0 through the default read sampler (as before).
+    pub cube_read_sampler: bool,
     pub runtime_sampler_states: [Option<RuntimeSamplerState>; SAMPLER_ARGUMENT_COUNT_USIZE],
     pub runtime_storage_image_states:
         [Option<RuntimeStorageImageState>; TEXTURE_ARGUMENT_COUNT_USIZE],
@@ -139,6 +143,7 @@ impl Default for TransformOptions {
             no_rasterization_rate_maps: false,
             typed_dummy_slots: false,
             min_lod_clamp: false,
+            cube_read_sampler: false,
             vertex_amplification_count: 1,
             kernel_stage_in: KernelStageIn::default(),
             runtime_sampler_states: [None; SAMPLER_ARGUMENT_COUNT_USIZE],
@@ -425,6 +430,7 @@ struct Ctx {
     no_rasterization_rate_maps: bool,
     typed_dummy_slots: bool,
     min_lod_clamp: bool,
+    cube_read_sampler: bool,
     vertex_amplification_count: u32,
     kernel_stage_in: KernelStageIn,
     runtime_sampler_states: [Option<RuntimeSamplerState>; SAMPLER_ARGUMENT_COUNT_USIZE],
@@ -522,6 +528,7 @@ impl Ctx {
             no_rasterization_rate_maps: options.no_rasterization_rate_maps,
             typed_dummy_slots: options.typed_dummy_slots,
             min_lod_clamp: options.min_lod_clamp,
+            cube_read_sampler: options.cube_read_sampler,
             vertex_amplification_count: options.vertex_amplification_count,
             kernel_stage_in: options.kernel_stage_in,
             runtime_sampler_states: options.runtime_sampler_states,

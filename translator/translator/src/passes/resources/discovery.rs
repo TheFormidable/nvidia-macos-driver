@@ -541,7 +541,14 @@ pub(in crate::passes) fn texture_dims(
         }
     }
     for (tex, entry) in out.iter_mut() {
-        if entry.dim == Dim::DimCube && !entry.arrayed && !direction_sampled.contains(tex) {
+        // Round 14: with the heap's read sampler (cube_read_sampler), a sampled cube read by texel stays a cube, read by
+        // a sample at the texel's centre (cube_fetch_as_center_sample): the heap's slot holds the texture's cube view,
+        // which a 2D-array image read cannot read (it read 0)
+        if entry.dim == Dim::DimCube
+            && !entry.arrayed
+            && !direction_sampled.contains(tex)
+            && !(ctx.cube_read_sampler && !write_textures.contains(tex))
+        {
             entry.dim = Dim::Dim2D;
             entry.arrayed = true;
         }

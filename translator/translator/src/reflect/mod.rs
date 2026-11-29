@@ -188,6 +188,10 @@ pub const BINDLESS_HEAP_SET: u32 = 2;
 pub const BINDLESS_HEAP_BINDING: u32 = 0;
 pub const BINDLESS_SAMPLER_BINDING: u32 = 1;
 pub const BINDLESS_SAMPLER_SLOTS: u32 = 2048;
+/// The heap's last sampler slot: the plugin's read sampler (nearest filters, nearest level, clamp to edge) when it says
+/// so (TransformOptions::cube_read_sampler, the wrapper's capability bit 5); a sampled cube read by texel samples through
+/// it (fetch_coord.rs cube_fetch_as_center_sample).
+pub const BINDLESS_READ_SAMPLER_SLOT: u32 = BINDLESS_SAMPLER_SLOTS - 1;
 /// Descriptor set of [[color(n)]] framebuffer-fetch input attachments (binding 192 + n), apart from the resource sets.
 pub const INPUT_ATTACHMENT_SET: u32 = 3;
 pub const BINDLESS_STORAGE_BINDING: u32 = 2;

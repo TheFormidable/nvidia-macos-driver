@@ -2597,6 +2597,61 @@ tex_cubearrw_check(struct run *r)
    return check_u32(r, "sizes", S(r, 1), want, 2, 0);
 }
 
+/* tex_cube_rd (round 14): a sampled texturecube read by texel at levels 0 and 1, sampled at the texel's centre through
+ * the heap's read sampler on both roads (cube_fetch_as_center_sample with the translator's capability bit 5,
+ * NVMTL_AIR_NIR_CUBE_READ), against a texture2d_array of the same bytes read by texel (a texel fetch: exactly what a
+ * read gives), in RGBA8Unorm, RGBA8Unorm_sRGB and R32Uint: bit for bit; the unorm and uint reads against the bytes too.
+ * Before round 14 the road refused it and the SPIR-V road read level 0 through the default sampler (linear, level 0
+ * only): every level-1 read was wrong. */
+static void
+tex_cuberd_setup(struct run *r)
+{
+   static const VkFormat f[3] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R32_UINT };
+   for (unsigned k = 0; k < 3; k++) {
+      tex_image(r, 2 * k, VK_IMAGE_VIEW_TYPE_CUBE, f[k], 4, 8, 8, 1, 6, 2, false);
+      fill_bytes(r, 2 * k);
+      tex_image(r, 2 * k + 1, VK_IMAGE_VIEW_TYPE_2D_ARRAY, f[k], 4, 8, 8, 1, 6, 2, false);
+      memcpy(r->tex[2 * k + 1].stage.map, r->tex[2 * k].stage.map, r->tex[2 * k].stage.size);
+   }
+   slot(r, 0, 384 * 8 * 16);
+   slot(r, 1, 16);
+   slot(r, 2, 384 * 4 * 16);
+}
+
+static bool
+tex_cuberd_check(struct run *r)
+{
+   const uint32_t *o = S(r, 0), *oi = S(r, 2);
+   for (uint32_t i = 0; i < 384; i++) {
+      const uint32_t f = i / 64, y = (i / 8) % 8, x = i % 8;
+      for (unsigned v = 0; v < 8; v += 2)
+         for (unsigned c = 0; c < 4; c++)
+            if (o[(8 * i + v) * 4 + c] != o[(8 * i + v + 1) * 4 + c])
+               return FAILF(r, "%s face %u texel (%u,%u) level %u lane %u: the cube read %#x, the 2D array of the same bytes %#x",
+                            v < 4 ? "rgba8" : "srgb", f, x, y, (v / 2) & 1, c, o[(8 * i + v) * 4 + c], o[(8 * i + v + 1) * 4 + c]);
+      for (unsigned v = 0; v < 4; v += 2)
+         for (unsigned c = 0; c < 4; c++)
+            if (oi[(4 * i + v) * 4 + c] != oi[(4 * i + v + 1) * 4 + c])
+               return FAILF(r, "r32uint face %u texel (%u,%u) level %u lane %u: the cube read %u, the 2D array %u", f, x, y, v / 2,
+                            c, oi[(4 * i + v) * 4 + c], oi[(4 * i + v + 1) * 4 + c]);
+      for (unsigned l = 0; l < 2; l++) {
+         const uint8_t *b = tex_at(r, 0, l, x >> l, y >> l, f);
+         const float *got = (const float *)(o + (8 * i + 2 * l) * 4);
+         for (unsigned c = 0; c < 4; c++)
+            if (fabsf(got[c] - b[c] / 255.0f) > 1e-6f)
+               return FAILF(r, "rgba8 face %u texel (%u,%u) level %u lane %u read %.9g, the byte %u", f, x, y, l, c, got[c], b[c]);
+         const uint32_t u = *(const uint32_t *)tex_at(r, 4, l, x >> l, y >> l, f);
+         const uint32_t want[4] = { u, 0, 0, 1 };
+         for (unsigned c = 0; c < 4; c++)
+            if (oi[(4 * i + 2 * l) * 4 + c] != want[c])
+               return FAILF(r, "r32uint face %u texel (%u,%u) level %u lane %u read %u, expected %u", f, x, y, l, c,
+                            oi[(4 * i + 2 * l) * 4 + c], want[c]);
+      }
+   }
+   const uint32_t want[2] = { 8, 4 };
+   return check_u32(r, "sizes", S(r, 1), want, 2, 0);
+}
+
 /* tex_choice, tex_choice_null, tex_null_tbuf (round 12): handles chosen at run time and null texture_buffers. a and b
  * are 8x8 RGBA8 textures at 0 and 1 (tex_null_tbuf: a 64-texel RGBA32Float texture_buffer at 0), sel random. */
 static void
@@ -3899,7 +3954,8 @@ static const struct test tests[] = {
      tex_choice_setup, tex_choice_null_check },
    { "tex_null_tbuf", "tex_choice", "tex_null_tbuf", { 64, 1, 1 }, { 1, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD, NULL,
      tex_null_tbuf_setup, tex_null_tbuf_check },
-   { "tex_cube_rd", "tex_cube_rw", "tex_cube_rd", { 8, 8, 1 }, { 1, 1, 6 }, { 0 }, PLUGIN_ONLY | MUST_REFUSE, NULL, NULL, NULL },
+   { "tex_cube_rd", "tex_cube_rw", "tex_cube_rd", { 8, 8, 1 }, { 1, 1, 6 }, { 0 }, PLUGIN_ONLY | MUST_ROAD, NULL, tex_cuberd_setup,
+     tex_cuberd_check },
    { "tex_cube_rwk", "tex_cube_rw", "tex_cube_rwk", { 8, 8, 1 }, { 1, 1, 6 }, { 0 }, PLUGIN_ONLY | MUST_ROAD, NULL,
      tex_cuberw_setup, tex_cuberwk_check },
    { "tex_cube_arrw", "tex_cube_rw", "tex_cube_arrw", { 8, 8, 1 }, { 1, 1, 6 }, { 0 }, PLUGIN_ONLY | MUST_ROAD, NULL,

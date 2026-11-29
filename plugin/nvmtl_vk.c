@@ -3712,6 +3712,13 @@ static int g_heap_typed_dummies;
 int nvmtl_typed_dummies_wanted(void) { static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_TYPED_DUMMIES"); on = !(e && e[0] == '0'); } return on; }
 int nvmtl_vk_heap_typed_dummies(void) { return g_heap_typed_dummies; }
 static VkSampler             g_dummySampler;
+/* Round 14: the heap's last sampler slot (NVMTL_AIR_NIR_READ_SAMPLER_SLOT, the translator's BINDLESS_READ_SAMPLER_SLOT)
+ * holds a read sampler, nearest filters, nearest level, clamp to edge, every level: a sampled texturecube read by texel
+ * is sampled through it at the texel's centre and the read's level on both roads (the translator's capability bit 5,
+ * NVMTL_AIR_NIR_CUBE_READ), which picks the texel a read picks in every format. Off with the heap's sampler binding
+ * (NVMTL_NO_ARGBUF_SAMPLERS=1). The slot is never given to an argument-buffer sampler. */
+static VkSampler             g_readSampler;
+int nvmtl_vk_read_sampler_wanted(void) { static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_NO_ARGBUF_SAMPLERS"); on = !(e && e[0] == '1'); } return on; }
 
 #define NVMTL_SAMPLER_INTERN_CAP 4096u
 #define NVMTL_SAMPLER_INTERN_BUCKETS 8192u
@@ -4060,6 +4067,13 @@ static int ensure_descriptors_locked(void)
     VkSamplerCreateInfo sci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR; sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST; sci.maxLod = 0.25f;
     VKCK(nvmtl_sampler_acquire(&sci, &g_dummySampler), "sampler acquire (dummy)");
+    if (nvmtl_vk_read_sampler_wanted()) {
+        VkSamplerCreateInfo rci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+        rci.magFilter = rci.minFilter = VK_FILTER_NEAREST; rci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        rci.addressModeU = rci.addressModeV = rci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        rci.minLod = 0.0f; rci.maxLod = VK_LOD_CLAMP_NONE;
+        VKCK(nvmtl_sampler_acquire(&rci, &g_readSampler), "sampler acquire (read)");
+    }
     nvmtl_vk_zero_dummies();
     if (g_bindless) {
         VkDescriptorBindingFlags hf = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
@@ -4118,6 +4132,7 @@ static int ensure_descriptors_locked(void)
             static VkDescriptorImageInfo sfill[NVMTL_BINDLESS_SAMPLER_SLOTS];
             for (uint32_t k = 0; k < NVMTL_BINDLESS_SAMPLER_SLOTS; k++)
                 sfill[k] = (VkDescriptorImageInfo){ (VkSampler)g_dummySampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+            if (g_readSampler) sfill[NVMTL_BINDLESS_SAMPLER_SLOTS - 1].sampler = g_readSampler;   /* round 14 */
             VkWriteDescriptorSet sw = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, hset, 1, 0, NVMTL_BINDLESS_SAMPLER_SLOTS,
                                         VK_DESCRIPTOR_TYPE_SAMPLER, sfill, NULL, NULL };
             if (hnb >= 2) { pvkUpdateDescriptorSets(g_dev, 1, &sw, 0, NULL); g_heap_sampler_binding = 1; }
@@ -4239,7 +4254,8 @@ uint32_t nvmtl_vk_bindless_sampler_slot(void *vksampler)
     uint32_t slot = 0;
     pthread_mutex_lock(&g_heap_lock);
     for (uint32_t k = 1; k < g_heap_sampler_n; k++) if (g_heap_samplers[k] == vksampler) { slot = k; break; }
-    if (!slot && g_heap_sampler_n < NVMTL_BINDLESS_SAMPLER_SLOTS && nvmtl_sampler_retain((VkSampler)vksampler)) {
+    if (!slot && g_heap_sampler_n < NVMTL_BINDLESS_SAMPLER_SLOTS - (nvmtl_vk_read_sampler_wanted() ? 1u : 0u) &&
+        nvmtl_sampler_retain((VkSampler)vksampler)) {
         slot = g_heap_sampler_n++; g_heap_samplers[slot] = vksampler;
         VkDescriptorImageInfo ii = { (VkSampler)vksampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
         VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_heapSet, 1, slot, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &ii, NULL, NULL };

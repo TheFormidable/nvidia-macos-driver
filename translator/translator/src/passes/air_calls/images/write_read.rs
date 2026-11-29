@@ -343,6 +343,7 @@ pub(in crate::passes) fn lower_read(
             img,
             coord,
             face,
+            lod,
             fetch_v4,
             color,
             sampler_arg,

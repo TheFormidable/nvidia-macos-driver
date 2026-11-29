@@ -232,6 +232,15 @@
                                                  * a8_splat_alpha); any other output there is stored as it is, and a
                                                  * [[color(n)]] read of one is refused. Without it a8_targets is not read. */
 
+#define NVMTL_AIR_NIR_CUBE_READ     (1u << 27)  /* a sampled texturecube read by texel (read(coord, face, lod)) is sampled at
+                                                 * the texel's centre by direction at that level, with the level explicit,
+                                                 * through the bindless heap's read sampler at NVMTL_AIR_NIR_READ_SAMPLER_SLOT
+                                                 * (nearest filters, nearest level, clamp to edge), as the translator reads
+                                                 * it with its capability bit 5 (fetch_coord.rs cube_fetch_as_center_sample);
+                                                 * the plugin keeps that heap slot for the sampler. Without it such a read
+                                                 * is refused. */
+#define NVMTL_AIR_NIR_READ_SAMPLER_SLOT 2047u   /* reflect::BINDLESS_READ_SAMPLER_SLOT: the heap's last sampler slot */
+
 /* request.descriptor_elem_bits[n]: elements of more than one scalar width, typed member by member (round 11) */
 #define NVMTL_AIR_NIR_ELEM_MIXED     1u
 

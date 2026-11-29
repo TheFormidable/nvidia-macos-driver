@@ -43,6 +43,7 @@ static int g_air_nir_v8;                           // the NVK reads version 8: p
 static int g_air_nir_v9;                           // the NVK reads version 9: null textures
 static int g_air_nir_v10;                          // the NVK reads version 10: kept buffers it is sure of, decided itself
 static int g_air_nir_v11;                          // the NVK reads version 11: stencil export emulated as the SPIR-V road's
+static int g_air_nir_v12;                          // the NVK reads version 12: a sampled cube read by texel through the read sampler
 static int nvmtl_air_nir_stage_in_ok(void) { return nvmtl_air_nir_on() && g_air_nir_v11; }
 static NSString *g_air_nir_ids;                    // this NVK's and this LLVM's identity, in every cache key
 
@@ -210,6 +211,7 @@ static int nvmtl_air_nir_on(void)
             g_air_nir_v9 = nvmtl_vk_air_nir_version() >= 9;
             g_air_nir_v10 = nvmtl_vk_air_nir_version() >= 10;
             g_air_nir_v11 = nvmtl_vk_air_nir_version() >= 11;
+            g_air_nir_v12 = nvmtl_vk_air_nir_version() >= 12;
             g_air_nir_ids = [NSString stringWithFormat:@"nvk %s llvm %llu.%ld.%llu", uuid, (unsigned long long)st.st_size,
                              (long)st.st_mtimespec.tv_sec, (unsigned long long)st.st_ino];
             if (nvmtl_air_nir_off_listed_here(g_air_nir_ids.UTF8String))
@@ -315,6 +317,7 @@ static uint32_t nvmtl_air_nir_flags(uint32_t extra, BOOL render)
     extern int nvmtl_typed_dummies_wanted(void);
     extern int nvmtl_vk_bindless_heap_bindings(void);
     extern int nvmtl_vk_min_lod(void);
+    extern int nvmtl_vk_read_sampler_wanted(void);
     return NVMTL_AIR_NIR_TEXT_IR | NVMTL_AIR_NIR_FC_VALUES | NVMTL_AIR_NIR_TG_DEFAULT
          | (nvmtl_table_ubo() ? 0 : NVMTL_AIR_NIR_TABLE_SSBO) | (g_compute_unchecked && !render ? NVMTL_AIR_NIR_UNCHECKED : 0)
          | (render ? NVMTL_AIR_NIR_VARYINGS : 0) | (render && nvmtl_air_nir_fetch_ok() ? NVMTL_AIR_NIR_COLOR_INPUTS : 0)
@@ -330,6 +333,9 @@ static uint32_t nvmtl_air_nir_flags(uint32_t extra, BOOL render)
          // version 10: the buffers the translator keeps as descriptors, decided by the frontend when it is sure of the
          // translator's answer (the translator's module is then not made for it: nvmtl_air_nir_shader)
          | (g_air_nir_v10 ? NVMTL_AIR_NIR_KEPT_SELF : 0)
+         // version 12 (round 14): a sampled cube read by texel through the heap's read sampler, as the translator reads it
+         // with its capability bit 5 (nvmtl_vk_read_sampler_wanted)
+         | (g_air_nir_v12 && nvmtl_vk_read_sampler_wanted() && nvmtl_vk_bindless_heap_bindings() >= 2 ? NVMTL_AIR_NIR_CUBE_READ : 0)
          // version 11 (round 13): a fragment's [[stencil]] export emulated as the SPIR-V road does (nvmtl_vk.c NVMTL_SEMU_DRAW)
          | (render && g_air_nir_v11 ? NVMTL_AIR_NIR_STENCIL_EMU : 0) | extra;
 }

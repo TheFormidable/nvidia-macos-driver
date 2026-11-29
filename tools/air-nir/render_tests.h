@@ -126,7 +126,7 @@ rwant(struct rrun *r, unsigned att, unsigned px, unsigned py, const float *want,
 {
    const float *got = rcol(r, att, px, py);
    for (unsigned c = 0; c < n; c++) {
-      if (!(fabsf(got[c] - want[c]) <= tol)) {
+      if (!(fabsf(got[c] - want[c]) <= tol) && memcmp(&got[c], &want[c], sizeof got[c])) {   /* or the same bits */
          snprintf(r->why, sizeof r->why, "attachment %u pixel (%u,%u) component %u: %.7g, want %.7g (tolerance %g)", att, px, py,
                   c, got[c], want[c], tol);
          return false;
@@ -1145,9 +1145,10 @@ rob2_check(struct rrun *r)
             want[c] = first ? vpal[5 * 4 + c] : 0.0f;
          /* within the rounding the bytes past the buffer's length are read as they are: not compared */
          const bool b8_known = k < ROB2_B8 || k >= ((ROB2_B8 + 3) & ~3u), h_known = k < ROB2_H || k * 2 >= ((ROB2_H * 2 + 3) & ~3u);
-         float got_b8 = rcol(r, 0, px, py)[0] - want[0], got_h = rcol(r, 0, px, py)[1] - want[1];
-         want[0] += k < ROB2_B8 ? (float)b8[k] : b8_known ? 0.0f : got_b8;
-         want[1] += k < ROB2_H ? h2f(h[k]) : h_known ? 0.0f : got_h;
+         /* (round 14: a lane not compared takes what was read, bit for bit: memory there may read as a NaN, which
+          * the difference turned into a NaN expected value that no read equals) */
+         want[0] = k < ROB2_B8 ? want[0] + (float)b8[k] : b8_known ? want[0] : rcol(r, 0, px, py)[0];
+         want[1] = k < ROB2_H ? want[1] + h2f(h[k]) : h_known ? want[1] : rcol(r, 0, px, py)[1];
          want[2] += e >= 0 ? pal[e * 4 + 1] : 0.0f;
          want[3] += e >= 0 ? pal[e * 4 + 3] : 0.0f;
          if (!rwant(r, 0, px, py, want, 4, 0))

@@ -5836,12 +5836,45 @@ air_texture_call(struct air_tr *t, const char *name, LLVMValueRef call, unsigned
             unsupported(t, "%s with %u operands", name, nargs);
          cube_layer = nir_iadd(b, nir_imul_imm(b, air_int32(t, ARG(base + 2)), 6), air_int32(t, ARG(base + 1)));
          lodv = ARG(base == 2 && nargs >= 8 ? base + 4 : base + 3);
-      } else if (x->dim == GLSL_SAMPLER_DIM_CUBE) {
-         /* a sampled cube read by texel: the translator reads it as a 2D-array image through the heap, whose slot holds
-          * the cube's cube view (or, sampled by direction too, as a sample at the texel's centre): its SPIR-V road
-          * reads 0 there (tex_cube_rd), which this does not copy */
-         unsupported(t, "a read of a sampled texturecube (the SPIR-V road reads it through a 2D-array view of the "
-                     "heap's cube view, and reads 0)");
+      } else if (x->dim == GLSL_SAMPLER_DIM_CUBE && !x->storage) {
+         /* Round 14 (NVMTL_AIR_NIR_CUBE_READ): a sampled cube read by texel (texture, read sampler, coord, face, lod,
+          * access), as the translator reads it with its capability bit 5 (fetch_coord.rs cube_fetch_as_center_sample):
+          * a sample at the texel's centre, by the direction of face's (s, t) = (2x + 1) / w - 1, (2y + 1) / h - 1 at
+          * the read's level (its size at that level), with that level explicit, through the heap's nearest read
+          * sampler (NVMTL_AIR_NIR_READ_SAMPLER_SLOT: nearest, nearest level, clamp to edge), which picks the texel
+          * and the level a read picks, in every format (integers and sRGB too). Without the flag it stays refused. */
+         if (!(t->req->flags & NVMTL_AIR_NIR_CUBE_READ) || read_depth)
+            unsupported(t, "a read of a sampled texturecube (it needs the heap's read sampler, NVMTL_AIR_NIR_CUBE_READ)");
+         const unsigned base = air_is_int(ARG(1)) ? 1 : 2;
+         if (!ARG(base) || !ARG(base + 1))
+            unsupported(t, "%s with %u operands", name, nargs);
+         nir_def *xy = nir_trim_vector(b, air_int32(t, ARG(base)), 2);
+         nir_def *face = air_int32(t, ARG(base + 1));
+         /* the level where the translator's read_operands takes it: after the face, or, with a read sampler and seven
+          * operands or more, one further */
+         LLVMValueRef lv = base == 1 ? ARG(3) : nargs >= 7 ? ARG(5) : ARG(4);
+         nir_def *lev = lv && air_is_int(lv) ? air_int32(t, lv) : nir_imm_int(b, 0);
+         nir_deref_instr *d = air_texture_deref(t, x);
+         struct air_tex_srcs q = { .texture = d, .lod = lev };
+         nir_def *size = air_build_tex(t, nir_texop_txs, x, &q, -1);
+         nir_def *one = nir_imm_float(b, 1.0f), *two = nir_imm_float(b, 2.0f);
+         nir_def *sc = nir_fsub(b, nir_fdiv(b, nir_fadd(b, nir_fmul(b, nir_u2f32(b, nir_channel(b, xy, 0)), two), one),
+                                            nir_u2f32(b, nir_channel(b, size, 0))), one);
+         nir_def *tc = nir_fsub(b, nir_fdiv(b, nir_fadd(b, nir_fmul(b, nir_u2f32(b, nir_channel(b, xy, 1)), two), one),
+                                            nir_u2f32(b, nir_channel(b, size, 1))), one);
+         nir_def *m1 = nir_fneg(b, one), *ns = nir_fneg(b, sc), *nt = nir_fneg(b, tc);
+         nir_def *dirs[6] = { nir_vec3(b, one, nt, ns), nir_vec3(b, m1, nt, sc), nir_vec3(b, sc, one, tc),
+                              nir_vec3(b, sc, m1, nt), nir_vec3(b, sc, nt, one), nir_vec3(b, ns, nt, m1) };
+         nir_def *dir = dirs[5];
+         for (int f = 4; f >= 0; f--)
+            dir = nir_bcsel(b, nir_ieq_imm(b, face, f), dirs[f], dir);
+         nir_deref_instr *sd = nir_build_deref_array(b, nir_build_deref_var(b, air_heap_var(t, NVMTL_AIR_NIR_HEAP_SAMPLERS,
+                                                                                         GLSL_SAMPLER_DIM_2D, false,
+                                                                                         GLSL_TYPE_FLOAT, false)),
+                                                     nir_imm_int(b, NVMTL_AIR_NIR_READ_SAMPLER_SLOT));
+         struct air_tex_srcs in = { .texture = d, .sampler = sd, .coord = dir, .lod = nir_u2f32(b, lev) };
+         *out = air_texel_result(t, call, air_build_tex(t, nir_texop_txl, x, &in, -1));
+         return true;
       }
       if (!coord)
          unsupported(t, "%s with %u operands", name, nargs);

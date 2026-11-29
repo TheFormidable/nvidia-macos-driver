@@ -98,6 +98,8 @@ fn apply_tg(mut o: metal2vulkan::passes::TransformOptions) -> metal2vulkan::pass
     o.typed_dummy_slots = CAPS.load(Ordering::Relaxed) & 8 != 0;
     // Bit 4: the device applies a sample's minimum-LOD clamp (shaderResourceMinLod).
     o.min_lod_clamp = CAPS.load(Ordering::Relaxed) & 16 != 0;
+    // Bit 5: the heap's last sampler slot holds the plugin's nearest read sampler (a sampled cube read by texel).
+    o.cube_read_sampler = CAPS.load(Ordering::Relaxed) & 32 != 0;
     for (index, length) in threadgroup_lengths() {
         match o.with_threadgroup_memory_length(index, length) {
             Ok(next) => o = next,
