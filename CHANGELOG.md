@@ -1,5 +1,63 @@
 # Changelog
 
+## 3.0.38
+
+**AIR to NIR, round 16** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.37. The road
+decides more kept buffers itself, by parts of the translator's decision ported exactly. NVK's AIR-to-NIR ABI is
+unchanged (version 12); the plugin and the translator are unchanged.
+
+### What changed
+
+- **The translator's structured plan, for the CFGs it admits as they are** (`nvk_air_to_nir.c` `air_k16_cfg`). Self
+  loops and nested single-entry single-exit selections (part 2); do-while loops of more than one block, the self loops in
+  them exiting into the latch (part 3); loops inside loops, a loop header ending in a selection, selections inside loop
+  bodies, merges several nested selections share (part 4). In that class the translator keeps every phi an `OpPhi` and
+  constructs nothing, so its wrapper follows an index's phis; the road does the same and decides the buffers it then
+  does not keep. A post-tessellation vertex function's `[[patch_id]]` and `[[position_in_patch]]`, and memsets and
+  memcpys of a constant length between locals, are ported too. A module with function constants and branches keeps the
+  retry (the translator prunes the branches its constants decide). The AIR cache: 173 of the 446 functions that ask are
+  now decided by the road (16 at 3.0.37), all the same as the translator, among them SceneKit's post-tessellation vertex
+  functions (127) and VFX's bloom (28). Tests: `r_k16b`, `r_k16c`, `r_k16d`.
+- `NVMTL_AIR_NIR_DEBUG=1` prints why the port leaves a function to the retry. Tools: `kept_port_reasons.py` (the
+  reasons over a sweep), `kept-port-stress` (38 fragments of loops, ifs, breaks and switches, compared with the
+  translator off the GPU).
+
+### What ran where
+
+On the card at the final code (2026-11-29; the four fault counters 0 before and after every run; WindowServer logged no
+GPU error): 162 tests on the road and 161 on the SPIR-V road, each twice and with the first run's caches; corrupted
+outputs fail on both; compute with buffer robustness 90 of 90 on each; with `PLUGIN_RUN_NO_SPIRV=1` 149 pass and 13
+make SPIR-V (the retries the port does not decide yet); 51 render and 5 tile dumps the same bytes on both roads. The
+sweeps: reflections 5,929 equal, 0 different; kept buffers 173 decided, 0 different; WindowServer 179 of 211, its
+variants 26 of 26, CoreAnimation and RenderBox 193 of 193, the desktop's 456 of 456.
+
+## 3.0.37
+
+**AIR to NIR, round 16, checkpoint** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.36. The
+first part of the exact port of the translator's kept-buffer decision. NVK's AIR-to-NIR ABI is unchanged (version 12);
+the plugin and the translator are unchanged.
+
+### What changed
+
+- **The index as the translator's emitter makes it, in a module of one block** (`nvk_air_to_nir.c` `air_k16_part1`,
+  part 1). The translator keeps a buffer a bounds-checked descriptor when an index of one of its access chains reaches
+  data. In a module the translator leaves in one block nothing is spilled, and what an index becomes is ported: stage
+  inputs read from Input variables, helper parameters spliced, arithmetic, conversions and the AIR math calls followed,
+  their ids bounded against the translator's 96-id budget. A buffer whose every index is such is not kept, and the road
+  says so itself instead of asking for the translator's module. The function is decided only when every buffer it asks
+  about is. The AIR cache: 16 of the 446 functions that ask decided by the road (4 at 3.0.36), all the same as the
+  translator: CoreAnimation's `buffer_image_blit_frag` (Terminal's blit) and RenderBox's `path_cubic_vert`. Test: `r_k16`;
+  `r_rleblit` and the `r_qcblit` tests now make no SPIR-V.
+- `sweep.py` writes every kept-buffer decision; `kept_port_check.py` checks them against the translator's module and
+  `kept_facts.py`'s verdicts.
+
+### What ran where
+
+On the card (2026-11-29; the four fault counters 0 before and after every run; WindowServer logged no GPU error): 159
+tests on the road and 158 on the SPIR-V road, each three ways; corrupted outputs fail on both; compute with buffer
+robustness 90 of 90 on each; with `PLUGIN_RUN_NO_SPIRV=1` 146 pass and 13 make SPIR-V (23 at 3.0.36); 48 render dumps
+the same bytes on both roads. The sweeps: reflections 5,929 equal, 0 different; kept buffers 16 decided, 0 different.
+
 ## 3.0.36
 
 **AIR to NIR, round 15** (not released; packaged and signed for the owner's RTX 5050). The code of 3.0.35, with this

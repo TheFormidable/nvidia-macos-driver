@@ -2146,6 +2146,108 @@ global @llvm.global_ctors twice, differently", "a texture handle used as a value
   the SPIR-V warm-up of functions the road refuses, and the AIR-to-AIR steps whose output the road takes (the
   visible-function link, the tile rewrite, the mesh lowering).
 
+## The translator's kept-buffer decision ported, parts 1 to 4 (round 16)
+
+Packages: 3.0.37 (checkpoint, part 1) and 3.0.38 (the round). NVK's AIR-to-NIR ABI is unchanged (version 12); the
+plugin and the translator are unchanged.
+
+Part A (3.0.34 on the desktop since 03:45Z on 2026-11-29, read only): the four counters 0; no crash or hang report; no
+WindowServer GPU line; the fault log holds only round 15's own SPIR-V-road test lines and AppKit's layout noise.
+
+**What the port is.** The translator's wrapper keeps a buffer a storage-buffer descriptor when an access chain rooted at
+its StorageBuffer variable has an index `data_dependent` calls data (`wrapper/src/buffer_addresses.rs`: an `OpLoad` of
+anything but an Input variable, an image op, an atomic load, an `OpFunctionCall`, or more than 96 distinct ids reached
+through the index's operands, `OpPhi` values followed), the root's block holds a runtime array and its pointers have no
+other use. Round 15 found which of these decided each of the 677 buffers the AIR cache's functions ask about
+(`kept_facts.py`, 444/444). Every class turned out to depend on the CFG construction first: a function the translator's
+structured plan admits keeps its phis `OpPhi` and every value SSA; a function it constructs (`construct_cfg_functions_module`:
+relooper, reloop_nest) spills its phis and the values its restructured blocks share into Function variables, whose
+loads are data. So the parts follow what an index becomes (`w20/port-order.md` in the work folder):
+
+- **Part 1** (`air_k16_part1`, `air_k16_index`, `air_k16_chain`): the index as the emitter makes it, in a module the
+  translator leaves in one block (a one-block function is never constructed). The values an index may be built of, with
+  what the translator makes of each: constants; `[[vertex_id]]`, `[[instance_id]]`, a fragment's `[[position]]` and its
+  inputs (an `OpLoad` of an Input variable and its conversion, `passes/stage_input`, `collapse.rs` `LoadVar`*); a helper's
+  parameter (the caller's argument once `inline_all_emitted_helpers` splices it, an `OpFunctionParameter` otherwise, the
+  buffer then a bad use: not kept either way); integer and float arithmetic, conversions, constant-lane extracts, freeze,
+  and the AIR calls lowered to one GLSL `OpExtInst` or an `OpConvert*` (with `finalize.rs`'s NaN select). Every value is
+  bounded in the ids it adds, and a chain whose bound passes 96 is not decided. A buffer whose every access chain has such
+  indices, and whose pointers are only GEP bases, casts, load addresses or helper arguments, is not kept.
+- **Part 2** (`air_k16_cfg`): the structured plan, traced through `structured_plan` (plan.rs), `structured_plan_inner8`
+  (straddle.rs), `forest_loop_merges` (loop_merges.rs) and the checks of reject.rs, for a CFG of self loops and nested
+  single-entry single-exit selections: the plan is admitted on its first attempt, every phi stays an `OpPhi`
+  (`emit_phi_resolved`), nothing is selected for construction, and no later tier makes the module (`needs_raw_construction`
+  is false; the raw tier would keep the plan). Helpers stay one block, no buffer's pointer goes to one (a refused byte cursor
+  is spliced and emitted again with the relooper feed), and textures and samplers are only sampled or read.
+- **Part 3**: do-while loops of more than one block (a header entered from one block, one latch that is the loop's only
+  exit, into a block it alone reaches), the self loops in them exiting into the latch through `MergeIsEnclosingContinue`
+  (`split_no_phi_overlap`, `synth_dowhile_continue`), the latch the loop's break-or-continue block
+  (`loop_break_continue_merge`); a post-tessellation vertex function's `[[patch_id]]` and `[[position_in_patch]]`
+  (PrimitiveId, TessCoord); memset and memcpy of a constant length between locals.
+- **Part 4**: loops inside loops, a header ending in a selection (`split_loop_header_selection`), selections inside loop
+  bodies, and merges several selections share when each lies in the region of the next (`unique_selection_merges`: each
+  collides, `synth_unique_selection_merge` or its `_phi` form gives it its own merge block, the shared merge's phis carried
+  through new `OpPhi`).
+
+A function is decided only when every buffer it asks about is: by a part, or by round 12's rule for a buffer surely
+kept. Anything else keeps the retry, and with `NVMTL_AIR_NIR_DEBUG=1` the frontend prints why
+(`tools/air-nir/kept_port_reasons.py` counts them over a sweep). A module with function constants and branches is left to
+the retry: the translator specializes it first and prunes the branches that become literal (`fc_air_specialize.rs`,
+`fold_static_init_struct_fields`), a CFG the port has not read.
+
+**What it decides.** Of the AIR cache's 446 functions that ask, the road now decides 173 (4 before this round), every one
+the same as the translator's lowered module and as `kept_facts.py`'s verdicts, 0 different: SceneKit's
+`commonprofile_vert` with two self loops and a three-block loop (63) and with nested loops, selections in loops and
+shared merges (64), VFX's `bloom_blur` fragments (28), RenderBox's `path_cubic_vert` (8), CoreAnimation's
+`buffer_image_blit_frag` (4), RenderBox's `mask_coverage_fragment` (2), and the 4 of round 12. 277 still ask, by what the
+port has not reached: a switch (99: SceneKit's 37- and 47-block shapes, which also keep buffer 14, a kept decision the port
+does not make yet), a helper with a branch (94: GL `__main` 73, RenderBox's path and stroke stages 18), an argument kind
+(75: GL programs' 52, VFX particles, `edr_scale`), a buffer's use (3: byte buffers read at mixed widths), function
+constants with branches (2), other CFG shapes (4). On the desktop's recorded constant sets (456, 50 asking) the road
+decides none yet: RenderBox's gradient and mask fragments have arguments that exist only under a function constant and
+branches on them (44), its path and stroke vertex stages helpers with branches (6).
+
+**What is left, in rounds.** The kept decision itself (the block's type, `passes/stage_input` buffer binding over the
+emitter's parameter pointees and `ir/raw_buffer.rs`; the forms), with switches (`lower_unstructured_switches`, switch
+merges) and loops inside selections (`merge_collides_with_outer_selection_from`, `split_phi_overlap`): SceneKit's 95, one
+round. Function constants (the specialization's folding of the CFG) and helpers with branches (`inline_multiblock`), then
+pointer phis and selects (`pointers/phi_merge.rs`, `raw_select.rs`: RenderBox's path stages, the desktop's largest retry
+group) and its gradients: two rounds. GL's locals (`ir/alloca.rs`, `local_field_forward.rs`): one round.
+
+### Tested (round 16)
+
+| test | what | tolerance |
+|---|---|---|
+| r_k16 | a vertex helper (noinline) reading a device buffer at an index of `[[vertex_id]]` and `[[instance_id]]`, a fragment's byte read at an index of `[[position]]` through floor, min and a conversion | 1e-6 |
+| r_k16b | a constant block read at a self loop's counter, a device byte buffer read inside an if at an index of `[[position]]` | 1e-5 |
+| r_k16c | a constant buffer read in a do-while loop's inner self loop at an index of both counters (SceneKit's loop shape) | 1e-6, exact sums |
+| r_k16d | a constant buffer read in an inner loop whose header is a selection, two selections merging at its latch, after three nested ifs merging at one block (SceneKit's 17-block shape) | 1e-6, exact sums |
+
+With `PLUGIN_RUN_NO_SPIRV=1` each makes no SPIR-V (the road decided its kept set), and so do `r_rleblit`, `r_qcblit`,
+`r_rleblit8`, `r_qcblit8`, `r_qcblit8m`, `r_rleblit_nan`, `r_rleblit_helpers`, `r_qcblit_helpers`, `r_fckept_a` and
+`r_fckept_b`; on the NVK before each part (`w20/nvk-3036base.dylib`, then the part before) each makes SPIR-V. Each
+fixture's decision is the translator's (airsweep `KSELF` on its AIR). They pass on both roads with the same bytes and fail
+on both with `PLUGIN_RUN_CORRUPT=1`.
+
+- `sweep.py --reflect` over the AIR cache (`w20/sweeps.sh`): reflections 5,929 equal, 0 different, the same refusals as
+  round 15 and the same two MPS crashes. Kept buffers: 277 functions ask (446 before), 173 decided by the road, all the
+  same as the translator. WindowServer's functions on disk 179 of 211 equal (7 ask, 6 decided); their constant variants
+  26 of 26; CoreAnimation's and RenderBox's recorded sets 193 of 193 (33 ask); the desktop's recorded sets 456 of 456 (50
+  ask). `kept_port_check.py` checks every decision against the lowered module and `kept_facts.py`'s verdicts.
+- `tools/air-nir/kept-port-stress` (38 fragments of loops, ifs, nests, breaks, continues, switches and indices of
+  counters, positions and loaded values, compiled and swept, nothing on the GPU): 20 decided, all the same as the
+  translator; the 18 others ask.
+- On the card (`w20/cp2-runs.sh`, the checkpoint in `w20/cp1` and the final code in `w20/cp2`; the development plugin,
+  this tree's NVK, round 14's translator, `MESA_SHADER_CACHE_DISABLE=true`; the four fault counters 0 before and after
+  every run; WindowServer logged no GPU error): with `NVMTL_AIR_NIR=1` 162 tests pass twice and with the first run's
+  caches, with `NVMTL_AIR_NIR=0` 161; `PLUGIN_RUN_CORRUPT=1` fails every test that draws or dispatches on both roads;
+  compute with buffer robustness 90 of 90 on each road; `PLUGIN_RUN_NO_SPIRV=1` 149 pass and 13 make SPIR-V (23 in
+  round 15: the kept-buffer retries the port does not decide yet); the dumped attachments 51 render and 5 tile the same
+  bytes on both roads; the `ws_marker` trio, the warm-up, kept warm-up, SPIR-V log and crash scripts pass; `airrun` 7
+  pass, 59 refused, 0 fail; pixel-coordinate, framebuffer-fetch and 50-times argument-buffer tests as round 15.
+- Host: `test_air_nir_plugin.py` (67 ok), `test_refusal_reasons.py` and `test_switch_registry.py` pass. The translator
+  did not change.
+
 ## Phases
 
 1. The frontend and its Linux test; then its test on the card (round 1), function constants and textures (round 2).
