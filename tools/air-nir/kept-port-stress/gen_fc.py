@@ -25,6 +25,7 @@ fragment float4 %s(VOut in [[stage_in]], constant float4 *w [[buffer(0)]], devic
 '''
 U = '#pragma clang loop unroll(disable)\n'
 G = ', constant float4 *g [[buffer(2), function_constant(fa)]]'
+IX = ', device const uint *ix [[buffer(3)]]'
 bodies = {
  'if_loop': ('', '   if (fa) {\n' + U + '      for (int i = 0; i < 4; i++) acc += w[i];\n   }\n   if (in.uv.x > 0) acc += w[5];'),
  'index': ('', '   acc += w[fi];\n   if (in.uv.x > 0) acc += w[1];'),
@@ -44,6 +45,10 @@ bodies = {
  'loop_fc_bound': ('', U + '   for (int i = 0; i < fi; i++) acc += w[i];'),
  'two_fc': ('', '   if (fa) acc += w[1];\n   if (fb) {\n' + U + '      for (int i = 0; i < 2; i++) acc += w[i + 2];\n   }\n   if (in.uv.x > 0) acc += w[6];'),
  'fc_and_value': ('', '   if (fa && in.uv.x > 0) acc += w[1]; else acc += w[2];'),
+ # round 18: constants the TIR fold leaves (an and of a folded load), folded by the SPIR-V's constfold after planning
+ 'cfold_kept': (IX, '   if ((fi & 2) != 0) acc.x += d[ix[0] & 7];\n   if (in.uv.x > 0) acc += w[3];'),
+ 'cfold_kept_loop': (IX, '   if ((fi & 1) == 0) {\n' + U + '      for (int i = 0; i < 2; i++) acc.x += d[ix[i] & 7];\n   }\n   acc += w[2];'),
+ 'cfold_kept_select': (IX, '   acc.x += d[(fi & 2) != 0 ? ix[1] & 7 : 3];\n   if (in.uv.x > 0) acc += w[3];'),
 }
 os.makedirs('src', exist_ok=True)
 sets = []
