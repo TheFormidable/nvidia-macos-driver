@@ -38,6 +38,7 @@
 #include "nvmtl_claims.h"
 #include "nvmtl_gpu_policy.h"
 #include "nvmtl_card_select.h"
+#include "nvmtl_tile_rewrite.h"
 extern uint64_t nvmtl_card_registry_id;   // nvmtl_vk.c
 // The application profile matched for this process (nvmtl_app_profile.h), or NULL. Set once by nvmtl_conf_settle
 // (NVMTLObjects.m), which reads nvrm610.conf and applies the profile before any knob is read.
@@ -2767,30 +2768,62 @@ static NSOperationQueue *nvmtl_pipeline_compile_queue(void) {
 int nvmtl_tile_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_TILE_SHADING"); on = e && e[0] == '1'; } return on; }
 NSString *nvmtl_tile_rewrite(NSString *ll, uint32_t tw, uint32_t th, uint32_t samples, NSString **err);
 NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes, const uint8_t *const *payloads, size_t n, NSString **err);
+// The SPIR-V of a tile function's rewrite (text), with the tile function's constant values (fcs), which apply to the
+// rewritten kernel exactly as they would to the original: made when the tile pipeline is built on the SPIR-V road, or,
+// on the AIR-to-NIR road, the first time something needs it (nvmtl_function_spirv, round 19)
+NSData *nvmtl_tile_kernel_spirv(NSString *text, NSDictionary *fcs, NSString **w) {
+    const size_t nfc = fcs.count;
+    uint32_t *fidx = calloc(nfc ? nfc : 1, sizeof *fidx), *fsz = calloc(nfc ? nfc : 1, sizeof *fsz); uint8_t **fpay = calloc(nfc ? nfc : 1, sizeof *fpay);
+    size_t nf = 0;
+    for (NSString *key in fcs) {
+        NSArray *bytes = fcs[key]; if (![bytes isKindOfClass:[NSArray class]] || !bytes.count || bytes.count > 64) continue;
+        uint8_t *b = malloc(bytes.count); for (NSUInteger j = 0; j < bytes.count; j++) b[j] = (uint8_t)[bytes[j] unsignedIntValue];
+        fidx[nf] = (uint32_t)key.integerValue; fsz[nf] = (uint32_t)bytes.count; fpay[nf] = b; nf++;
+    }
+    NSData *spv = text ? nvmtl_translate_with_fc(text, @"kernel", fidx, fsz, (const uint8_t *const *)fpay, nf, w) : nil;
+    for (size_t j = 0; j < nf; j++) free(fpay[j]);
+    free(fidx); free(fsz); free(fpay);
+    return spv;
+}
+static int nvmtl_air_nir_on(void);
+BOOL nvmtl_air_nir_lazy(NVMTLFunction *f);
+// round 19: the tile rewrite without the translator (the same text, byte for byte: tools/test_tile_rewrite.c)
+static NSString *nvmtl_tile_rewrite_own(NSString *ll, uint32_t tw, uint32_t th, uint32_t samples, NSString **err) {
+    char *out = NULL, e[1024] = { 0 };
+    if (nvmtl_tile_rewrite_text(ll.UTF8String, tw, th, samples, &out, e, sizeof e)) { if (err) *err = @(e); return nil; }
+    NSString *s = [[NSString alloc] initWithBytesNoCopy:out length:strlen(out) encoding:NSUTF8StringEncoding freeWhenDone:YES];
+    if (!s) { free(out); if (err) *err = @"the tile rewrite is not UTF-8"; }
+    return s;
+}
 // The tile function rewritten for one tile size and built as a compute pipeline (cached on the tile pipeline per size).
+// Round 19: with the AIR-to-NIR road on, the rewrite is the plugin's own (nvmtl_tile_rewrite.h) and its kernel is made as
+// newFunctionWithName: makes one (nvmtl_air_nir_lazy): the frontend's reflection, its SPIR-V made only when something
+// needs it (nvmtl_function_spirv: nvmtl_tile_kernel_spirv of the same text). So the road builds a tile pipeline without
+// the translator. With the road off, or a kernel the frontend does not reflect, the translator's rewrite and SPIR-V now,
+// as before.
 id nvmtl_tile_compute_pipeline(NVMTLRenderPipelineState *tp, uint32_t tw, uint32_t th, NSString **why) {
     NSNumber *key = @((uint64_t)tp->_tileSamples << 56 | (uint64_t)tw << 28 | th);
     @synchronized (tp) {
         id hit = tp->_tileCps[key]; if (hit) return hit == [NSNull null] ? nil : hit;
         NSString *w = nil;
-        NSString *text = nvmtl_tile_rewrite(tp->_tileFn->_air, tw, th, tp->_tileSamples ? tp->_tileSamples : 1u, &w);
-        // the function's constant values apply to the rewritten kernel exactly as they would to the original
-        NSDictionary *fcs = tp->_tileFn->_fc; const size_t nfc = fcs.count;
-        uint32_t *fidx = calloc(nfc ? nfc : 1, sizeof *fidx), *fsz = calloc(nfc ? nfc : 1, sizeof *fsz); uint8_t **fpay = calloc(nfc ? nfc : 1, sizeof *fpay);
-        size_t nf = 0;
-        for (NSString *key in fcs) {
-            NSArray *bytes = fcs[key]; if (![bytes isKindOfClass:[NSArray class]] || !bytes.count || bytes.count > 64) continue;
-            uint8_t *b = malloc(bytes.count); for (NSUInteger j = 0; j < bytes.count; j++) b[j] = (uint8_t)[bytes[j] unsignedIntValue];
-            fidx[nf] = (uint32_t)key.integerValue; fsz[nf] = (uint32_t)bytes.count; fpay[nf] = b; nf++;
+        const uint32_t samples = tp->_tileSamples ? tp->_tileSamples : 1u;
+        const BOOL road = nvmtl_air_nir_on();
+        NSString *text = road ? nvmtl_tile_rewrite_own(tp->_tileFn->_air, tw, th, samples, &w)
+                              : nvmtl_tile_rewrite(tp->_tileFn->_air, tw, th, samples, &w);
+        NVMTLFunction *v = nil;
+        if (text && road) {
+            v = [NVMTLFunction new]; v->_air = text; v->_fc = tp->_tileFn->_fc; v->_fname = tp->_tileFn->_fname; v->_stage = @"kernel";
+            v->_spirvOnly = NO; v->_tileText = YES;
+            if (!nvmtl_air_nir_lazy(v)) v = nil;
         }
-        NSData *spv = text ? nvmtl_translate_with_fc(text, @"kernel", fidx, fsz, (const uint8_t *const *)fpay, nf, &w) : nil;
-        for (size_t j = 0; j < nf; j++) free(fpay[j]);
-        free(fidx); free(fsz); free(fpay);
-        id<MTLComputePipelineState> cps = nil;
-        if (spv) {
+        if (!v && text) {
             // the rewrite is a compute kernel's AIR (read_write textures at 120 + A, the threadgroup's position): it may
             // take the AIR-to-NIR road as any kernel does (round 11), the translator's SPIR-V of it the fallback
-            NVMTLFunction *v = [NVMTLFunction new]; v->_air = text; v->_spirv = spv; v->_fc = tp->_tileFn->_fc; v->_fname = tp->_tileFn->_fname; v->_stage = @"kernel"; v->_spirvOnly = NO;
+            NSData *spv = nvmtl_tile_kernel_spirv(text, tp->_tileFn->_fc, &w);
+            if (spv) { v = [NVMTLFunction new]; v->_air = text; v->_spirv = spv; v->_fc = tp->_tileFn->_fc; v->_fname = tp->_tileFn->_fname; v->_stage = @"kernel"; v->_spirvOnly = NO; v->_tileText = YES; }
+        }
+        id<MTLComputePipelineState> cps = nil;
+        if (v) {
             NSError *e = nil; cps = [(id<MTLDevice>)gNVMTLMainDevice newComputePipelineStateWithFunction:v error:&e];
             if (!cps) w = e.localizedDescription ?: @"the compute pipeline for the tile function was refused";
         }

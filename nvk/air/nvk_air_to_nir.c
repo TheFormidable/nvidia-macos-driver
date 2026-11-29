@@ -526,6 +526,8 @@ struct air_tr {
    /* round 13: a kernel's stage-input layout (NVMTL_AIR_NIR_STAGE_IN), as the translator's wrapper parses it */
    bool si_given, si_bad;
    bool si_zero;                /* a [[stage_in]] member read as 0 for the reflection only (NVMTL_AIR_NIR_REFLECT_ONLY) */
+   bool ib_zero;                /* round 19: a tile function's implicit imageblock, read as 0 and written nowhere, for the
+                                 * reflection only (NVMTL_AIR_NIR_REFLECT_ONLY) */
    nir_variable *vpidx_var;     /* round 13: a fragment's [[viewport_array_index]] input */
    uint32_t gl_extent;          /* round 13: the GL uniform buffer's bytes read through binding 641 (NVMTL_AIR_NIR_GL_UNIFORM) */
    unsigned si_na, si_nl;
@@ -5349,6 +5351,17 @@ air_bind_arguments(struct air_tr *t, LLVMValueRef args_node)
          LLVMValueRef *ops;
          const unsigned c = air_md_operands(a->node, &ops, t->mem);
          const char *layout = c > 2 ? air_md_string(ops[2]) : NULL;
+         /* round 19: a tile function as newFunctionWithName: makes it (NVMTL_AIR_NIR_REFLECT_ONLY): its reflection is the
+          * translator's of the function as written, which binds nothing for the imageblock (its attachments are the tile
+          * pipeline's); the imageblock reads 0 and its writes go nowhere, and no pipeline is made of the result
+          * (NVMTL_AIR_NIR_RES_NO_PIPELINE). The tile pipeline's kernel is the tile rewrite of its text (plugin
+          * nvmtl_tile_rewrite.h), which the road takes as any kernel */
+         if (layout && !strcmp(layout, "implicit") && t->stage == NVMTL_AIR_NIR_STAGE_KERNEL &&
+             (t->req->flags & NVMTL_AIR_NIR_REFLECT_ONLY)) {
+            t->ib_zero = true;
+            air_set(t, a->param, nir_imm_int64(&t->top, 0), AIR_VALUE, 0);   /* the imageblock's handle: read by nothing */
+            continue;
+         }
          unsupported(t, "an %s imageblock (%s)", layout && !strcmp(layout, "implicit") ? "implicit" : "explicit",
                      layout && !strcmp(layout, "implicit") ? "a tile function: the plugin runs the translator's rewrite of it, which takes the road" :
                      "the translator's cell staging and slice writer are not ported");
@@ -8151,6 +8164,20 @@ air_call(struct air_tr *t, LLVMValueRef call)
          unsupported(t, "discard_fragment outside a fragment function");
       nir_demote(b);
       t->fragment_flags |= NVMTL_AIR_NIR_FS_DISCARD;
+      return;
+   }
+
+   /* round 19: a tile function's implicit imageblock, for its reflection only (ib_zero above) */
+   if (air_starts(name, "air.load.implicit_imageblock.") || air_starts(name, "air.store.implicit_imageblock.") ||
+       !strcmp(name, "air.get_imageblock_samples")) {
+      if (!t->ib_zero)
+         unsupported(t, "%s outside a tile function's reflection", name);
+      if (returns) {
+         const struct air_type zt = air_type_of(t, rlty);
+         if (air_is_aggregate(rlty) || zt.is_pointer || !zt.components)
+            unsupported(t, "%s of this type", name);
+         air_set(t, call, nir_imm_zero(b, zt.components, zt.bits), AIR_VALUE, 0);
+      }
       return;
    }
 
@@ -14159,6 +14186,9 @@ air_reflect(struct air_tr *t, LLVMValueRef args_node)
          if (!have_inst)
             inst_type = air_rf_string_after(&x, "air.arg_type_name");
          have_inst = true;
+      } else if (kernel && t->ib_zero && !strcmp(role, "imageblock")) {
+         /* round 19: a tile function's implicit imageblock binds nothing (the translator reflects it in
+          * imageblock_layouts and implicit_imageblock_attachments, which no reader of the plugin's takes) */
       } else if (!strcmp(role, "indirect_buffer") || !strcmp(role, "render_target") || !strcmp(role, "stage_in") ||
                  !strcmp(role, "imageblock") || !strcmp(role, "visible_function_table") ||
                  !strcmp(role, "intersection_function_table") || !strcmp(role, "instance_acceleration_structure") ||
@@ -15057,7 +15087,7 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
       res->resource_flags = (t->heap_textures ? NVMTL_AIR_NIR_RES_HEAP : 0) |
                             (t->desc_mask ? NVMTL_AIR_NIR_RES_DESCRIPTORS : 0) |
                             (t->kept_self ? NVMTL_AIR_NIR_RES_KEPT_SELF : 0) |
-                            (t->si_zero || t->reflect_kept ? NVMTL_AIR_NIR_RES_NO_PIPELINE : 0);
+                            (t->si_zero || t->ib_zero || t->reflect_kept ? NVMTL_AIR_NIR_RES_NO_PIPELINE : 0);
    }
    if (res->size >= offsetof(struct nvmtl_air_nir_result, descriptor_wanted) + sizeof res->descriptor_wanted) {
       res->descriptor_mask = t->out ? t->desc_mask : 0;

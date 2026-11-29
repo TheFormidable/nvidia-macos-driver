@@ -1676,7 +1676,9 @@ NSData *nvmtl_function_spirv(NVMTLFunction *f, const char *why)
         if (!f->_spirvLazy) return f->_spirv;
         const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         NSData *spv = nil; NSString *e = nil;
-        if (f->_stageInWords.length) {   // round 13: a stage-in kernel's SPIR-V reads its layout
+        if (f->_tileText) {              // round 19: a tile function's rewrite, as its tile pipeline translated it before
+            spv = nvmtl_tile_kernel_spirv(f->_air, f->_fc, &e);
+        } else if (f->_stageInWords.length) {   // round 13: a stage-in kernel's SPIR-V reads its layout
             NSError *se = nil;
             spv = nvmtl_stage_in_spirv(f, f->_stageInWords, &se);
             e = se.localizedDescription;

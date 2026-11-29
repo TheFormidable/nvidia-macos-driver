@@ -120,6 +120,17 @@ def tile_road(s):
     f = body(dv, 'id nvmtl_tile_compute_pipeline(NVMTLRenderPipelineState *tp, uint32_t tw, uint32_t th, NSString **why) {')
     return 'v->_stage = @"kernel"; v->_spirvOnly = NO;' in f and '_spirvOnly = YES' not in f
 
+# round 19: with the road on, a tile pipeline's rewrite is the plugin's own (nvmtl_tile_rewrite.h, the translator's byte
+# for byte: tools/test_tile_rewrite.c) and its kernel is made as newFunctionWithName: makes one, its SPIR-V on demand
+# through the same translation of the text as the SPIR-V road's
+def tile_own(s):
+    dv, an = strip_comments(s["plugin/NVMTLDevice.m"]), strip_comments(s["plugin/NVMTLAirNir.m"])
+    f = body(dv, 'id nvmtl_tile_compute_pipeline(NVMTLRenderPipelineState *tp, uint32_t tw, uint32_t th, NSString **why) {')
+    sp = body(an, 'NSData *nvmtl_function_spirv(NVMTLFunction *f, const char *why)')
+    return ('road ? nvmtl_tile_rewrite_own(tp->_tileFn->_air, tw, th, samples, &w)' in f and
+            ': nvmtl_tile_rewrite(tp->_tileFn->_air, tw, th, samples, &w)' in f and 'if (!nvmtl_air_nir_lazy(v)) v = nil;' in f and
+            'spv = nvmtl_tile_kernel_spirv(f->_air, f->_fc, &e);' in sp and '#include "nvmtl_tile_rewrite.h"' in s["plugin/NVMTLDevice.m"])
+
 def tile_twins(s):
     ob = strip_comments(s["plugin/NVMTLObjects.m"])
     sv = body(ob, 'static void *nvmtl_storage_view_for(NVMTLCommandBuffer *cb, NVMTLTexture *t, BOOL writes) {')
@@ -378,6 +389,9 @@ CHECKS = [
      ("plugin/NVMTLAirNir.m", '(g_compute_unchecked && !render ? NVMTL_AIR_NIR_UNCHECKED : 0)', '(g_compute_unchecked ? NVMTL_AIR_NIR_UNCHECKED : 0)')),
     ("both roads link varyings by the one remap (nvmtl_varying_remap)", render_link,
      ("plugin/NVMTLAirNir.m", 'link > 0 ? remap : NULL', 'NULL')),
+    ("with the road on, a tile pipeline's rewrite is the plugin's own and its kernel is made without the translator (round 19)",
+     tile_own, ("plugin/NVMTLDevice.m", 'road ? nvmtl_tile_rewrite_own(tp->_tileFn->_air, tw, th, samples, &w)',
+                'road ? nvmtl_tile_rewrite(tp->_tileFn->_air, tw, th, samples, &w)')),
     ("the frontend puts a fragment stage's resources in set 1, a vertex stage's and a kernel's in set 0", fragment_set,
      ("nvk/air/nvk_air_to_nir.c", '   x->var->data.descriptor_set = t->set;', '   x->var->data.descriptor_set = 0;')),
     ("newFunctionWithName: (and with constants) asks the frontend before the translator", lazy_first,
@@ -423,6 +437,22 @@ with tempfile.TemporaryDirectory() as d:
     else:
         r = subprocess.run([str(exe)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         arm('tools/test_air_nir_plugin.c passes', r.returncode == 0)
+        if r.returncode: print(r.stdout[-1500:])
+
+# round 19: the plugin's tile rewrite against the translator's (tools/test_tile_rewrite.c), with NVMTL_TEST_TRANSLATOR
+# (a libnvmtl_translate.dylib) and, if set, NVMTL_TEST_TILE_LIST (a list of tile functions' AIR text)
+import os
+with tempfile.TemporaryDirectory() as d:
+    exe = pathlib.Path(d) / 'tr'
+    b = subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', str(root / 'plugin'),
+                        str(root / 'tools/test_tile_rewrite.c'), '-o', str(exe)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    arm('tools/test_tile_rewrite.c builds without a warning', b.returncode == 0)
+    if b.returncode: print(b.stdout[-1500:])
+    elif os.environ.get('NVMTL_TEST_TRANSLATOR'):
+        lst = os.environ.get('NVMTL_TEST_TILE_LIST')
+        r = subprocess.run([str(exe), os.environ['NVMTL_TEST_TRANSLATOR']] + (['@' + lst] if lst else []),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        arm('the plugin\'s tile rewrite is the translator\'s byte for byte: ' + (r.stdout.strip().splitlines() or ['?'])[-1], r.returncode == 0)
         if r.returncode: print(r.stdout[-1500:])
 
 print('FAILED %d' % fails if fails else 'ok')

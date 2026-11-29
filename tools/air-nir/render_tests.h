@@ -2728,6 +2728,7 @@ rtms_setup(struct rrun *r)
 }
 
 static int rtile_road(struct rrun *r);
+static const char *rtile_spirv(struct rrun *r);
 
 /* r_tile_ms_dispatch (round 13): the multisampled tile function over a 4-sample pass, each sample's red plus s / 8, the
  * attachment resolved: its kernel is the translator's tile rewrite, read_write texture2d_ms attachments by sample */
@@ -2763,6 +2764,9 @@ rtmd_check(struct rrun *r)
    if (road_on && road != 1)
       return snprintf(r->why, sizeof r->why, "the tile function's compute kernel took the SPIR-V road, which it must not with the "
                       "road on"), false;
+   const char *made = rtile_spirv(r);
+   if (made)
+      return snprintf(r->why, sizeof r->why, "%s (PLUGIN_RUN_NO_SPIRV=1)", made), false;
    for (unsigned py = 0; py < RH; py++)
       for (unsigned px = 0; px < RW; px++) {
          const __fp16 hx = (__fp16)((px + 0.5f) / 64.0f), hy = (__fp16)((py + 0.5f) / 64.0f);
@@ -2811,6 +2815,31 @@ rtile_road(struct rrun *r)
    return road;
 }
 
+/* round 19: with PLUGIN_RUN_NO_SPIRV=1 and the road on, no SPIR-V of the tile function (newFunctionWithName: gave the
+ * frontend's reflection) nor of any compute pipeline's kernel (the plugin's own tile rewrite, on the road): the
+ * translator never ran for the tile pipeline. NULL, or why not */
+static const char *
+rtile_spirv(struct rrun *r)
+{
+   if (!no_spirv_all() || (getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0")))
+      return NULL;
+   Class c = objc_getClass("NVMTLRenderPipelineState"), fc = objc_getClass("NVMTLComputePipelineState");
+   Ivar tf = c ? class_getInstanceVariable(c, "_tileFn") : NULL, iv = c ? class_getInstanceVariable(c, "_tileCps") : NULL;
+   Ivar kf = fc ? class_getInstanceVariable(fc, "_function") : NULL;
+   if (!tf || !iv || !kf || !r->tile_ps)
+      return "the plugin's tile pipeline has no _tileFn, _tileCps or _function";
+   const char *m = spirv_made(object_getIvar(r->tile_ps, tf));
+   if (m)
+      return "the tile function's SPIR-V was made: the translator ran for it at newFunctionWithName:";
+   NSDictionary *cps = object_getIvar(r->tile_ps, iv);
+   for (id k in cps) {
+      id p = cps[k];
+      if (p != [NSNull null] && (m = spirv_made(object_getIvar(p, kf))))
+         return "a compute pipeline's kernel had its SPIR-V made: the translator ran for the tile rewrite";
+   }
+   return NULL;
+}
+
 /* every pixel: red doubled and the second attachment plus one, the rest as drawn, exactly; with the road on, every
  * compute pipeline of the tile function took it */
 static bool
@@ -2827,6 +2856,9 @@ rtile_check(struct rrun *r)
    if (road_on && road != 1)
       return snprintf(r->why, sizeof r->why, "the tile function's compute kernel took the SPIR-V road, which it must not with the "
                       "road on"), false;
+   const char *made = rtile_spirv(r);
+   if (made)
+      return snprintf(r->why, sizeof r->why, "%s (PLUGIN_RUN_NO_SPIRV=1)", made), false;
    for (unsigned py = 0; py < RH; py++)
       for (unsigned px = 0; px < RW; px++) {
          const float c[4] = { 2.0f * ((px + 0.5f) / 64.0f), (py + 0.5f) / 64.0f, 0.25f, 1.0f };

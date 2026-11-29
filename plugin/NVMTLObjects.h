@@ -337,7 +337,9 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 // _roadOnly: such a variant's stage, which never takes the SPIR-V road (the variant falls back to the translator's then).
 @interface NVMTLFunction () { @public BOOL _spirvLazy, _roadOnly; NSDictionary *_nrefl, *_samplerStates;
   NSData *_stageInWords; /* round 13: a kernel's stage-input layout (nvmtl_stage_in_words), for the road and its SPIR-V */
-  BOOL _linkedAir;       /* round 13: _air is nvmtl_link_stage's linked text, whose SPIR-V is nvmtl_translate_link_cached's */ } @end
+  BOOL _linkedAir;       /* round 13: _air is nvmtl_link_stage's linked text, whose SPIR-V is nvmtl_translate_link_cached's */
+  BOOL _tileText;        /* round 19: _air is a tile function's rewrite (nvmtl_tile_compute_pipeline), whose SPIR-V is
+                          * nvmtl_tile_kernel_spirv's */ } @end
 NSData *nvmtl_function_spirv(NVMTLFunction *f, const char *why);
 static inline BOOL nvmtl_function_has_spirv(NVMTLFunction *f) { return f && (f->_spirv.length || f->_spirvLazy || f->_roadOnly); }
 BOOL nvmtl_air_nir_lazy(NVMTLFunction *f);
