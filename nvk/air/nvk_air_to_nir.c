@@ -2933,6 +2933,7 @@ struct air_k16 {
 };
 
 static unsigned air_k16_carry(const struct air_tr *t, LLVMValueRef phi);
+static bool air_k16_boundary(const struct air_tr *t, LLVMValueRef phi);
 
 /* the AIR math calls part 1 ports: one OpExtInst or one conversion (the narrow and bfloat float formats excepted) */
 static bool
@@ -3015,6 +3016,8 @@ air_k16_index(struct air_k16 *k, LLVMValueRef v, struct set *seen, unsigned *ids
          return false;
       *ids += K16_INST_IDS;
       *ids += air_k16_carry(k->p->t, v);   /* part 5 */
+      if (air_k16_boundary(k->p->t, v))
+         return false;   /* part 8: its value is a cloned region's too, the clones' ids not counted */
       for (unsigned i = 0; i < L.LLVMCountIncoming(v); i++)
          if (!air_k16_index(k, L.LLVMGetIncomingValue(v, i), seen, ids, depth + 1))
             return false;
@@ -3113,8 +3116,8 @@ air_k16_chain(struct air_k16 *k, LLVMValueRef gep, struct set *seen, unsigned *i
 #define K16_MAX_BLOCKS 128   /* the plan's blocks, switches lowered (plan.rs LOCAL_STRUCTURED_PLAN_MAX_BLOCKS) */
 #define K16_MAX_NODES 192    /* and the pass-through blocks forest_loop_merges splits in (part 5) */
 #define K16_W 3              /* the 64-bit words of a set of nodes */
-#define K16_MAX_SUCC 8       /* a switch's distinct targets, ported */
-#define K16_MAX_CASES 8      /* its cases */
+#define K16_MAX_SUCC 16      /* a switch's distinct targets, ported */
+#define K16_MAX_CASES 16     /* its cases */
 /* a gate that does not cover the function: why, for NVMTL_AIR_NIR_DEBUG and the sweeps */
 #define K16_NO(why) do { t->k16_why = (why); return 0; } while (0)
 #define K16_HAS(set, b) ((((set)[(b) >> 6]) >> ((b) & 63)) & 1)
@@ -3143,6 +3146,10 @@ struct k16_graph {
    unsigned carry[K16_MAX_NODES];  /* the blocks the planner may put in front of it that carry its phis */
    char name[K16_MAX_NODES][40];
    struct hash_table *node_of;     /* a source block -> its node + 1 */
+   unsigned order[K16_MAX_NODES];  /* the nodes in the translator's block order (part 8: rungs after their switch,
+                                    * clones at the end) */
+   int clone_of[K16_MAX_NODES];    /* part 8: the source node a node is a clone of (itself for a source block) */
+   bool boundary[K16_MAX_NODES];   /* part 8: a block a cloned region branches into (its phis take the clones' values) */
    /* a source switch: its default and its cases' targets in order, -1 for no switch */
    int sw_default[K16_MAX_BLOCKS];
    unsigned sw_ncases[K16_MAX_BLOCKS];
@@ -3153,6 +3160,7 @@ struct k16_graph {
 struct k16_blk {
    unsigned carry;   /* the phis the planner may put in front of it carrying its phis' values */
    bool header;      /* a loop header in the plan */
+   bool boundary;    /* part 8: a cloned region branches into it: its phis take the clones' values too */
 };
 
 static unsigned
@@ -3160,6 +3168,13 @@ air_k16_carry(const struct air_tr *t, LLVMValueRef phi)
 {
    struct hash_entry *ne = t->k16_blocks ? _mesa_hash_table_search(t->k16_blocks, L.LLVMGetInstructionParent(phi)) : NULL;
    return ne ? ((const struct k16_blk *)ne->data)->carry : 0;
+}
+
+static bool
+air_k16_boundary(const struct air_tr *t, LLVMValueRef phi)
+{
+   struct hash_entry *ne = t->k16_blocks ? _mesa_hash_table_search(t->k16_blocks, L.LLVMGetInstructionParent(phi)) : NULL;
+   return ne && ((const struct k16_blk *)ne->data)->boundary;
 }
 
 static int
@@ -3331,8 +3346,10 @@ air_k16_add_node(struct k16_graph *g, const char *name)
       return false;
    const unsigned v = g->n++;
    g->nsucc[v] = 0;
-   g->phi[v] = g->sw[v] = g->split[v] = false;
+   g->phi[v] = g->sw[v] = g->split[v] = g->boundary[v] = false;
    g->carry[v] = 0;
+   g->clone_of[v] = (int)v;
+   g->order[v] = v;
    snprintf(g->name[v], sizeof g->name[v], "%s", name);
    return true;
 }
@@ -3418,6 +3435,215 @@ air_k16_pidom(const struct k16_graph *g, int *pidom)
    }
 }
 
+/* the natural loops of g: one per header (a target of an edge from a block it dominates), its latch, its body (the
+ * header and every block reaching the latch without passing it), its size; false for a header of two latches */
+static bool
+air_k16_loops(const struct k16_graph *g, const k16_set *dom, unsigned *pnl, unsigned *lh, int *llatch, k16_set *lbody,
+              unsigned *lsize, bool *latch_of_any)
+{
+   unsigned nl = 0;
+   for (unsigned v = 0; v < g->n; v++)
+      latch_of_any[v] = false;
+   for (unsigned v = 0; v < g->n; v++) {
+      int latch = -1;
+      unsigned latches = 0;
+      for (unsigned u = 0; u < g->n; u++)
+         for (unsigned k = 0; k < g->nsucc[u]; k++)
+            if ((unsigned)g->succ[u][k] == v && air_k16_dominates(dom, v, u)) {
+               latch = (int)u;
+               latches++;
+               latch_of_any[u] = true;
+            }
+      if (!latches)
+         continue;
+      if (latches > 1 || nl == K16_MAX_BLOCKS)
+         return false;
+      memset(lbody[nl], 0, sizeof(k16_set));
+      unsigned stack[K16_MAX_NODES], top = 0;
+      K16_ADD(lbody[nl], v);
+      if ((unsigned)latch != v) {
+         K16_ADD(lbody[nl], (unsigned)latch);
+         stack[top++] = (unsigned)latch;
+      }
+      while (top) {
+         const unsigned b = stack[--top];
+         for (unsigned q = 0; q < g->n; q++)
+            for (unsigned k = 0; k < g->nsucc[q]; k++)
+               if ((unsigned)g->succ[q][k] == b && !K16_HAS(lbody[nl], q)) {
+                  K16_ADD(lbody[nl], q);
+                  stack[top++] = q;
+               }
+      }
+      lh[nl] = v;
+      llatch[nl] = latch;
+      lsize[nl] = 0;
+      for (unsigned w = 0; w < K16_W; w++)
+         lsize[nl] += (unsigned)__builtin_popcountll(lbody[nl][w]);
+      nl++;
+   }
+   *pnl = nl;
+   return true;
+}
+
+/* Part 8 (round 17): structured_plan's privatize_shared_continuations_for_ladder, its deep-shared half
+ * (clone_crossarm privatize_deep_shared_continuations, find_deep_shared_continuations, privatize_dominated_region):
+ * a selection header (a conditional branch, no loop header) that does not dominate its post-dominator, a block it
+ * dominates branching to a block c it does not dominate, other than that post-dominator, from which the post-dominator
+ * is reached: c's region (the blocks c dominates reached from it) is cloned for the header's side (the header's
+ * dominated predecessors of c branch to the clone; c keeps its other predecessors), the blocks the region branches out
+ * to (at most 4) take the clones as predecessors; headers by depth (deepest first, then block order), pairs in block and
+ * successor order, the first that clones, again until none (64 rounds). The clone's region holds no loop header or
+ * switch here. -1 when not ported (t->k16_why), else the clones made */
+static int
+air_k16_privatize(struct air_tr *t, struct k16_graph *g)
+{
+   int made = 0;
+   for (unsigned round = 0; round < 64; round++) {
+      k16_set dom[K16_MAX_NODES];
+      int pidom[K16_MAX_NODES];
+      air_k16_dom(g, dom);
+      air_k16_pidom(g, pidom);
+      bool header_of_loop[K16_MAX_NODES] = { false };
+      for (unsigned u = 0; u < g->n; u++)
+         for (unsigned k = 0; k < g->nsucc[u]; k++)
+            if (air_k16_dominates(dom, (unsigned)g->succ[u][k], u))
+               header_of_loop[g->succ[u][k]] = true;
+      /* the headers in block order, stably by depth (deepest first) */
+      unsigned hs[K16_MAX_NODES], nh = 0, depth[K16_MAX_NODES];
+      for (unsigned v = 0; v < g->n; v++) {
+         depth[v] = 0;
+         for (unsigned w = 0; w < K16_W; w++)
+            depth[v] += (unsigned)__builtin_popcountll(dom[v][w]);
+      }
+      for (unsigned o = 0; o < g->n; o++) {
+         const unsigned b = g->order[o];
+         if (header_of_loop[b] || g->sw[b] || g->nsucc[b] != 2 || pidom[b] < 0)
+            continue;
+         unsigned at = nh++;
+         while (at && depth[hs[at - 1]] < depth[b]) {
+            hs[at] = hs[at - 1];
+            at--;
+         }
+         hs[at] = b;
+      }
+      bool cloned = false;
+      for (unsigned hi = 0; hi < nh && !cloned; hi++) {
+         const unsigned h = hs[hi], nat = (unsigned)pidom[h];
+         if (air_k16_dominates(dom, h, nat))
+            continue;
+         /* the blocks that reach the post-dominator */
+         bool reaches[K16_MAX_NODES] = { false };
+         unsigned stack[K16_MAX_NODES * K16_MAX_SUCC + 1], top = 0;
+         stack[top++] = nat;
+         while (top) {
+            const unsigned b = stack[--top];
+            if (reaches[b])
+               continue;
+            reaches[b] = true;
+            for (unsigned q = 0; q < g->n; q++)
+               for (unsigned k = 0; k < g->nsucc[q]; k++)
+                  if ((unsigned)g->succ[q][k] == b && !reaches[q])
+                     stack[top++] = q;
+         }
+         for (unsigned o = 0; o < g->n && !cloned; o++) {
+            const unsigned b = g->order[o];
+            if (!air_k16_dominates(dom, h, b))
+               continue;
+            for (unsigned k = 0; k < g->nsucc[b] && !cloned; k++) {
+               const unsigned c = (unsigned)g->succ[b][k];
+               if (c == nat || air_k16_dominates(dom, h, c) || !reaches[c])
+                  continue;
+               /* privatize_dominated_region(h, c): its region and boundary */
+               bool region[K16_MAX_NODES] = { false }, bnd[K16_MAX_NODES] = { false };
+               unsigned nreg = 0, nbnd = 0;
+               top = 0;
+               stack[top++] = c;
+               while (top) {
+                  const unsigned r = stack[--top];
+                  if (region[r])
+                     continue;
+                  region[r] = true;
+                  nreg++;
+                  for (unsigned j = 0; j < g->nsucc[r]; j++) {
+                     const unsigned x = (unsigned)g->succ[r][j];
+                     if (air_k16_dominates(dom, c, x)) {
+                        if (!region[x])
+                           stack[top++] = x;
+                     } else if (!bnd[x]) {
+                        bnd[x] = true;
+                        nbnd++;
+                     }
+                  }
+               }
+               if (!nbnd || nbnd > 4 || nreg > (nbnd == 1 ? 1152u : 96u))
+                  continue;   /* None: the next pair */
+               bool pred_in_region = false, redirect[K16_MAX_NODES] = { false }, any_redirect = false, keeps = false;
+               for (unsigned q = 0; q < g->n; q++)
+                  for (unsigned j = 0; j < g->nsucc[q]; j++)
+                     if ((unsigned)g->succ[q][j] == c) {
+                        pred_in_region |= region[q];
+                        if (air_k16_dominates(dom, h, q))
+                           redirect[q] = any_redirect = true;
+                        else
+                           keeps = true;
+                     }
+               if (pred_in_region || !any_redirect || !keeps)
+                  continue;
+               for (unsigned r = 0; r < g->n; r++)
+                  if (region[r] && (header_of_loop[r] || g->sw[r] || g->split[r]))
+                  {
+                     t->k16_why = "a shared continuation whose region holds a loop or a switch (privatize_dominated_region)";
+                     return -1;
+                  }
+               if (g->n + nreg > K16_MAX_NODES) {
+                  t->k16_why = "more than 192 blocks with the clones";
+                  return -1;
+               }
+               /* the clones, in block order, at the end */
+               int clone[K16_MAX_NODES];
+               for (unsigned r = 0; r < g->n; r++)
+                  clone[r] = -1;
+               const unsigned n0 = g->n;
+               for (unsigned oo = 0; oo < n0; oo++) {
+                  const unsigned r = g->order[oo];
+                  if (!region[r])
+                     continue;
+                  char name[40];
+                  snprintf(name, sizeof name, "%%xa%u_%s", 4000000u + (unsigned)made, g->name[r] + 1);
+                  air_k16_add_node(g, name);
+                  const unsigned cn = g->n - 1;
+                  clone[r] = (int)cn;
+                  g->phi[cn] = g->phi[r];
+                  g->clone_of[cn] = g->clone_of[r];
+               }
+               for (unsigned r = 0; r < n0; r++) {
+                  if (clone[r] < 0)
+                     continue;
+                  const unsigned cn = (unsigned)clone[r];
+                  g->nsucc[cn] = g->nsucc[r];
+                  for (unsigned j = 0; j < g->nsucc[r]; j++) {
+                     const unsigned x = (unsigned)g->succ[r][j];
+                     g->succ[cn][j] = region[x] ? clone[x] : (int)x;
+                  }
+               }
+               for (unsigned q = 0; q < n0; q++)
+                  for (unsigned j = 0; redirect[q] && j < g->nsucc[q]; j++)
+                     if ((unsigned)g->succ[q][j] == c)
+                        g->succ[q][j] = clone[c];
+               for (unsigned x = 0; x < n0; x++)
+                  if (bnd[x])
+                     g->boundary[x] = true;
+               made++;
+               cloned = true;
+            }
+         }
+      }
+      if (!cloned)
+         break;
+   }
+   return made;
+}
+
 /* The graph of fn's CFG as the planner reads it (above). Part 5, read in the translator:
  * - emit_function lowers the switches with lower_unstructured_switches when any switch's default is its inferred merge
  *   (switch_default_is_inferred_merge; construct_tree_enabled on the first emission), and keeps every switch otherwise.
@@ -3494,7 +3720,7 @@ air_k16_graph(struct air_tr *t, LLVMValueRef fn, struct k16_graph *g)
          if (!c || L.LLVMIsAConstantInt(c) || L.LLVMIsAUndefValue(c) || L.LLVMGetTypeKind(L.LLVMTypeOf(c)) != TY_INTEGER)
             K16_NO("a switch on a constant");
          if (ns < 2 || ns > K16_MAX_CASES + 1)
-            K16_NO("a switch of no case or of more than 8");
+            K16_NO("a switch of no case or of more than 16");
          for (unsigned k = 1; k < ns; k++)
             if (!L.LLVMIsAConstantInt(L.LLVMGetOperand(term, 2 * k)))
                K16_NO("a switch case that is not a constant");
@@ -3523,7 +3749,7 @@ air_k16_graph(struct air_tr *t, LLVMValueRef fn, struct k16_graph *g)
          unsigned sorted[K16_MAX_SUCC + 1];
          const unsigned nt = air_k16_switch_targets(g, i, sorted);
          if (nt < 2 || nt > K16_MAX_SUCC)
-            K16_NO("a switch of one target or of more than 8");
+            K16_NO("a switch of one target or of more than 16");
          for (unsigned k = 0; k < nt; k++)
             g->succ[i][k] = (int)sorted[k];
          g->nsucc[i] = nt;
@@ -3560,10 +3786,13 @@ air_k16_graph(struct air_tr *t, LLVMValueRef fn, struct k16_graph *g)
    bool ladder[K16_MAX_BLOCKS] = { false };
    for (unsigned s = 0; lower && s < n; s++)
       ladder[s] = g->sw[s] && (smerge[s] < 0 || smerge[s] == g->sw_default[s] || air_k16_case_order_ladder(g, s, smerge[s]));
-   unsigned ladders = 0;
+   unsigned ladders = 0, rung_first[K16_MAX_BLOCKS], rung_end[K16_MAX_BLOCKS];
+   for (unsigned s = 0; s < n; s++)
+      rung_first[s] = rung_end[s] = 0;
    for (unsigned s = 0; lower && s < n; s++) {
       if (!ladder[s])
          continue;
+      rung_first[s] = g->n;
       /* the ladder: rung 0 is the switch block, rung k SWITCH_BLOCK_PREFIX<i>_<k> (a middle one's false edge through
        * <i>_<k>_merge), the last one's false edge the default */
       const unsigned nc = g->sw_ncases[s], i = ladders++;
@@ -3600,6 +3829,16 @@ air_k16_graph(struct air_tr *t, LLVMValueRef fn, struct k16_graph *g)
          }
       }
       g->sw[s] = false;
+      rung_end[s] = g->n;
+   }
+   /* the block order: a ladder's blocks right after its switch block (lower_switches pushes them there) */
+   {
+      unsigned at = 0;
+      for (unsigned s = 0; s < n; s++) {
+         g->order[at++] = s;
+         for (unsigned r = rung_first[s]; r < rung_end[s]; r++)
+            g->order[at++] = r;
+      }
    }
    if (g->n > K16_MAX_BLOCKS)
       K16_NO("more than 128 blocks");
@@ -3621,43 +3860,8 @@ air_k16_graph(struct air_tr *t, LLVMValueRef fn, struct k16_graph *g)
    int llatch[K16_MAX_BLOCKS];
    k16_set lbody[K16_MAX_BLOCKS];
    bool latch_of_any[K16_MAX_NODES] = { false };
-   for (unsigned v = 0; v < g->n; v++) {
-      int latch = -1;
-      unsigned latches = 0;
-      for (unsigned u = 0; u < g->n; u++)
-         for (unsigned k = 0; k < g->nsucc[u]; k++)
-            if ((unsigned)g->succ[u][k] == v && air_k16_dominates(dom, v, u)) {
-               latch = (int)u;
-               latches++;
-               latch_of_any[u] = true;
-            }
-      if (!latches)
-         continue;
-      if (latches > 1)
-         K16_NO("a loop with two latches");
-      memset(lbody[nl], 0, sizeof(k16_set));
-      unsigned stack[K16_MAX_NODES], top = 0;
-      K16_ADD(lbody[nl], v);
-      if ((unsigned)latch != v) {
-         K16_ADD(lbody[nl], (unsigned)latch);
-         stack[top++] = (unsigned)latch;
-      }
-      while (top) {
-         const unsigned b = stack[--top];
-         for (unsigned q = 0; q < g->n; q++)
-            for (unsigned k = 0; k < g->nsucc[q]; k++)
-               if ((unsigned)g->succ[q][k] == b && !K16_HAS(lbody[nl], q)) {
-                  K16_ADD(lbody[nl], q);
-                  stack[top++] = q;
-               }
-      }
-      lh[nl] = v;
-      llatch[nl] = latch;
-      lsize[nl] = 0;
-      for (unsigned w = 0; w < K16_W; w++)
-         lsize[nl] += (unsigned)__builtin_popcountll(lbody[nl][w]);
-      nl++;
-   }
+   if (!air_k16_loops(g, dom, &nl, lh, llatch, lbody, lsize, latch_of_any))
+      K16_NO("a loop with two latches");
    /* round 17, part 7: a loop entered from a conditional branch (its header an arm of a selection, a loop's guard).
     * requires_loop_exit_sibling_dispatch (construct_tree.rs, on the plan's blocks): a conditional branch one of whose
     * arms is in a loop the branch and the other arm are not in, the branch's post-dominator not that other arm, and an
@@ -3693,6 +3897,19 @@ air_k16_graph(struct air_tr *t, LLVMValueRef fn, struct k16_graph *g)
                   }
             }
          }
+      }
+   }
+   /* part 8: structured_plan privatizes the deep shared continuations first (the switch-case half,
+    * privatize_switch_case_continuations, finds none in the class the analysis below admits: a case's region leaves only
+    * to the switch's merge) */
+   {
+      const int made = air_k16_privatize(t, g);
+      if (made < 0)
+         return 0;
+      if (made) {
+         air_k16_dom(g, dom);
+         if (!air_k16_loops(g, dom, &nl, lh, llatch, lbody, lsize, latch_of_any))
+            K16_NO("a loop with two latches");
       }
    }
    /* a kept switch outside every loop */
@@ -4105,6 +4322,10 @@ air_k16_cfg(struct air_tr *t, LLVMValueRef fn)
       const unsigned v = (unsigned)(uintptr_t)he->data - 1;
       struct k16_blk *kb = rzalloc(t->mem, struct k16_blk);
       kb->carry = g->carry[v];
+      for (unsigned c = 0; c < n; c++)
+         if (g->clone_of[c] == (int)v)
+            kb->carry = MAX2(kb->carry, g->carry[c]);
+      kb->boundary = g->boundary[v];
       kb->header = self[v] || dw_latch[v] >= 0;
       _mesa_hash_table_insert(t->k16_blocks, he->key, kb);
    }

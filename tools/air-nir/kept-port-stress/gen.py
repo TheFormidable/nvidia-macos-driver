@@ -1,7 +1,7 @@
 # NullMoth NVIDIA driver for macOS
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #
-# kept-port-stress/gen.py (round 16; round 17 added part 5's switches and splits, part 6's helpers with branches): CFG stress variants for the kept-buffer port, each a fragment reading buffers at indices of loop counters,
+# kept-port-stress/gen.py (round 16; round 17 added part 5's switches and splits, part 6's helpers with branches, part 8's shared arms): CFG stress variants for the kept-buffer port, each a fragment reading buffers at indices of loop counters,
 # [[position]] or loaded values, in loops, ifs, nests, breaks, continues and switches; compiled by run.sh and compared
 # with the translator by airsweep (KSELF: the road's decision against the translator's lowered module)
 import itertools, os
@@ -104,3 +104,10 @@ part6 = {
 for name, (hbody, body) in part6.items():
     open('src/s_%s.metal' % name, 'w').write(HH % (hbody, 's_' + name, body))
 print(len(part6))
+part8 = {
+ 'shared_arm': '   if (in.uv.x > 0.0f && d[uint(in.pos.y) & 7u] > 0.5f) {\n      acc = w[7];\n' + U + '      for (int i = 0; i < 3; i++) acc = acc * 0.5f + w[i];\n   } else acc = w[6] * 0.25f;',
+ 'shared_arm3': '   if (in.uv.x > 0.0f && d[uint(in.pos.y) & 7u] > 0.5f && d[uint(in.pos.x) & 7u] > 0.25f) acc = w[1] + w[2];\n   else acc = w[3];\n' + U + '   for (int i = 0; i < 2; i++) acc += w[i + 4];',
+}
+for name, body in part8.items():
+    open('src/s_%s.metal' % name, 'w').write(H % ('s_' + name, body))
+print(len(part8))

@@ -1661,6 +1661,46 @@ rk17c_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k17e (round 17): a selection arm two tests share, whose buffer part 8 of the port decides ------------------- */
+
+static float rk17e_w[8][4], rk17e_d[8];
+
+static void
+rk17e_setup(struct rrun *r)
+{
+   setup_quad(r);
+   for (unsigned i = 0; i < 8; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk17e_w[i][c] = (float)(int)(rnd() % 64) / 64.0f;
+   for (unsigned i = 0; i < 8; i++)
+      rk17e_d[i] = (i * 5u + 3u) % 3u ? 0.75f : 0.25f;
+   r->fbuf[0] = rbuf(rk17e_w, sizeof rk17e_w);
+   r->fbuf[1] = rbuf(rk17e_d, sizeof rk17e_d);
+}
+
+static bool
+rk17e_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         /* the varying is the vertex's NDC position; the device buffer is read at the pixel's row (uint(position.y)) */
+         const float x = px_u(px) * 2 - 1, y = px_v(py) * 2 - 1, uv[4] = { x, y, 0.0f, 1.0f };
+         float v[4];
+         for (unsigned c = 0; c < 4; c++) {
+            if (x > 0.0f && rk17e_d[py & 7u] > 0.5f) {
+               v[c] = rk17e_w[7][c];
+               for (unsigned i = 0; i < 3; i++)
+                  v[c] = v[c] * 0.5f + rk17e_w[i][c];
+            } else {
+               v[c] = rk17e_w[6][c] * 0.25f + uv[c];
+            }
+         }
+         if (!rwant(r, 0, px, py, v, 4, 1e-5f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_texlocal (round 15): a texture handle stored into a local structure nothing reads it back from ------------------ */
 
 static const float rtl_k[2] = { 0.5f, 0.75f };   /* the array's m[i] = k * (i + 1) */
@@ -2963,6 +3003,11 @@ static const struct rtest rtests[] = {
      "reading a constant buffer at its counter, and in a helper with branches): the translator keeps no descriptor, and "
      "with round 17's part 7 the road says so itself (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL,
      .road = true },
+   { "r_k17e", "r_k17e", "rk17e_vs", "rk17e_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk17e_setup,
+     rk17e_check, "1e-5; `if (a && b) X else Y`, Y shared by both tests (the second reads a device buffer at the pixel's "
+     "row): the translator clones Y for the inner test (privatize_deep_shared_continuations) and keeps no descriptor of "
+     "the constant buffer X reads at a self loop's counter, and with round 17's part 8 the road says so itself (no SPIR-V "
+     "made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
    { "r_texlocal", "r_texlocal", "rtl_vs", "rtl_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rtl_setup,
      rtl_check, "1e-6; a texture handle stored into a local structure (as RenderBox's RB::Layer) that nothing reads back, "
      "the texture sampled through its argument (round 15)", false, false, NULL, NULL, .road = true },
