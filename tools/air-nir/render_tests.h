@@ -1800,6 +1800,47 @@ rk18c_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k18d (round 18): a buffer a helper with branches reads at loaded indices, kept, part 2 of the port --------- */
+
+static float rk18d_s[8][4], rk18d_w[2][4];
+static const uint32_t rk18d_ix[2] = { 3, 14 };   /* & 7: 3 and 6 */
+
+static void
+rk18d_setup(struct rrun *r)
+{
+   setup_quad(r);
+   for (unsigned i = 0; i < 8; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk18d_s[i][c] = (float)(int)(rnd() % 64) / 64.0f;
+   for (unsigned i = 0; i < 2; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk18d_w[i][c] = (float)(int)(rnd() % 64) / 64.0f;
+   r->fbuf[0] = rbuf(rk18d_s, sizeof rk18d_s);
+   r->fbuf[1] = rbuf(rk18d_ix, sizeof rk18d_ix);
+   r->fbuf[2] = rbuf(rk18d_w, sizeof rk18d_w);
+}
+
+static bool
+rk18d_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const float x = px_u(px) * 2 - 1, y = px_v(py) * 2 - 1;
+         float v[4];
+         for (unsigned c = 0; c < 4; c++) {
+            float acc = rk18d_w[0][c], h = rk18d_s[rk18d_ix[0] & 7u][c];
+            if (y > 0.0f)
+               acc += rk18d_w[1][c];
+            if (x > 0.25f)
+               h += rk18d_s[rk18d_ix[1] & 7u][c];
+            v[c] = acc + h;
+         }
+         if (!rwant(r, 0, px, py, v, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_texlocal (round 15): a texture handle stored into a local structure nothing reads it back from ------------------ */
 
 static const float rtl_k[2] = { 0.5f, 0.75f };   /* the array's m[i] = k * (i + 1) */
@@ -3122,6 +3163,11 @@ static const struct rtest rtests[] = {
      "the descriptor's pointer (no byte cursor refused, no call spliced), the translator keeps no descriptor, and with "
      "round 18's part 2 the road says so itself (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL,
      .road = true },
+   { "r_k18d", "r_k18d", "rk18d_vs", "rk18d_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk18d_setup,
+     rk18d_check, "1e-6 (exact sums); a device buffer and an index buffer passed, as the entry's arguments themselves, to "
+     "a helper with branches (not inlined by Apple's compiler) that reads the first at indices it loads from the second: "
+     "the translator keeps the first a descriptor and not the others, and with round 18's part 2 the road says so itself "
+     "(no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
    { "r_texlocal", "r_texlocal", "rtl_vs", "rtl_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rtl_setup,
      rtl_check, "1e-6; a texture handle stored into a local structure (as RenderBox's RB::Layer) that nothing reads back, "
      "the texture sampled through its argument (round 15)", false, false, NULL, NULL, .road = true },

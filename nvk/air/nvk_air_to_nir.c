@@ -4846,6 +4846,44 @@ air_dd_before_passes(struct air_tr *t)
     * phi, a select, a call, a store of the pointer itself, a pointer compared or converted: not sure. */
    uint32_t bad = 0, sure = 0, first_var = 0, elem_i8 = 0, elem_words = 0, elem_other = 0, elem_s32 = 0, elem_nots32 = 0;
    LLVMTypeRef elem[32] = { NULL };
+   /* Round 18, part 2: a helper's parameter that every call passes one buffer's argument itself (the entry's, or another
+    * such parameter; no cast, no GEP): the emitter passes the descriptor's pointer (a parameter is never one of its
+    * unmodeled pointers: no byte cursor, air_k16_part1), and inline_all_emitted_helpers splices every helper into the
+    * entry, so the helper's access chains are the buffer's own and the call no use of its pointers: the parameter reads
+    * as the argument (air_pre_direct's), a call passing it to such a parameter as an address */
+   struct hash_table *alias = _mesa_pointer_hash_table_create(t->mem);
+   for (bool changed = true; changed; ) {
+      changed = false;
+      for (LLVMValueRef g = L.LLVMGetFirstFunction(t->module); g; g = L.LLVMGetNextFunction(g)) {
+         if (L.LLVMIsDeclaration(g) || g == f || !air_k18_live_fn(t, g))
+            continue;
+         for (unsigned q = 0; q < L.LLVMCountParams(g); q++) {
+            LLVMValueRef param = L.LLVMGetParam(g, q);
+            if (_mesa_hash_table_search(alias, param) || L.LLVMGetTypeKind(L.LLVMTypeOf(param)) != TY_POINTER)
+               continue;
+            uint32_t m = 0;
+            bool ok = true, any = false;
+            set_foreach(p.insts, e) {
+               LLVMValueRef c = (LLVMValueRef)e->key;
+               if (L.LLVMGetInstructionOpcode(c) != OP_CALL || L.LLVMGetCalledValue(c) != g)
+                  continue;
+               any = true;
+               LLVMValueRef arg = q < L.LLVMGetNumArgOperands(c) ? L.LLVMGetOperand(c, q) : NULL;
+               struct hash_entry *ae = arg ? _mesa_hash_table_search(alias, arg) : NULL;
+               const uint32_t am = !arg || !L.LLVMIsAArgument(arg) ? 0 :
+                                   ae ? (uint32_t)(uintptr_t)ae->data :
+                                   _mesa_hash_table_search(p.params, arg) ? 0 : air_pre_mask(p.ptr, arg) & nbufs;
+               if (!am || (am & (am - 1)) || (m && am != m))
+                  ok = false;
+               m = am;
+            }
+            if (ok && any && m) {
+               _mesa_hash_table_insert(alias, param, (void *)(uintptr_t)m);
+               changed = true;
+            }
+         }
+      }
+   }
    set_foreach(p.insts, e) {
       LLVMValueRef i = (LLVMValueRef)e->key;
       const int op = L.LLVMGetInstructionOpcode(i);
@@ -4853,8 +4891,12 @@ air_dd_before_passes(struct air_tr *t)
          const uint32_t m = air_pre_mask(p.ptr, L.LLVMGetOperand(i, k)) & nbufs;
          if (!m)
             continue;
+         LLVMValueRef callee = op == OP_CALL ? L.LLVMGetCalledValue(i) : NULL;
+         struct hash_entry *pe = callee && L.LLVMIsAFunction(callee) && !L.LLVMIsDeclaration(callee) &&
+                                 (unsigned)k < L.LLVMGetNumArgOperands(i) && (unsigned)k < L.LLVMCountParams(callee) ?
+                                 _mesa_hash_table_search(alias, L.LLVMGetParam(callee, (unsigned)k)) : NULL;
          const bool addr = (k == 0 && (op == OP_GEP || op == OP_BITCAST || op == OP_ADDRSPACECAST || op == OP_LOAD)) ||
-                           (k == 1 && op == OP_STORE);
+                           (k == 1 && op == OP_STORE) || (pe && (uint32_t)(uintptr_t)pe->data == m);
          if (!addr || (m & (m - 1)) || op == OP_STORE || (op == OP_LOAD && !air_type_words(L.LLVMTypeOf(i))))
             bad |= m;
       }
@@ -4894,7 +4936,8 @@ air_dd_before_passes(struct air_tr *t)
    /* the elements the translator surely types as 32-bit words: a byte array (a word array of it) or one type of them */
    const uint32_t words = (elem_i8 ^ elem_words) & ~elem_other & ~(elem_i8 & elem_words);
    hash_table_foreach(p.params, he)
-      bad |= air_pre_mask(p.ptr, (LLVMValueRef)he->key) & nbufs;
+      if (!_mesa_hash_table_search(alias, he->key))
+         bad |= air_pre_mask(p.ptr, (LLVMValueRef)he->key) & nbufs;
    const uint32_t bad_use = bad;   /* the uses alone, without the block's type */
    bad |= nunsure;
    t->pre_sure = sure & words & ~bad;
