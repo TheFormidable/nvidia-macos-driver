@@ -1,7 +1,7 @@
 # NullMoth NVIDIA driver for macOS
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #
-# kept-port-stress/gen.py (round 16): CFG stress variants for the kept-buffer port, each a fragment reading buffers at indices of loop counters,
+# kept-port-stress/gen.py (round 16; round 17 added part 5's switches and splits): CFG stress variants for the kept-buffer port, each a fragment reading buffers at indices of loop counters,
 # [[position]] or loaded values, in loops, ifs, nests, breaks, continues and switches; compiled by run.sh and compared
 # with the translator by airsweep (KSELF: the road's decision against the translator's lowered module)
 import itertools, os
@@ -68,3 +68,17 @@ more = {
 for name, body in more.items():
     open('src/s_%s.metal' % name, 'w').write(H % ('s_' + name, body))
 print(len(more))
+
+U3 = U
+part5 = {
+ 'sw_ladder': '   int q = int(in.uv.x * 2.0f + 2.0f);\n   switch (q) { case 1: acc += w[1]; break; case 2: acc = w[3];\n' + U3 + '      for (int i = 0; i < 3; i++) acc += w[i]; break; case 3: acc = w[4];\n' + U3 + '      for (int i = 0; i < 2; i++) acc += w[i + 4];\n' + U3 + '      for (int j = 0; j < 2; j++) acc *= w[j].x; break; }',
+ 'sw_kept': '   int q = int(in.uv.x * 2.0f + 2.0f); int k;\n   switch (q) { case 1: k = 4; break; case 2: k = 6; break; default: k = 0; break; }\n' + U3 + '   for (int i = 0; i < 2; i++) acc += w[i + k];',
+ 'sw_both': '   int q = int(in.uv.x * 2.0f + 2.0f); int k;\n   switch (q) { case 1: k = 4; break; case 2: k = 6; break; default: k = 0; break; }\n   switch (q) { case 1: acc = w[k]; break; case 2: acc = w[1];\n' + U3 + '      for (int i = 0; i < 2; i++) acc += w[i + k]; break; }',
+ 'loop_in_if_phi': '   float2 t = 0;\n   if (in.uv.y > 0) { t = float2(w[7].x, 0);\n' + U3 + '      for (int i = 0; i < 4; i++) t += w[i].xy; }\n   acc = float4(t, 0, 1);',
+ 'loop_in_if_data': '   float2 t = 0;\n   if (in.uv.y > 0) { t = float2(w[7].x, 0);\n' + U3 + '      for (int i = 0; i < 4; i++) t.x += d[ix[i] & 7]; }\n   acc = float4(t, 0, 1);',
+ 'selfloop_into_selfloop': '   acc = w[7];\n' + U3 + '   for (int i = 0; i < 3; i++) acc += w[i];\n' + U3 + '   for (int j = 0; j < 3; j++) acc = acc * 0.5f + w[j + 3];',
+ 'sw_in_loop': U3 + '   for (int i = 0; i < 4; i++) { switch (i & 1) { case 0: acc += w[i]; break; default: acc -= w[i]; break; } }',
+}
+for name, body in part5.items():
+    open('src/s_%s.metal' % name, 'w').write(H % ('s_' + name, body))
+print(len(part5))

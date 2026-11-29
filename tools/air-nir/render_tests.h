@@ -1527,6 +1527,64 @@ rk16d_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k17 (round 17): switches, splits and a kept constant buffer whose kept set part 5 of the port decides ------- */
+
+#define RK17_D 20u      /* the kept buffer's floats: indices 10 to 15 read it past its end */
+static float rk17_w[8][4], rk17_d[RK17_D];
+static int32_t rk17_ix[24];
+
+static void
+rk17_setup(struct rrun *r)
+{
+   setup_quad(r);
+   for (unsigned i = 0; i < 8; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk17_w[i][c] = (float)(int)(rnd() % 64) / 64.0f;   /* multiples of 1/64: every sum below is exact in float */
+   for (unsigned i = 0; i < RK17_D; i++)
+      rk17_d[i] = (float)(int)(rnd() % 64) / 64.0f + 1.0f;
+   for (unsigned i = 0; i < 24; i++)
+      rk17_ix[i] = (int32_t)(rnd() % 16u);
+   rk17_ix[3] = 15;   /* past the end in every case that reads it */
+   rk17_ix[7] = 9;    /* the last pair */
+   r->fbuf[0] = rbuf(rk17_w, sizeof rk17_w);
+   r->fbuf[1] = rbuf(rk17_ix, sizeof rk17_ix);
+   r->fbuf[2] = rbuf(rk17_d, sizeof rk17_d);
+}
+
+static bool
+rk17_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         /* the varying is the vertex's NDC position: at the pixel's centre q = px / 16, y > -0.5 for py < 48 */
+         const int q = (int)(px / 16);
+         const int k = q == 1 ? 4 : q == 2 ? 16 : q == 3 ? 20 : 0;
+         float acc[4] = { 0, 0, 0, 0 };
+         for (unsigned c = 0; c < 4; c++) {
+            if (q == 1)
+               acc[c] = rk17_w[1][c];
+            else if (q == 2)
+               acc[c] = rk17_w[7][c] * 0.25f + rk17_w[2][c] + rk17_w[3][c] + rk17_w[4][c];
+            else if (q == 3) {
+               acc[c] = rk17_w[7][c] + rk17_w[5][c] + rk17_w[6][c];
+               for (unsigned j = 0; j < 3; j++)
+                  acc[c] = acc[c] * 0.5f + rk17_w[j][c];
+            }
+         }
+         float t[2] = { py < 48 ? rk17_w[7][2] : 0.0f, 0 };
+         if (py < 48)
+            for (int i = 0; i < 4; i++) {
+               const unsigned at = (unsigned)rk17_ix[i + k];
+               t[0] += at * 2 < RK17_D ? rk17_d[at * 2] : 0.0f;       /* past the end: 0 on both roads */
+               t[1] += at * 2 + 1 < RK17_D ? rk17_d[at * 2 + 1] : 0.0f;
+            }
+         const float want[4] = { acc[0] + t[0], acc[1] + t[1], acc[2] + (float)k, acc[3] + 1.0f };
+         if (!rwant(r, 0, px, py, want, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_texlocal (round 15): a texture handle stored into a local structure nothing reads it back from ------------------ */
 
 static const float rtl_k[2] = { 0.5f, 0.75f };   /* the array's m[i] = k * (i + 1) */
@@ -2814,6 +2872,11 @@ static const struct rtest rtests[] = {
      "merging at its latch, after three nested ifs merging at one block (SceneKit's 17-block shape): the translator keeps "
      "no descriptor, and with round 16's part 4 the road says so itself (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", false,
      false, NULL, NULL, .road = true },
+   { "r_k17", "r_k17", "rk17_vs", "rk17_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk17_setup,
+     rk17_check, "1e-6 (exact sums); SceneKit's 37-block shape: a kept switch, a switch lowered to a ladder whose cases "
+     "hold self loops (one exiting into another), a self loop in an if exiting into its merge's phi, reading an index "
+     "buffer (not kept) and a constant float buffer at twice the index read (kept, read past its end: 0): with round 17's "
+     "part 5 the road says so itself (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
    { "r_texlocal", "r_texlocal", "rtl_vs", "rtl_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rtl_setup,
      rtl_check, "1e-6; a texture handle stored into a local structure (as RenderBox's RB::Layer) that nothing reads back, "
      "the texture sampled through its argument (round 15)", false, false, NULL, NULL, .road = true },
