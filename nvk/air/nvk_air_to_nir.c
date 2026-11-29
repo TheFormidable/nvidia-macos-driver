@@ -156,6 +156,7 @@ enum {
    X(LLVMValueRef, LLVMIsAConstantDataVector, (LLVMValueRef))                                                    \
    X(LLVMValueRef, LLVMIsAInstruction, (LLVMValueRef))                                                           \
    X(LLVMValueRef, LLVMIsAArgument, (LLVMValueRef))                                                              \
+   X(char *, LLVMPrintValueToString, (LLVMValueRef))                                                             \
    X(int, LLVMGetICmpSameSign, (LLVMValueRef))                                                                   \
    X(int, LLVMCanValueUseFastMathFlags, (LLVMValueRef))                                                          \
    X(unsigned, LLVMGetFastMathFlags, (LLVMValueRef))                                                             \
@@ -389,6 +390,14 @@ struct air_heap_var {
 
 struct air_tx;
 struct air_k18;
+/* round 18: a use of an air.is_function_constant_defined call air_fc_specialize replaced with its value */
+struct air_k18_def {
+   LLVMValueRef user;
+   unsigned op;
+   bool given;          /* the request gives the constant: the translator's text has `icmp eq i32 0, 0` there */
+   LLVMValueRef fn;
+   unsigned ord;        /* the call's place among its function's instructions */
+};
 
 struct air_tr {
    void *mem;
@@ -439,6 +448,8 @@ struct air_tr {
    const char *k16_why;         /* ... or why the port did not decide them */
    const char *k18_why;         /* round 18: why air_k18_build gave no view */
    const char *k18_arg;         /* ... the first argument the port does not cover */
+   struct util_dynarray *k18_defs; /* ... the uses of the air.is_function_constant_defined calls (struct air_k18_def) */
+   struct set *k18_defs_fn;     /* ... the functions where a given constant's call was */
    struct air_k18 *k18;         /* round 18: the module as the translator folds its function constants (air_k18_view) */
    struct k16_graph *k16_graph; /* round 17: the entry's CFG as the planner reads it (air_k16_graph) */
    struct hash_table *k16_blocks; /* ... every planned function's source blocks -> struct k16_blk */
@@ -2743,7 +2754,9 @@ static bool air_k18_on_literal(const struct air_tr *t, LLVMValueRef term);
 static LLVMValueRef air_k18_value(const struct air_tr *t, LLVMValueRef v, bool *literal);
 static bool air_k18_one_block(const struct air_tr *t, LLVMValueRef fn);
 static int air_k18_gate(struct air_tr *t, LLVMValueRef node);
+static const struct air_k18_def *air_k18_defuse(const struct air_tr *t, LLVMValueRef user, unsigned op);
 static void air_k18_add_zero(struct air_tr *t, LLVMValueRef param);
+static bool air_k18_alias_masks(struct air_tr *t, struct hash_table *ptr);
 
 /* ---- round 9: the buffers to ask the translator about, on the module as the request gives it ------------------------ */
 
@@ -3088,6 +3101,14 @@ static bool
 air_k16_chain(struct air_k16 *k, LLVMValueRef gep, struct set *seen, unsigned *ids, unsigned depth)
 {
    for (LLVMValueRef v = gep; v && depth < 32; depth++) {
+      bool literal;
+      LLVMValueRef folded = air_k18_value(k->p->t, v, &literal);
+      if (!folded)
+         return false;
+      if (folded != v) {
+         v = folded;   /* round 18: a pointer select the fold folded to an argument */
+         continue;
+      }
       if (_mesa_set_search(k->p->insts, v)) {
          const int op = L.LLVMGetInstructionOpcode(v);
          if (op == OP_BITCAST || op == OP_ADDRSPACECAST) {
@@ -3793,7 +3814,11 @@ air_k16_graph(struct air_tr *t, LLVMValueRef fn, struct k16_graph *g)
          bool lit = false;
          if (c)
             air_k18_value(t, c, &lit);   /* round 18: a literal of the folds left (prune_literal_branch_dead_blocks) */
-         if (!c || L.LLVMIsAConstantInt(c) || L.LLVMIsAUndefValue(c) || lit)
+         /* round 18: a constant air_fc_specialize put where a call of air.is_function_constant_defined of a constant
+          * the request does not give was: the translator's text keeps the call, a value */
+         const struct air_k18_def *dd = air_k18_defuse(t, term, 0);
+         const bool call = dd && !dd->given;
+         if (!c || (L.LLVMIsAConstantInt(c) && !call) || L.LLVMIsAUndefValue(c) || lit)
             K16_NO("a branch on a constant");
       }
       for (unsigned k = 0; k < ns; k++) {
@@ -4828,6 +4853,8 @@ air_dd_before_passes(struct air_tr *t)
             break;
          }
       }
+      /* round 18: a pointer select the fold folded to one of the entry's arguments is that argument */
+      changed |= air_k18_alias_masks(t, p.ptr);
    }
    set_foreach(p.insts, e) {
       LLVMValueRef gep = (LLVMValueRef)e->key;
@@ -9702,6 +9729,31 @@ air_fc_specialize(struct air_tr *t, LLVMContextRef ctx)
             unsupported(t, "air.is_function_constant_defined of something that is not a function constant");
          const bool given = air_fc_given(t, index, &size) != NULL;
          t->rf_init_inexact |= given;
+         /* round 18: where the call's uses were, for the function-constant view (air_k18_build): the translator's
+          * specialization makes a given constant's call `icmp eq i32 0, 0` and leaves another's a call */
+         {
+            LLVMBasicBlockRef cb = L.LLVMGetInstructionParent(*pc);
+            LLVMValueRef cf = L.LLVMGetBasicBlockParent(cb);
+            unsigned ord = 0;
+            for (LLVMBasicBlockRef b = L.LLVMGetFirstBasicBlock(cf); b; b = L.LLVMGetNextBasicBlock(b))
+               for (LLVMValueRef ins = L.LLVMGetFirstInstruction(b); ins && ins != *pc; ins = L.LLVMGetNextInstruction(ins))
+                  ord++;
+            if (!t->k18_defs) {
+               t->k18_defs = rzalloc(t->mem, struct util_dynarray);
+               util_dynarray_init(t->k18_defs, t->mem);
+            }
+            for (LLVMUseRef u = L.LLVMGetFirstUse(*pc); u; u = L.LLVMGetNextUse(u)) {
+               LLVMValueRef user = L.LLVMGetUser(u);
+               for (int op = 0; op < L.LLVMGetNumOperands(user); op++)
+                  if (L.LLVMGetOperand(user, op) == *pc) {
+                     struct air_k18_def d = { user, (unsigned)op, given, cf, ord };
+                     util_dynarray_append(t->k18_defs, d);
+                  }
+            }
+            t->k18_defs_fn = t->k18_defs_fn ? t->k18_defs_fn : _mesa_pointer_set_create(t->mem);
+            if (given)
+               _mesa_set_add(t->k18_defs_fn, cf);   /* a function whose fold substitutes the icmp */
+         }
          L.LLVMReplaceAllUsesWith(*pc, L.LLVMConstInt(L.LLVMInt1TypeInContext(ctx), given, 0));
          L.LLVMInstructionEraseFromParent(*pc);
       }
@@ -10946,7 +10998,8 @@ air_tx_gate(struct air_tr *t, const char *global)
  * operand, a substitution chain, a folded pointer, a non-integer load folded, a structure fold_static_init_struct_fields
  * would fold) leaves the module not ported. */
 
-enum air_k18_kind { K18_OTHER, K18_BOOL, K18_INT, K18_SINT, K18_ZERO, K18_UNDEF, K18_VEC, K18_LOCAL, K18_FLOAT, K18_CVEC };
+enum air_k18_kind { K18_OTHER, K18_BOOL, K18_INT, K18_SINT, K18_ZERO, K18_UNDEF, K18_VEC, K18_LOCAL, K18_FLOAT, K18_CVEC,
+                     K18_DEFINED /* an air.is_function_constant_defined value the module no longer has */ };
 
 /* a TypedValue as the fold reads or makes it: LlValue::Bool, Int (unsigned), SignedInt (a literal of the text, LLVM
  * printing an integer signed), Zero, Undef, Vector (of Int lanes, a folded load's), Local (a value of the function),
@@ -10968,6 +11021,7 @@ struct air_k18 {
    struct set *gone;             /* functions prune_unreachable_function_bodies drops */
    struct set *zero;             /* the entry's parameters of disabled value arguments (ParamBinding::ZeroValue) */
    struct hash_table *pre;       /* a load fold_static_init_struct_fields folds -> its literal (struct air_k18_val) */
+   LLVMValueRef entry;           /* the request's entry */
    unsigned nsub, ndead, ngone;
 };
 
@@ -11912,8 +11966,11 @@ air_k18_sfold(struct air_tx *x, struct hash_table **folds_out)
       }
       i++;
    }
-   if (binit != 1)
+   if (binit != 1) {
+      if (getenv("NVMTL_AIR_NIR_DEBUG"))
+         fprintf(stderr, "air-nir: structure fold: %u static initializers, none folded\n", binit);
       return true;   /* None: the text as it is */
+   }
    /* parse_static_global_initializers over the specialized lines */
    struct hash_table *globals = _mesa_hash_table_create(mem, _mesa_hash_string, _mesa_key_string_equal);
    for (unsigned i = 0; i < nlines; i++) {
@@ -11937,8 +11994,11 @@ air_k18_sfold(struct air_tx *x, struct hash_table **folds_out)
    for (unsigned b = 0; b < nb; b++)
       if (bodies[b].init)
          initb = b;
-   if (!air_sf_run(&f, lines, bodies[initb].lo, bodies[initb].hi, globals))
+   if (!air_sf_run(&f, lines, bodies[initb].lo, bodies[initb].hi, globals)) {
+      if (getenv("NVMTL_AIR_NIR_DEBUG"))
+         fprintf(stderr, "air-nir: structure fold: the static initializer does not run exactly, none folded\n");
       return true;   /* `?`: None, the text as it is */
+   }
    if (!_mesa_hash_table_num_entries(f.fields))
       return true;
    /* scalars: static_init_global_values' values of the foldable globals (air_k18_foldable's: the caller's) */
@@ -12107,6 +12167,14 @@ air_k18_sfold(struct air_tx *x, struct hash_table **folds_out)
       _mesa_hash_table_insert(fe->data, p->name, lit);
       nf++;
    }
+   if (getenv("NVMTL_AIR_NIR_DEBUG")) {
+      unsigned ns = 0;
+      for (unsigned s2 = 0; s2 < f.nstructs; s2++)
+         ns += safe[s2];
+      fprintf(stderr, "air-nir: structure fold: %u candidates, %u safe, %u fields' structures stored, %u loads found, "
+              "%u folded\n", f.nstructs, ns, _mesa_hash_table_num_entries(f.fields),
+              (unsigned)util_dynarray_num_elements(&loads, struct pend), nf);
+   }
    *folds_out = nf ? folds : NULL;
    return true;
 }
@@ -12155,6 +12223,76 @@ air_k18_operand(struct air_k18 *k, LLVMValueRef v, bool *unsure)
       r.k = K18_FLOAT;
    }
    return r;
+}
+
+/* every use of the pointer v is in a block the fold dropped, a load the structure fold folded, or a GEP or cast whose
+ * uses are such */
+static bool
+air_k18_dead_uses(const struct air_k18 *k, LLVMValueRef v, unsigned depth)
+{
+   if (depth > 16)
+      return false;
+   for (LLVMUseRef u = L.LLVMGetFirstUse(v); u; u = L.LLVMGetNextUse(u)) {
+      LLVMValueRef user = L.LLVMGetUser(u);
+      if (!L.LLVMIsAInstruction(user))
+         return false;
+      if (_mesa_set_search(k->dead, L.LLVMGetInstructionParent(user)))
+         continue;
+      const int op = L.LLVMGetInstructionOpcode(user);
+      if (op == OP_LOAD && k->pre && _mesa_hash_table_search(k->pre, user))
+         continue;
+      if ((op == OP_GEP || op == OP_BITCAST || op == OP_ADDRSPACECAST) && L.LLVMGetOperand(user, 0) == v &&
+          air_k18_dead_uses(k, user, depth + 1))
+         continue;
+      return false;
+   }
+   return true;
+}
+
+/* the use `op` of `user`, if it was an air.is_function_constant_defined call (t->k18_defs) */
+static const struct air_k18_def *
+air_k18_defuse(const struct air_tr *t, LLVMValueRef user, unsigned op)
+{
+   if (!t->k18_defs)
+      return NULL;
+   util_dynarray_foreach(t->k18_defs, struct air_k18_def, d)
+      if (d->user == user && d->op == op)
+         return d;
+   return NULL;
+}
+
+/* the instruction's place among its function's instructions */
+static unsigned
+air_k18_ord(LLVMValueRef inst)
+{
+   LLVMValueRef fn = L.LLVMGetBasicBlockParent(L.LLVMGetInstructionParent(inst));
+   unsigned ord = 0;
+   for (LLVMBasicBlockRef b = L.LLVMGetFirstBasicBlock(fn); b; b = L.LLVMGetNextBasicBlock(b))
+      for (LLVMValueRef ins = L.LLVMGetFirstInstruction(b); ins; ins = L.LLVMGetNextInstruction(ins), ord++)
+         if (ins == inst)
+            return ord;
+   return ord;
+}
+
+/* operand `op` of `user` as the fold reads it: an air.is_function_constant_defined use as the translator's text has
+ * it (a given constant's `icmp eq i32 0, 0`, substituted with true once the fold has passed it in the text's order; a
+ * call otherwise: a value of the function), anything else as air_k18_operand reads it. `late`: read after the pass
+ * (the terminators prune_constant_cfg_edges reads, the uses substitute_values_in_blocks rewrote). */
+static struct air_k18_val
+air_k18_uop(const struct air_tr *t, struct air_k18 *k, LLVMValueRef user, unsigned op, bool late, bool *unsure)
+{
+   const struct air_k18_def *d = air_k18_defuse(t, user, op);
+   if (d) {
+      struct air_k18_val r = { K18_OTHER };
+      if (d->given && (late || L.LLVMGetInstructionOpcode(user) == OP_PHI || air_k18_ord(user) > d->ord)) {
+         r.k = K18_BOOL;
+         r.v = 1;
+      } else {
+         r.k = K18_DEFINED;   /* the call's value (or the icmp's, before the fold reaches it) */
+      }
+      return r;
+   }
+   return air_k18_operand(k, L.LLVMGetOperand(user, op), unsure);
 }
 
 /* every use of the pointer v is a GEP or a cast whose uses are such, ending in loads the structure fold folded */
@@ -12222,6 +12360,8 @@ static bool
 air_k18_fold_fn(struct air_tr *t, struct air_k18 *k, LLVMValueRef fn)
 {
    bool unsure = false;
+   struct util_dynarray late;
+   util_dynarray_init(&late, t->mem);
    unsigned before = _mesa_hash_table_num_entries(k->sub);
    for (LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(fn); bb; bb = L.LLVMGetNextBasicBlock(bb)) {
       for (LLVMValueRef i = L.LLVMGetFirstInstruction(bb); i; i = L.LLVMGetNextInstruction(i)) {
@@ -12259,8 +12399,8 @@ air_k18_fold_fn(struct air_tr *t, struct air_k18 *k, LLVMValueRef fn)
                }
             }
          } else if (op == OP_EXTRACTELEMENT) {
-            struct air_k18_val vec = air_k18_operand(k, L.LLVMGetOperand(i, 0), &unsure);
-            struct air_k18_val idx = air_k18_operand(k, L.LLVMGetOperand(i, 1), &unsure);
+            struct air_k18_val vec = air_k18_uop(t, k, i, 0, false, &unsure);
+            struct air_k18_val idx = air_k18_uop(t, k, i, 1, false, &unsure);
             uint64_t n;
             if (vec.k == K18_CVEC && air_k18_int(&idx, &n))
                unsure = true;   /* a `<...>` vector folds, a `splat (...)` one does not: not followed */
@@ -12270,8 +12410,8 @@ air_k18_fold_fn(struct air_tr *t, struct air_k18 *k, LLVMValueRef fn)
                folded = true;
             }
          } else if (op == OP_ICMP) {
-            struct air_k18_val a = air_k18_operand(k, L.LLVMGetOperand(i, 0), &unsure);
-            struct air_k18_val b = air_k18_operand(k, L.LLVMGetOperand(i, 1), &unsure);
+            struct air_k18_val a = air_k18_uop(t, k, i, 0, false, &unsure);
+            struct air_k18_val b = air_k18_uop(t, k, i, 1, false, &unsure);
             uint64_t x, y;
             const bool ha = air_k18_int(&a, &x), hb = air_k18_int(&b, &y);
             const int pred = L.LLVMGetICmpPredicate(i);
@@ -12291,11 +12431,13 @@ air_k18_fold_fn(struct air_tr *t, struct air_k18 *k, LLVMValueRef fn)
             if (folded && L.LLVMGetTypeKind(ty) != TY_INTEGER)
                unsure = true;
          } else if (op == OP_SELECT) {
-            struct air_k18_val c = air_k18_operand(k, L.LLVMGetOperand(i, 0), &unsure);
+            struct air_k18_val c = air_k18_uop(t, k, i, 0, false, &unsure);
             uint64_t cv;
             /* a select with fast-math flags prints them before its condition, which then does not parse */
             if (air_k18_int(&c, &cv) && !(L.LLVMCanValueUseFastMathFlags(i) && L.LLVMGetFastMathFlags(i))) {
-               r = air_k18_operand(k, L.LLVMGetOperand(i, cv ? 1 : 2), &unsure);
+               r = air_k18_uop(t, k, i, cv ? 1u : 2u, false, &unsure);
+               if (r.k == K18_DEFINED)
+                  unsure = true;   /* a select choosing a defined call's value: not followed */
                folded = true;
                /* a folded pointer, a global or a constant expression, a folded vector: not followed, but where every
                 * use of the pointer is a GEP or cast whose uses end in loads fold_static_init_struct_fields folded
@@ -12304,18 +12446,34 @@ air_k18_fold_fn(struct air_tr *t, struct air_k18 *k, LLVMValueRef fn)
                LLVMValueRef chosen = L.LLVMGetOperand(i, cv ? 1 : 2);
                /* ... or a global's address chosen (no buffer: the port's buffer masks never pass the folded select,
                 * as the translator's pointer is then the global's) */
-               const bool global = L.LLVMGetTypeKind(ty) == TY_POINTER && r.k == K18_OTHER && L.LLVMIsAGlobalVariable(chosen);
-               if ((L.LLVMGetTypeKind(ty) == TY_POINTER || r.k == K18_OTHER || r.k == K18_VEC) && !global &&
-                   !air_k18_dead_ptr(k, i, 0))
-                  unsure = true;
+               const bool ptr = L.LLVMGetTypeKind(ty) == TY_POINTER;
+               const bool global = ptr && r.k == K18_OTHER && L.LLVMIsAGlobalVariable(chosen);
+               /* ... or one of the entry's arguments chosen: its uses read the argument itself (the port's masks
+                * pass the folded select to them, air_dd_before_passes) */
+               bool entry_arg = false;
+               for (unsigned q = 0; ptr && r.k == K18_LOCAL && L.LLVMIsAArgument(r.local) && q < L.LLVMCountParams(k->entry); q++)
+                  entry_arg |= L.LLVMGetParam(k->entry, q) == r.local;
+               if ((ptr || r.k == K18_OTHER || r.k == K18_VEC) && !global && !entry_arg && !air_k18_dead_ptr(k, i, 0)) {
+                  /* ... or a pointer (null, undef, another value) none of whose uses the fold keeps: checked once
+                   * the blocks prune_constant_cfg_edges drops are known */
+                  if (ptr)
+                     util_dynarray_append(&late, i);
+                  else
+                     unsure = true;
+               }
             }
          }
          if (unsure) {
             t->k18_why = "a function-constant fold the port does not model (a vector literal, a folded pointer)";
             if (getenv("NVMTL_AIR_NIR_DEBUG"))
-               fprintf(stderr, "air-nir: function-constant folding (round 18) not followed at %s's %s (opcode %d), %u "
-                       "structure loads folded\n", air_name(fn, NULL), air_name(i, NULL), op,
+            {
+               char *txt = L.LLVMPrintValueToString(i);
+               fprintf(stderr, "air-nir: function-constant folding (round 18) not followed at %s's `%.160s` (opcode %d), %u "
+                       "structure loads folded\n", air_name(fn, NULL), txt ? txt : "?", op,
                        k->pre ? _mesa_hash_table_num_entries(k->pre) : 0);
+               if (txt)
+                  L.LLVMDisposeMessage(txt);
+            }
             return false;
          }
          if (folded) {
@@ -12325,8 +12483,8 @@ air_k18_fold_fn(struct air_tr *t, struct air_k18 *k, LLVMValueRef fn)
          }
       }
    }
-   if (_mesa_hash_table_num_entries(k->sub) == before)
-      return true;
+   if (_mesa_hash_table_num_entries(k->sub) == before && !(t->k18_defs_fn && _mesa_set_search(t->k18_defs_fn, fn)))
+      return true;   /* (a given constant's air.is_function_constant_defined is the icmp the fold substitutes) */
    /* substitute_values_in_blocks replaces a use once: a substitution naming a value substituted after it (in the
     * text's order) leaves a use of a dropped value */
    hash_table_foreach(k->sub, he) {
@@ -12342,7 +12500,7 @@ air_k18_fold_fn(struct air_tr *t, struct air_k18 *k, LLVMValueRef fn)
       const int op = term ? L.LLVMGetInstructionOpcode(term) : -1;
       char tok[48];
       if (op == OP_BR && L.LLVMIsConditional(term)) {
-         struct air_k18_val c = air_k18_operand(k, L.LLVMGetCondition(term), &unsure);
+         struct air_k18_val c = air_k18_uop(t, k, term, 0, true, &unsure);
          if (!air_k18_token(&c, tok, sizeof tok))
             continue;
          if (!strcmp(tok, "true") || !strcmp(tok, "false"))
@@ -12350,7 +12508,7 @@ air_k18_fold_fn(struct air_tr *t, struct air_k18 *k, LLVMValueRef fn)
          else
             _mesa_set_add(k->literal, term);
       } else if (op == OP_SWITCH) {
-         struct air_k18_val c = air_k18_operand(k, L.LLVMGetOperand(term, 0), &unsure);
+         struct air_k18_val c = air_k18_uop(t, k, term, 0, true, &unsure);
          if (!air_k18_token(&c, tok, sizeof tok))
             continue;
          if (!air_k18_i128(tok)) {
@@ -12399,6 +12557,11 @@ air_k18_fold_fn(struct air_tr *t, struct air_k18 *k, LLVMValueRef fn)
       if (!_mesa_set_search(reached, bb)) {
          _mesa_set_add(k->dead, bb);
          k->ndead++;
+      }
+   util_dynarray_foreach(&late, LLVMValueRef, sel)
+      if (!air_k18_dead_uses(k, *sel, 0)) {
+         t->k18_why = "a function-constant fold the port does not model (a folded pointer the kept code uses)";
+         return false;
       }
    return true;
 }
@@ -12452,11 +12615,9 @@ air_k18_build(struct air_tr *t, LLVMValueRef entry)
       return NULL;
    }
    /* the specialization makes a given constant's air.is_function_constant_defined an `icmp eq i32 0, 0` the fold
-    * substitutes and leaves another's a call; air_fc_specialize has replaced both with their value: not ported */
-   if (air_tx_find(x->text, "@air.is_function_constant_defined(") >= 0) {
-      t->k18_why = "function constants with air.is_function_constant_defined";
-      return NULL;
-   }
+    * substitutes and leaves another's a call; air_fc_specialize has replaced both with their value, and the view
+    * reads each use as the translator's text has it (t->k18_defs, air_k18_uop). Without the request's constants the
+    * calls are still in the module, as in the translator's text. */
    /* fold_static_init_struct_fields first (air_k18_sfold): the loads it folds read as the text's literals */
    struct hash_table *sfolds = NULL;
    if (!air_k18_sfold(x, &sfolds)) {
@@ -12471,12 +12632,19 @@ air_k18_build(struct air_tr *t, LLVMValueRef entry)
    k->gone = _mesa_pointer_set_create(t->mem);
    k->zero = _mesa_pointer_set_create(t->mem);
    k->pre = sfolds ? air_k18_sfold_view(t, sfolds) : NULL;
+   k->entry = entry;
    if (sfolds && !k->pre) {
       t->k18_why = "a structure fold whose loads the port does not find in the module";
       return NULL;
    }
    if (!air_k18_foldable(x, k)) {
       t->k18_why = "function constants with a global the port does not name as the translator does";
+      return NULL;
+   }
+   /* a given constant's `icmp eq i32 0, 0` the fold does not run on (no value to fold) stays an instruction, which
+    * the module has as its value: not ported */
+   if (!_mesa_hash_table_num_entries(k->foldable) && t->k18_defs_fn && t->k18_defs_fn->entries) {
+      t->k18_why = "a given constant's air.is_function_constant_defined without a value to fold";
       return NULL;
    }
    /* fold_static_initializer_constants returns at once without a value to fold */
@@ -12628,6 +12796,22 @@ air_k18_value(const struct air_tr *t, LLVMValueRef v, bool *literal)
    const struct air_k18_val *s = air_k18_sub(t, v);
    *literal = s && s->k != K18_LOCAL;
    return s ? (s->k == K18_LOCAL ? s->local : NULL) : v;
+}
+
+/* the buffers of a pointer select the fold folded to one of the entry's arguments: the argument's */
+static bool
+air_k18_alias_masks(struct air_tr *t, struct hash_table *ptr)
+{
+   bool changed = false;
+   if (!t->k18)
+      return false;
+   hash_table_foreach(t->k18->sub, he) {
+      const struct air_k18_val *sv = he->data;
+      if (sv->k == K18_LOCAL && L.LLVMIsAArgument(sv->local) &&
+          L.LLVMGetTypeKind(L.LLVMTypeOf(sv->local)) == TY_POINTER)
+         changed |= air_pre_or(ptr, (LLVMValueRef)he->key, air_pre_mask(ptr, sv->local));
+   }
+   return changed;
 }
 
 /* a disabled value argument's parameter: its constant zero */

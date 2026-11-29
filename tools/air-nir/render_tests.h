@@ -1877,6 +1877,35 @@ rk18e_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k18f (round 18): air.is_function_constant_defined of a constant not given -------------------------------- */
+
+static float rk18f_w[8][4];
+static const struct fcset fc_k18f = { 1, { { 0, 1, { 1 } } } };   /* rk18f_on true, rk18f_opt not given */
+
+static void
+rk18f_setup(struct rrun *r)
+{
+   setup_quad(r);
+   for (unsigned i = 0; i < 8; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk18f_w[i][c] = (float)(int)(rnd() % 64) / 64.0f;
+   r->fbuf[0] = rbuf(rk18f_w, sizeof rk18f_w);
+}
+
+static bool
+rk18f_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         float v[4];
+         for (unsigned c = 0; c < 4; c++)
+            v[c] = rk18f_w[0][c] + rk18f_w[4][c] + rk18f_w[5][c] + rk18f_w[1][c];
+         if (!rwant(r, 0, px, py, v, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_texlocal (round 15): a texture handle stored into a local structure nothing reads it back from ------------------ */
 
 static const float rtl_k[2] = { 0.5f, 0.75f };   /* the array's m[i] = k * (i + 1) */
@@ -3210,6 +3239,11 @@ static const struct rtest rtests[] = {
      "folds the loads of its stored fields (fold_static_init_struct_fields), the index of w a literal and the branch on "
      "the mode one arm, and keeps no descriptor; with round 18 the road reads the module as so folded and says so itself "
      "(no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
+   { "r_k18f", "r_k18f", "rk18f_vs", "rk18f_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_k18f, NULL,
+     rk18f_setup, rk18f_check, "1e-6 (exact sums); air.is_function_constant_defined of a constant the request does not "
+     "give (a call the translator's text keeps, a value its planner branches on) beside one it gives: the translator "
+     "keeps no descriptor, and with round 18 the road reads each use as that text has it and says so itself (no SPIR-V "
+     "made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
    { "r_texlocal", "r_texlocal", "rtl_vs", "rtl_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rtl_setup,
      rtl_check, "1e-6; a texture handle stored into a local structure (as RenderBox's RB::Layer) that nothing reads back, "
      "the texture sampled through its argument (round 15)", false, false, NULL, NULL, .road = true },

@@ -13,6 +13,7 @@ constant bool fb [[function_constant(1)]];
 constant int fi [[function_constant(2)]];
 constant uchar fu [[function_constant(3)]];
 constant float ff [[function_constant(4)]];
+constant int fopt [[function_constant(5)]];
 constant bool fand = fa && fb;
 constant bool fnot = !fa;
 struct VOut { float4 pos [[position]]; float2 uv; };
@@ -49,6 +50,11 @@ bodies = {
  'cfold_kept': (IX, '   if ((fi & 2) != 0) acc.x += d[ix[0] & 7];\n   if (in.uv.x > 0) acc += w[3];'),
  'cfold_kept_loop': (IX, '   if ((fi & 1) == 0) {\n' + U + '      for (int i = 0; i < 2; i++) acc.x += d[ix[i] & 7];\n   }\n   acc += w[2];'),
  'cfold_kept_select': (IX, '   acc.x += d[(fi & 2) != 0 ? ix[1] & 7 : 3];\n   if (in.uv.x > 0) acc += w[3];'),
+ # round 18: air.is_function_constant_defined, of a constant given and not
+ 'defined_if': ('', '   if (is_function_constant_defined(fopt)) acc += w[1]; else acc += w[2];\n   if (in.uv.x > 0) acc += w[3];'),
+ 'defined_loop': ('', '   if (!is_function_constant_defined(fopt)) {\n' + U + '      for (int i = 0; i < 2; i++) acc += w[i + 4];\n   }\n   acc += w[0];'),
+ 'defined_select': ('', '   acc += w[is_function_constant_defined(fopt) ? 1 : 6];\n   if (in.uv.y > 0) acc += w[2];'),
+ 'defined_and_fc': ('', '   if (is_function_constant_defined(fopt) && fa) acc += w[1];\n   if (fb) acc += w[2];\n   if (in.uv.x > 0) acc += w[3];'),
 }
 os.makedirs('src', exist_ok=True)
 sets = []
@@ -59,7 +65,7 @@ for a in (0, 1):
 with open('list.txt', 'w') as lst:
     for name, (extra, body) in bodies.items():
         open('src/f_%s.metal' % name, 'w').write(H % ('f_' + name, extra, body))
-        for s in sets:
+        for s in sets + ([x + ',5=03000000' for x in sets[:4]] if name.startswith('defined') else []):
             lst.write('@LL@/f_%s.ll\tf_%s\t%s\n' % (name, name, s))
         lst.write('@LL@/f_%s.ll\n' % name)   # and without constants
 print(len(bodies))
