@@ -1455,6 +1455,42 @@ rk16b_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k16c (round 16): nested loops whose buffer part 3 of the port decides ---------------------------------------- */
+
+static float rk16c_w[16][4];
+
+static void
+rk16c_setup(struct rrun *r)
+{
+   setup_quad(r);
+   for (unsigned i = 0; i < 16; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk16c_w[i][c] = (float)(int)(rnd() % 64) / 64.0f;   /* multiples of 1/64: every sum below is exact in float */
+   r->fbuf[0] = rbuf(rk16c_w, sizeof rk16c_w);
+}
+
+static bool
+rk16c_check(struct rrun *r)
+{
+   float acc[4] = { 0, 0, 0, 0 }, tmp[4];
+   for (unsigned i = 0; i < 4; i++) {
+      float row[4] = { 0, 0, 0, 0 };
+      for (unsigned j = 0; j < 4; j++)
+         for (unsigned c = 0; c < 4; c++)
+            row[c] += rk16c_w[i * 4 + j][c] * (float)(j + 1);
+      tmp[i] = row[0];
+      for (unsigned c = 0; c < 4; c++)
+         acc[c] += row[c] * (float)(i + 1);
+   }
+   const float want[4] = { acc[0] + tmp[0] * 0.0625f, acc[1] + tmp[1] * 0.0625f, acc[2] + tmp[2] * 0.0625f,
+                           acc[3] + tmp[3] * 0.0625f };
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++)
+         if (!rwant(r, 0, px, py, want, 4, 1e-6f))
+            return false;
+   return true;
+}
+
 /* ---- r_texlocal (round 15): a texture handle stored into a local structure nothing reads it back from ------------------ */
 
 static const float rtl_k[2] = { 0.5f, 0.75f };   /* the array's m[i] = k * (i + 1) */
@@ -2733,6 +2769,10 @@ static const struct rtest rtests[] = {
      rk16b_check, "1e-5; a constant block read at a self loop's counter, a device byte buffer read inside an if at an "
      "index of [[position]]: the translator keeps neither, and with round 16's part 2 the road says so itself (no SPIR-V "
      "made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
+   { "r_k16c", "r_k16c", "rk16c_vs", "rk16c_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk16c_setup,
+     rk16c_check, "1e-6 (exact sums); a constant buffer read in a do-while loop's inner self loop at an index of both "
+     "counters (SceneKit's loop shape): the translator keeps no descriptor, and with round 16's part 3 the road says so "
+     "itself (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
    { "r_texlocal", "r_texlocal", "rtl_vs", "rtl_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rtl_setup,
      rtl_check, "1e-6; a texture handle stored into a local structure (as RenderBox's RB::Layer) that nothing reads back, "
      "the texture sampled through its argument (round 15)", false, false, NULL, NULL, .road = true },
