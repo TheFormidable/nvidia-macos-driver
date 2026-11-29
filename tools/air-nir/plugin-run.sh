@@ -75,6 +75,16 @@ xcrun -sdk macosx metal -S -emit-llvm -o "$OUT/air/tex_aref.ll" "$HERE/metal/tex
   xcrun -sdk macosx metal -c -o "$OUT/air/tex_aref.air" "$OUT/air/tex_aref.ll" &&
   xcrun -sdk macosx metallib -o "$OUT/air/tex_aref.metallib" "$OUT/air/tex_aref.air" ||
   { echo "plugin-run.sh: tex_aref not made" >&2; exit 2; }
+# r_texlocal: its texture stored into the local structure as RenderBox's AIR stores it, a pointer store (this Metal
+# compiler copies the member as a ptrtoint and an i64 store): built at -O1, whose default constructor's store of a null
+# texture is made the argument's, the integer copy taken out
+xcrun -sdk macosx metal -O1 -S -emit-llvm -o "$OUT/air/r_texlocal.ll" "$HERE/metal-render/r_texlocal.metal" &&
+  perl -0 -i -pe 's/(store %struct\._texture_2d_t addrspace\(1\)\* )%\d+(, %struct\._texture_2d_t addrspace\(1\)\*\* %\d+)/${1}%2$2/; s/\n  store i64 %\d+, i64\* %\d+, align 8\n/\n/; s/= ptrtoint %struct\._texture_2d_t addrspace\(1\)\* %2 to i64/= add i64 0, 0/' "$OUT/air/r_texlocal.ll" &&
+  grep -q 'store %struct._texture_2d_t addrspace(1)\* %2, ' "$OUT/air/r_texlocal.ll" &&
+  ! grep -q 'store i64 \|ptrtoint' "$OUT/air/r_texlocal.ll" &&
+  xcrun -sdk macosx metal -c -o "$OUT/air/r_texlocal.air" "$OUT/air/r_texlocal.ll" &&
+  xcrun -sdk macosx metallib -o "$OUT/air/r_texlocal.metallib" "$OUT/air/r_texlocal.air" ||
+  { echo "plugin-run.sh: r_texlocal not made" >&2; exit 2; }
 # PLUGIN_RUN_EXTRA_AIR: a folder of more .metallib files for the tests that name them (r_qcblit: qc_blit.metallib, made
 # from QuartzCore's own functions, which are not in this tree)
 if [ -n "${PLUGIN_RUN_EXTRA_AIR:-}" ]; then cp "$PLUGIN_RUN_EXTRA_AIR"/*.metallib "$OUT/air/" || exit 2; fi

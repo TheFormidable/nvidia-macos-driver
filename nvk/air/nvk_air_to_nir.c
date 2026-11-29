@@ -785,6 +785,32 @@ air_aggregate(struct air_tr *t, unsigned n)
    return r;
 }
 
+/* Round 15: a pointer into a local object at a place known when the shader is made: the alloca itself, or GEPs of
+ * constant indices (and casts) of one */
+static bool
+air_local_field_static(LLVMValueRef p)
+{
+   for (unsigned k = 0; p && k < 32; k++) {
+      /* LLVMGetInstructionOpcode is 0 of a value that is not an instruction */
+      const bool cexpr = L.LLVMIsAConstantExpr(p) != NULL;
+      const int op = cexpr ? (int)L.LLVMGetConstOpcode(p) : (int)L.LLVMGetInstructionOpcode(p);
+      if (op == OP_ALLOCA && !cexpr)
+         return true;
+      if (op == OP_BITCAST || op == OP_ADDRSPACECAST) {
+         p = L.LLVMGetOperand(p, 0);
+         continue;
+      }
+      if (op != OP_GEP)
+         return false;
+      const int n = L.LLVMGetNumOperands(p);
+      for (int i = 1; i < n; i++)
+         if (!L.LLVMIsAConstantInt(L.LLVMGetOperand(p, i)))
+            return false;
+      p = L.LLVMGetOperand(p, 0);
+   }
+   return false;
+}
+
 /* The value's NIR def, refusing a texture or sampler handle (and an aggregate) used as a plain value: they have no def,
  * and Apple's compiler writes is_null_texture of a handle as a ptrtoint and a compare (a SceneKit fragment did). */
 static nir_def *
@@ -6600,6 +6626,20 @@ air_instruction(struct air_tr *t, LLVMValueRef inst)
    }
    case OP_STORE: {
       struct air_val *p = air_get(t, L.LLVMGetOperand(inst, 1));
+      /* Round 15: a texture or sampler handle stored into a field of a local object, as the translator stores a pointer
+       * into a local pointer field (native/emitter/body/reinterpret_pointer.rs emit_pointer_to_local_field_store, the
+       * shader's own store): an OpConstantNull of a 64-bit integer, the handle kept aside for a load of that field.
+       * RenderBox's displacementMap_v1 and distanceGradient_v1 store their textures into a local RB::Layer whose array
+       * a loop fills and sample the arguments themselves. The field is at a place known when the shader is made (the
+       * translator's local_pointer_field_key: an alloca, through GEPs of constant indices); a load of it as a handle
+       * stays refused here (the translator forwards the object it kept aside). */
+      if (p->kind == AIR_SCRATCH && air_local_field_static(L.LLVMGetOperand(inst, 1))) {
+         struct air_val *v = air_get(t, L.LLVMGetOperand(inst, 0));
+         if ((v->kind == AIR_TEXTURE || v->kind == AIR_SAMPLER) && !v->def) {
+            air_store_mem(t, p, nir_imm_int64(&t->b, 0), MAX2(L.LLVMGetAlignment(inst), 1));
+            return;
+         }
+      }
       air_store(t, p, L.LLVMGetOperand(inst, 0), L.LLVMGetAlignment(inst));
       return;
    }

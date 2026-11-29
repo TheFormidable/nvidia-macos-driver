@@ -1388,6 +1388,34 @@ rfn_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_texlocal (round 15): a texture handle stored into a local structure nothing reads it back from ------------------ */
+
+static const float rtl_k[2] = { 0.5f, 0.75f };   /* the array's m[i] = k * (i + 1) */
+
+static void
+rtl_setup(struct rrun *r)
+{
+   rt_setup(r);
+   r->fbuf[0] = rbuf(rtl_k, sizeof rtl_k);
+}
+
+static bool
+rtl_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         /* clamp(uv * m0 + m1 / 8, m3 / 20, m4 * 0.24) at the pixel's centre, in texels: never on a texel edge */
+         const float cx = fminf(fmaxf(px_u(px) * rtl_k[0] + rtl_k[0] * 2 * 0.125f, rtl_k[0] * 4 * 0.05f), rtl_k[0] * 5 * 0.24f);
+         const float cy = fminf(fmaxf(px_w(py) * rtl_k[1] + rtl_k[1] * 2 * 0.125f, rtl_k[1] * 4 * 0.05f), rtl_k[1] * 5 * 0.24f);
+         const int x = (int)floorf(cx * 16), y = (int)floorf(cy * 16);
+         const float want[4] = { rt_texel(r, x, y, 0) + rtl_k[0] * 3 * 0.1f, rt_texel(r, x, y, 1) + rtl_k[1] * 3 * 0.1f,
+                                 rt_texel(r, x, y, 2), rt_texel(r, x, y, 3) };
+         if (!rwant(r, 0, px, py, want, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_linkctor (round 15): a linked fragment whose two modules each run a static initializer ------------------------ */
 
 static const struct fcset fc_linkctor = { 1, { { 0, 4, { 5 } } } };   /* rlc_n 5 */
@@ -2629,6 +2657,9 @@ static const struct rtest rtests[] = {
      rlc_check, "1e-5; a linked visible function whose module runs its own static initializer: the linked text gives "
      "@llvm.global_ctors twice, differently, and both initializers run (round 15)", false, false, "r_linkctor_fx", "rlc_fx",
      .road = true },
+   { "r_texlocal", "r_texlocal", "rtl_vs", "rtl_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rtl_setup,
+     rtl_check, "1e-6; a texture handle stored into a local structure (as RenderBox's RB::Layer) that nothing reads back, "
+     "the texture sampled through its argument (round 15)", false, false, NULL, NULL, .road = true },
    { "r_argbuf", "r_argbuf", "rab_vs", "rab_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rab_setup, rab_check,
      "4e-5 (sums of nearest samples and buffer values); argument buffers in both stages: fields, arrays of textures and "
      "samplers indexed at run time, nested ones, arrays of them", false, false, NULL, NULL },
