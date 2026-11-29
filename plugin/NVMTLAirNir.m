@@ -1099,9 +1099,11 @@ BOOL nvmtl_air_nir_render_wanted(NVMTLFunction *vf, NVMTLFunction *ff, BOOL noFr
                                  id samplePayload, BOOL tess, NSString **why)
 {
     if (!vf || !nvmtl_air_nir_on()) return NO;
-    if (noFrag || !ff) { *why = @"it has no fragment function (the SPIR-V road's empty one stands in)"; return NO; }
-    if (!vf->_air.length || !ff->_air.length) { *why = @"a stage has no AIR (a variant made from SPIR-V)"; return NO; }
-    if (vf->_spirvOnly || ff->_spirvOnly) { *why = @"a stage's AIR is the translator's rewrite (a stage-in layout)"; return NO; }
+    // round 14: a pipeline with no fragment function takes the road, its vertex stage the frontend's and the SPIR-V
+    // road's empty fragment module standing in for the fragment stage, as on that road (nvmtl_air_nir_render_pipeline)
+    if (!ff || (noFrag && ff != nvmtl_empty_fragment())) { *why = @"it has no fragment function"; return NO; }
+    if (!vf->_air.length || (!noFrag && !ff->_air.length)) { *why = @"a stage has no AIR (a variant made from SPIR-V)"; return NO; }
+    if (vf->_spirvOnly || (!noFrag && ff->_spirvOnly)) { *why = @"a stage's AIR is the translator's rewrite (a stage-in layout)"; return NO; }
     if (getenv("NVMTL_BDA_PROBE_FILE")) { *why = @"a replacement module may be configured (NVMTL_BDA_PROBE_FILE)"; return NO; }
     if (a8mask && !g_air_nir_v11) { *why = @"it renders to an A8 target (its fragment stage is the translator's A8 variant) and this NVK's frontend is older than version 11"; return NO; }
     if (amplified) { *why = @"vertex amplification (its stages are the translator's multiview variants)"; return NO; }
@@ -1112,7 +1114,7 @@ BOOL nvmtl_air_nir_render_wanted(NVMTLFunction *vf, NVMTLFunction *ff, BOOL noFr
     // and vertex stages the SPIR-V road's (nvmtl_vk_pipeline_create_nir).
     if (tess && !g_air_nir_v8) { *why = @"tessellation (this NVK's frontend is older than version 8)"; return NO; }
     // round 13 (version 11): a GL program takes the road, its uniform-buffer variant the road's too (nvmtl_air_nir_gl_variant)
-    if (!g_air_nir_v11 && (nvmtl_gl_uniform_index(vf) < 32 || nvmtl_gl_uniform_index(ff) < 32)) { *why = @"the GL uniform buffer (this NVK's frontend is older than version 11)"; return NO; }
+    if (!g_air_nir_v11 && (nvmtl_gl_uniform_index(vf) < 32 || (!noFrag && nvmtl_gl_uniform_index(ff) < 32))) { *why = @"the GL uniform buffer (this NVK's frontend is older than version 11)"; return NO; }
     if (!ff->_spirvLazy && nvmtl_spirv_fetch_mask(ff->_spirv.bytes, ff->_spirv.length) && !nvmtl_air_nir_fetch_ok()) {
         *why = g_air_nir_v6 ? @"it reads [[color(n)]] and framebuffer fetch is emulated by copies here (NVMTL_FETCH_COPY)"
                             : @"it reads [[color(n)]] (framebuffer fetch) and this NVK's frontend is older than version 6"; return NO; }
@@ -1225,9 +1227,11 @@ int nvmtl_air_nir_render_pipeline(NVMTLFunction *vf, NVMTLFunction *ff, const nv
         const char *flip = getenv("NVMTL_TESS_ORDER_FLIP"); const int fl = flip && *flip == '1';
         vkey[@"tess"] = @[ @(td->partition == 2 ? 3u : td->partition == 3 ? 2u : 1u), @(((td->winding == 0) != fl) ? 5u : 4u) ];
     }
+    // round 14: no fragment function: the SPIR-V road's empty fragment module stands in (nvmtl_vk_pipeline_create_nir)
+    const BOOL noFrag = ff == nvmtl_empty_fragment();
     uint32_t remap[128]; uint8_t have[128];
-    const int link = nvmtl_varying_remap(vf, ff, remap, have, NULL);
-    NSDictionary *vv = nvmtl_air_nir_varyings(vf, NULL, why), *fv = vv ? nvmtl_air_nir_varyings(ff, link > 0 ? remap : NULL, why) : nil;
+    const int link = noFrag ? 0 : nvmtl_varying_remap(vf, ff, remap, have, NULL);
+    NSDictionary *vv = nvmtl_air_nir_varyings(vf, NULL, why), *fv = !vv ? nil : noFrag ? @{} : nvmtl_air_nir_varyings(ff, link > 0 ? remap : NULL, why);
     if (!vv || !fv) return -1;
     const uint32_t one[3] = { 1, 1, 1 };
     struct nvmtl_air_nir_result vres, fres; void *vn = NULL, *fn = NULL; NSString *path = nil, *memoKey = nil; BOOL vhit = NO, fhit = NO;
@@ -1237,7 +1241,8 @@ int nvmtl_air_nir_render_pipeline(NVMTLFunction *vf, NVMTLFunction *ff, const nv
         *why = [NSString stringWithFormat:@"vertex %@: %@", vf->_fname, stageWhy ?: @"?"]; return -1; }
     // round 13: a pipeline with A8Unorm attachments, its fragment stage storing alpha in their red lanes (version 11)
     NSDictionary *fkey = rt->a8_mask ? @{ @"stage": @"fragment", @"a8": @(rt->a8_mask) } : @{ @"stage": @"fragment" };
-    if (nvmtl_air_nir_shader(ff, nil, NVMTL_AIR_NIR_ALIGN4, one, fv, fkey,
+    if (noFrag) { memset(&fres, 0, sizeof fres); fres.size = sizeof fres; fres.stage = NVMTL_AIR_NIR_STAGE_FRAGMENT; fhit = YES; }
+    else if (nvmtl_air_nir_shader(ff, nil, NVMTL_AIR_NIR_ALIGN4, one, fv, fkey,
                              ff->_samplerStates, &fres, &fn, &stageWhy, &path, &memoKey, &fhit, &fk8)) {
         pnvk_air_nir_free(vn);
         *why = [NSString stringWithFormat:@"fragment %@: %@", ff->_fname, stageWhy ?: @"?"]; return -1; }
@@ -1264,9 +1269,9 @@ int nvmtl_air_nir_render_pipeline(NVMTLFunction *vf, NVMTLFunction *ff, const nv
         if (!rc && nvmtl_vk_pipeline_create_nir(vn, &vres, fn, &fres, rt, vin, samples, td, out)) {
             *why = @"NVK would not make a pipeline of the two stages' NIR"; rc = -1; }
         if (!rc) { out->kept8[0] = vk8; out->kept8[1] = fk8; }
-        if (!rc && !td) nvmtl_air_nir_gl_variant(vf, ff, vv, fv, vkey, fkey, vn, &vres, fn, &fres, rt, vin, samples, out);
+        if (!rc && !td && !noFrag) nvmtl_air_nir_gl_variant(vf, ff, vv, fv, vkey, fkey, vn, &vres, fn, &fres, rt, vin, samples, out);
     }
-    pnvk_air_nir_free(vn); pnvk_air_nir_free(fn);
+    pnvk_air_nir_free(vn); if (fn) pnvk_air_nir_free(fn);
     g_air_nir_hit = vhit && fhit;
     return rc;
 }

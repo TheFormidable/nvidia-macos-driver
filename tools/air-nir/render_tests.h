@@ -453,6 +453,26 @@ rz_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_nofrag (round 14) ------------------------------------------------------------------------------------------- */
+
+/* no fragment function: the depth of the plane the vertex stage writes, z = (x + 1) / 4 + (y + 1) / 8 in NDC, at each
+ * pixel's centre (the SPIR-V road's empty fragment module stands in on both roads) */
+static bool
+rnf_check(struct rrun *r)
+{
+   const float *d = r->dback.contents;
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const float x = (px + 0.5f) / RW * 2.0f - 1.0f, y = 1.0f - (py + 0.5f) / RH * 2.0f;
+         const float want = (x + 1.0f) * 0.25f + (y + 1.0f) * 0.125f, got = d[py * RW + px];
+         if (!(fabsf(got - want) <= 1e-5f)) {
+            snprintf(r->why, sizeof r->why, "depth at (%u,%u): %.7g, want %.7g", px, py, got, want);
+            return false;
+         }
+      }
+   return true;
+}
+
 /* ---- r_mrt -------------------------------------------------------------------------------------------------------- */
 
 static bool
@@ -2484,6 +2504,8 @@ static const struct rtest rtests[] = {
      NULL, setup_quad, rd_check, "1e-6" },
    { "r_depth", "r_depth", "rz_vs", "rz_fs", { F32 }, MTLPixelFormatDepth32Float, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      NULL, setup_quad, rz_check, "1e-6" },
+   { "r_nofrag", "r_nofrag", "rnf_vs", NULL, { NOC }, MTLPixelFormatDepth32Float, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
+     NULL, setup_quad, rnf_check, "1e-5; no fragment function, depth only (round 14)", .road = true },
    { "r_mrt", "r_mrt", "rm_vs", "rm_fs", { MTLPixelFormatRGBA8Unorm, MTLPixelFormatR32Float }, NOC, MTLPrimitiveTypeTriangle, 0, 6,
      1, 0, NULL, NULL, setup_quad, rm_check, "rgba8 1 LSB, r32float 1e-4 relative" },
    { "r_front", "r_front", "rf_vs", "rf_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,

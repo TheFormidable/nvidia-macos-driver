@@ -1153,12 +1153,12 @@ run_render_test(const struct rtest *t)
          [cv setConstantValue:t->fc->v[i].bytes type:t->fc->v[i].size == 1 ? MTLDataTypeBool : MTLDataTypeUInt atIndex:t->fc->v[i].index];
       if (t->fc_both)
          vf = [lib newFunctionWithName:@(t->vfn) constantValues:cv error:&e];
-      ff = [lib newFunctionWithName:@(t->ffn) constantValues:cv error:&e];
+      ff = t->ffn ? [lib newFunctionWithName:@(t->ffn) constantValues:cv error:&e] : nil;
       [cv release];
    }
    if (!vf)
       vf = [lib newFunctionWithName:@(t->vfn)];
-   if (!t->fc)
+   if (!t->fc && t->ffn)   /* round 14: no fragment function (r_nofrag) */
       ff = [lib newFunctionWithName:@(t->ffn)];
    const double fn_ms = ms_since(t0);
    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
@@ -1204,7 +1204,7 @@ run_render_test(const struct rtest *t)
       d.vertexDescriptor = vd;
    }
    t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-   id<MTLRenderPipelineState> ps = vf && ff ? [dev newRenderPipelineStateWithDescriptor:d error:&e] : nil;
+   id<MTLRenderPipelineState> ps = vf && (ff || !t->ffn) ? [dev newRenderPipelineStateWithDescriptor:d error:&e] : nil;
    const double ps_ms = ms_since(t0);
    [d release];
    const int road = ps && rroad_ivar ? *((const uint8_t *)(__bridge void *)ps + ivar_getOffset(rroad_ivar)) : ps ? 0 : -1;
@@ -1376,6 +1376,16 @@ run_render_test(const struct rtest *t)
                fclose(df);
             }
          }
+   /* round 14: and the depth attachment, OUTDIR/<test>.depth.bin (32-bit floats) */
+   if (submitted && r.dback && (!ok || (getenv("PLUGIN_RUN_DUMP") && getenv("PLUGIN_RUN_DUMP")[0] == '1'))) {
+      char dp[1024];
+      snprintf(dp, sizeof dp, "%s/%s.depth.bin", out_dir, name);
+      FILE *df = fopen(dp, "wb");
+      if (df) {
+         fwrite(r.dback.contents, 1, (size_t)RW * RH * 4, df);
+         fclose(df);
+      }
+   }
    if (ok && t->spirv_road && road == 1) {
       ok = false;
       snprintf(why, sizeof why, "took the AIR-to-NIR road, which must refuse it");

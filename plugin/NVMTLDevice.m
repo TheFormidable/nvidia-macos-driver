@@ -2441,6 +2441,8 @@ static NVMTLFunction *nvmtl_empty_fragment(void) {
         NVMTLFunction *f = [NVMTLFunction new];
         f->_spirv = [NSData dataWithBytes:w length:sizeof w]; f->_fname = @"(no fragment function)"; f->_stage = @"fragment";
         fn = f;
+        extern void nvmtl_vk_empty_fragment_spirv(const uint32_t *w, uint32_t n);
+        nvmtl_vk_empty_fragment_spirv(w, (uint32_t)(sizeof w / sizeof w[0]));   // round 14: the road's too
     });
     return fn;
 }

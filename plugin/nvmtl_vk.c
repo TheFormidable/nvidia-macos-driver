@@ -7097,12 +7097,18 @@ void nvmtl_vk_pipeline_gl_uniform_nir(void *vnir, const struct nvmtl_air_nir_res
                (int)slot[0] - 1, extent[0], (int)slot[1] - 1, extent[1]);
 }
 
+// round 14: the empty fragment module's words (NVMTLDevice.m nvmtl_empty_fragment hands them over once)
+static const uint32_t *g_empty_frag_words; static uint32_t g_empty_frag_n;
+void nvmtl_vk_empty_fragment_spirv(const uint32_t *w, uint32_t n) { if (!g_empty_frag_words && w && n) { g_empty_frag_words = w; g_empty_frag_n = n; } }
 static int nvmtl_vk_pipeline_create_nir_layout(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir,
                                                const struct nvmtl_air_nir_result *fres, const nvk_rt *rt,
                                                const nvk_vertex_input *vin, uint32_t samples, const nvk_tess_desc *td,
                                                nvk_pipeline *out_, int uniform_layout)
 {
-    if (!vnir || !fnir || !vres || !fres || !rt || !out_ || !pnvk_air_to_nir || rt->ncol > NVMTL_NCOL) return -1;
+    // round 14: fnir NULL, a pipeline with no fragment function: the SPIR-V road's empty fragment module stands in for
+    // it on the road too (nvmtl_vk_empty_fragment_spirv, the words of NVMTLDevice.m nvmtl_empty_fragment), fres all 0
+    if (!vnir || !vres || !fres || !rt || !out_ || !pnvk_air_to_nir || rt->ncol > NVMTL_NCOL) return -1;
+    if (!fnir && (!g_empty_frag_words || fres->color_outputs || fres->fragment_flags || fres->color_inputs)) return -1;
     if (nvmtl_vk_init() || ensure_descriptors()) return -1;
     if (samples != 1 && samples != 2 && samples != 4 && samples != 8) return -1;
     uint32_t f0 = 0; while (f0 < rt->ncol && !rt->cfmt[f0]) f0++;
@@ -7187,18 +7193,26 @@ static int nvmtl_vk_pipeline_create_nir_layout(void *vnir, const struct nvmtl_ai
         if (r == VK_SUCCESS) r = pvkCreateShaderModule(g_dev, &tci, NULL, &tcm);
         if (r != VK_SUCCESS) nvlog("vk: vkCreateShaderModule(tessellation, AIR to NIR) -> %d", r);
     }
+    void *efm = NULL;   /* round 14: the empty fragment module of a pipeline with no fragment function */
+    if (r == VK_SUCCESS && !fnir) {
+        VkShaderModuleCreateInfo eci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, g_empty_frag_n * 4, g_empty_frag_words };
+        r = pvkCreateShaderModule(g_dev, &eci, NULL, (VkShaderModule *)&efm);
+        if (r != VK_SUCCESS) nvlog("vk: vkCreateShaderModule(empty fragment, AIR to NIR) -> %d", r);
+    }
     if (r == VK_SUCCESS) {
         nvmtl_nir_stage_info vi = { NVMTL_STYPE_NIR_STAGE, NULL, vnir }, fi = { NVMTL_STYPE_NIR_STAGE, NULL, fnir };
         VkPipelineShaderStageCreateInfo stages[4] = {
             { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &vi, 0, td ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT,
               VK_NULL_HANDLE, "main", NULL },
-            { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &fi, 0, VK_SHADER_STAGE_FRAGMENT_BIT, VK_NULL_HANDLE, "main", NULL },
+            { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, fnir ? (const void *)&fi : NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
+              fnir ? VK_NULL_HANDLE : (VkShaderModule)efm, "main", NULL },
             { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, tvm, "main", NULL },
             { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tcm, "main", NULL } };
         r = nvmtl_graphics_pipeline_make(out, stages, td ? 4 : 2, vib, nvib, via, nvia, vdiv, ndiv, td, rt, samples, hasDepth);
     }
     if (tcm) pvkDestroyShaderModule(g_dev, tcm, NULL);
     if (tvm) pvkDestroyShaderModule(g_dev, tvm, NULL);
+    if (efm) pvkDestroyShaderModule(g_dev, (VkShaderModule)efm, NULL);
     free(tcs); free(tvs);
     if (r != VK_SUCCESS || !out->pipe) {
         nvlog("vk: vkCreateGraphicsPipelines(AIR-to-NIR) -> %d", r);
