@@ -1,14 +1,15 @@
 #!/bin/bash
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # kept-port-stress/run_fc.sh OUTDIR NVK.dylib TRANSLATOR.dylib AIRSWEEP (round 18): gen_fc.py's function-constant
-# fragments compiled (Apple's metal -c, the installed bundle's AIR disassembler) and swept with their constant sets
-# (and without constants), the frontend's debug and the translator's planner (METAL2VULKAN_RETRY_DEBUG=1) kept:
-# OUTDIR/result.txt has KSELF (decided, SAME or DIFFERENT), DSC, "kept buffers:", the folding view's "k18 blocks" and
-# the planner's lines. Nothing runs on the GPU.
+# fragments (GEN=gen_call.py: gen_call.py's buffers passed to helpers) compiled (Apple's metal -c, the installed bundle's
+# AIR disassembler) and swept with their list's constant sets, the frontend's debug and the translator's planner
+# (METAL2VULKAN_RETRY_DEBUG=1) kept: OUTDIR/result.txt has KSELF (decided, SAME or DIFFERENT), DSC, "kept buffers:",
+# the folding view's "k18 blocks" and the planner's lines (tools/air-nir/kept_port_blocks.py compares the blocks).
+# Nothing runs on the GPU.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); OUT=${1:?outdir}; NVK=${2:?nvk}; X=${3:?translator}; SW=${4:?airsweep}
 mkdir -p "$OUT/air" "$OUT/ll" && cd "$OUT" || exit 2
-python3 -I "$HERE/gen_fc.py" > /dev/null || exit 2
+python3 -I "$HERE/${GEN:-gen_fc.py}" > /dev/null || exit 2
 D=/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/nvmtl-air-dis
 for f in src/*.metal; do n=$(basename "$f" .metal)
   xcrun -sdk macosx metal -c -o "air/$n.air" "$f" 2> "air/$n.err" || { echo "does not compile: $n"; continue; }
