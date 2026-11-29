@@ -179,6 +179,20 @@ kept_buffers(const char *text, const char *stage, const uint32_t *fi, const uint
    }
    if (nfc ? xtrans_fc(text, stage, fi, fs, fp, nfc, &spv, &n, e, en) : xtrans(text, stage, &spv, &n, e, en))
       return -1;
+   /* round 15: AIRSWEEP_SPV_DIR=<dir>: the translator's module as the plugin gets it (before the lowering), one file a
+    * function, named on a SPV line, for reading what decided its kept set offline (tools/air-nir/kept_facts.py) */
+   const char *sd = getenv("AIRSWEEP_SPV_DIR");
+   if (sd && *sd) {
+      static unsigned nspv;
+      char sp[1024];
+      snprintf(sp, sizeof sp, "%s/%06u.spv", sd, nspv++);
+      FILE *f = fopen(sp, "wb");
+      if (f) {
+         fwrite(spv, 1, n, f);
+         fclose(f);
+         printf("SPV\t%s\n", sp);
+      }
+   }
    int rc = xlower(spv, n, &low, &ln, e, en) ? -1 : 0;
    if (!rc && (nvmtl_air_nir_kept_buffers((const uint32_t *)low, ln / 4, mask) ||
                nvmtl_air_nir_kept_forms((const uint32_t *)low, ln / 4, bits, guarded))) {
