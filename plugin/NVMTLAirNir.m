@@ -310,6 +310,8 @@ void nvmtl_air_nir_note(NVMTLFunction *f, int road, BOOL variant, NSString *why,
 // rewrite does (NVMTL_AIR_NIR_FETCH_COPY: texel fetches of the copies, round 19); an older one leaves such a pipeline to
 // the SPIR-V road.
 static int nvmtl_air_nir_fetch_ok(void) { return g_air_nir_v6 && (!nvmtl_vk_fetch_copy_active() || g_air_nir_v13); }
+// Round 19: whether an amplified pipeline (multiview) may take the road: an NVK of version 13 (NVMTL_AIR_NIR_AMPLIFIED)
+int nvmtl_air_nir_amp_ok(void) { return nvmtl_air_nir_on() && g_air_nir_v13; }
 
 // A render stage (varyings given) is made with the device's robustness, as every render pipeline is; a kernel without
 // buffer robustness when compute pipelines are made so
@@ -369,10 +371,11 @@ static void nvmtl_air_nir_local(NVMTLFunction *f, uint32_t local[3])
 struct nvmtl_air_nir_kept { uint32_t mask, guarded; uint8_t bits[32]; };
 
 // a8: the A8Unorm colour attachments of the pipeline (round 13, version 11: NVMTL_AIR_NIR_A8_TARGETS)
+// amp: the pipeline's vertex amplification count (round 19, version 13: NVMTL_AIR_NIR_AMPLIFIED), 0 for none
 static int nvmtl_air_nir_translate(NVMTLFunction *f, NSDictionary *tgLen, uint32_t flags, const uint32_t local[3],
                                    NSDictionary<NSString *, NSNumber *> *varyings, NSDictionary *samplers,
                                    const struct nvmtl_air_nir_kept *descriptors, const uint32_t *tess, uint32_t a8,
-                                   struct nvmtl_air_nir_result *res)
+                                   uint32_t amp, struct nvmtl_air_nir_result *res)
 {
     memset(res, 0, sizeof *res); res->size = sizeof *res;
     const char *text = f->_air.UTF8String;
@@ -432,6 +435,7 @@ static int nvmtl_air_nir_translate(NVMTLFunction *f, NSDictionary *tgLen, uint32
     }
     if (tess) { req.tess_spacing = tess[0]; req.tess_order = tess[1]; }   /* read with NVMTL_AIR_NIR_TESS only */
     if (a8) { req.flags |= NVMTL_AIR_NIR_A8_TARGETS; req.a8_targets = a8; }
+    if (amp > 1) { req.flags |= NVMTL_AIR_NIR_AMPLIFIED; req.amplification_count = amp; }
     // round 13: the GL uniform buffer's slot for the GL uniform-buffer variant (nvmtl_air_nir_gl_variant)
     if (flags & NVMTL_AIR_NIR_GL_UNIFORM) req.gl_uniform_buffer = nvmtl_gl_uniform_index(f);
     // round 13: a kernel's stage-input layout (nvmtl_kernel_with_stage_in)
@@ -593,7 +597,9 @@ static int nvmtl_air_nir_shader_with(NVMTLFunction *f, NSDictionary *tgLen, uint
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     // an A8Unorm target's fragment stage: its mask is in its key (stageKey "a8"), round 13
     const uint32_t a8 = [stageKey[@"a8"] isKindOfClass:[NSNumber class]] ? [stageKey[@"a8"] unsignedIntValue] : 0;
-    const int st = nvmtl_air_nir_translate(f, tgLen, flags, local, varyings, samplers, descriptors, tk ? tess : NULL, a8, res);
+    // round 19: an amplified pipeline's stage: its count is in its key (stageKey "amp")
+    const uint32_t amp = [stageKey[@"amp"] isKindOfClass:[NSNumber class]] ? [stageKey[@"amp"] unsignedIntValue] : 0;
+    const int st = nvmtl_air_nir_translate(f, tgLen, flags, local, varyings, samplers, descriptors, tk ? tess : NULL, a8, amp, res);
     if (warm && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 >= nvmtl_fcwarm_record_ns())
         nvmtl_nirwarm_record(nvmtl_air_state(f->_air), @"nir1", tail);
     if (st != NVMTL_AIR_NIR_OK) {
@@ -1233,6 +1239,9 @@ int nvmtl_air_nir_render_pipeline(NVMTLFunction *vf, NVMTLFunction *ff, const nv
         const char *flip = getenv("NVMTL_TESS_ORDER_FLIP"); const int fl = flip && *flip == '1';
         vkey[@"tess"] = @[ @(td->partition == 2 ? 3u : td->partition == 3 ? 2u : 1u), @(((td->winding == 0) != fl) ? 5u : 4u) ];
     }
+    // round 19 (version 13): an amplified pipeline (its view mask the views of its count): both stages read the view index
+    const uint32_t amp = rt->view_mask ? (uint32_t)__builtin_popcount(rt->view_mask) : 0;
+    if (amp > 1) vkey[@"amp"] = @(amp);
     // round 14: no fragment function: the SPIR-V road's empty fragment module stands in (nvmtl_vk_pipeline_create_nir)
     const BOOL noFrag = ff == nvmtl_empty_fragment();
     uint32_t remap[128]; uint8_t have[128];
@@ -1246,7 +1255,8 @@ int nvmtl_air_nir_render_pipeline(NVMTLFunction *vf, NVMTLFunction *ff, const nv
                              vf->_samplerStates, &vres, &vn, &stageWhy, &path, &memoKey, &vhit, &vk8)) {
         *why = [NSString stringWithFormat:@"vertex %@: %@", vf->_fname, stageWhy ?: @"?"]; return -1; }
     // round 13: a pipeline with A8Unorm attachments, its fragment stage storing alpha in their red lanes (version 11)
-    NSDictionary *fkey = rt->a8_mask ? @{ @"stage": @"fragment", @"a8": @(rt->a8_mask) } : @{ @"stage": @"fragment" };
+    NSMutableDictionary *fkey = [(rt->a8_mask ? @{ @"stage": @"fragment", @"a8": @(rt->a8_mask) } : @{ @"stage": @"fragment" }) mutableCopy];
+    if (amp > 1) fkey[@"amp"] = @(amp);
     if (noFrag) { memset(&fres, 0, sizeof fres); fres.size = sizeof fres; fres.stage = NVMTL_AIR_NIR_STAGE_FRAGMENT; fhit = YES; }
     else if (nvmtl_air_nir_shader(ff, nil, NVMTL_AIR_NIR_ALIGN4, one, fv, fkey,
                              ff->_samplerStates, &fres, &fn, &stageWhy, &path, &memoKey, &fhit, &fk8)) {
@@ -1418,7 +1428,7 @@ static NSDictionary *nvmtl_air_nir_function_reflection(NVMTLFunction *f, NSStrin
     // round 13: for its reflection only (NVMTL_AIR_NIR_REFLECT_ONLY, not in the keys): a kernel's [[stage_in]] members, whose
     // layout only a pipeline gives, read 0 and the result is not kept as the kernel's NIR (NVMTL_AIR_NIR_RES_NO_PIPELINE)
     const int st = nvmtl_air_nir_translate(f, nil, flags | NVMTL_AIR_NIR_REFLECT | (g_air_nir_v11 ? NVMTL_AIR_NIR_REFLECT_ONLY : 0),
-                                           local, nil, nil, NULL, NULL, 0, &res);
+                                           local, nil, nil, NULL, NULL, 0, 0, &res);
     if (warm && tail && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 >= nvmtl_fcwarm_record_ns())
         nvmtl_nirwarm_record(ad, @"nrf1", tail);
     NSString *kpath = nil, *kmemo = nil;

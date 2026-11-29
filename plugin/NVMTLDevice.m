@@ -2456,6 +2456,30 @@ static NVMTLFunction *nvmtl_function_with_spirv(NVMTLFunction *src, NSData *spv)
     f->_refl = src->_refl; f->_airNames = src->_airNames; f->_arguments = src->_arguments; f->_embedded = src->_embedded; return f;
 }
 
+// Vertex amplification's SPIR-V road (NVMTL_VERTEX_AMPLIFICATION=1): both stages re-translated for `want` views so the
+// view index reads the Vulkan view index (a stage with no AIR left is already a variant and is used as it is); the vertex
+// module's refusals (tessellation, a written layer or viewport index). nil, or why the pipeline is refused.
+static NSString *nvmtl_amp_spirv_variants(NVMTLFunction **vf, NVMTLFunction **ffx, NVMTLFunction *ff, BOOL noFrag, uint32_t a8mask, uint32_t want) {
+    NSData *vspa = nvmtl_function_spirv(*vf, "vertex amplification");
+    if (nvmtl_spirv_tess_info(vspa.bytes, vspa.length, &(uint32_t){0}, &(uint32_t){0}))
+        return @"pipeline: REFUSED - vertex amplification with tessellation is not carried";
+    const char *mvwhy = nvmtl_mv_vertex_refusal(vspa.bytes, vspa.length / 4);
+    if (mvwhy) return [NSString stringWithFormat:@"pipeline: REFUSED - %s (%@)", mvwhy, (*vf)->_fname];
+    NSString *mw = nil;
+    if ((*vf)->_air) {
+        NSData *va = nvmtl_translate_samplers_amp(*vf, nil, 0, want, &mw);
+        if (!va) return [NSString stringWithFormat:@"pipeline: amplified variant of %@ REFUSED: %@", (*vf)->_fname, mw ?: @"?"];
+        *vf = nvmtl_function_with_spirv(*vf, va);
+    }
+    if (!noFrag && ff->_air) {
+        NSData *fa = nvmtl_translate_samplers_amp(ff, nil, a8mask, want, &mw);
+        if (!fa) return [NSString stringWithFormat:@"pipeline: amplified variant of %@ REFUSED: %@", ff->_fname, mw ?: @"?"];
+        *ffx = nvmtl_function_with_spirv(ff, fa);
+    }
+    return nil;
+}
+int nvmtl_air_nir_amp_ok(void);
+
 void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
 // One line per function the first time it goes into a pipeline: the kernel/stage name, the FNV-1a of its SPIR-V (what a
 // per-kernel GPU profile keys a row on) and the sha256 of its AIR (what the translator caches key a module on), so a
@@ -2628,28 +2652,17 @@ void nvmtl_air_nir_render_note(NVMTLFunction *vf, NVMTLFunction *ff, BOOL road, 
     }
     // Vertex amplification (NVMTL_VERTEX_AMPLIFICATION=1): the descriptor's maxVertexAmplificationCount is the number of
     // views the pipeline's render pass runs. Both stages are re-translated for that count so the view index reads the
-    // Vulkan view index; a stage with no AIR left is already a variant and is used as it is.
+    // Vulkan view index; a stage with no AIR left is already a variant and is used as it is. Round 19: with an NVK of
+    // version 13 the road makes the pipeline from both stages' AIR first (NVMTL_AIR_NIR_AMPLIFIED, its view mask the
+    // same); the translator's variants are made only if it does not (ampWant below).
+    uint32_t ampWant = 0;
     if (nvmtl_vk_multiview_views() && [d respondsToSelector:@selector(maxVertexAmplificationCount)] && d.maxVertexAmplificationCount > 1) {
         const uint32_t want = (uint32_t)d.maxVertexAmplificationCount, mask = nvmtl_mv_mask_for_count(want, nvmtl_vk_multiview_views());
         if (!mask) return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: REFUSED - vertex amplification count %u is more views than this device can run in one pass (%u)", want, nvmtl_vk_multiview_views()]);
-        NSData *vspa = nvmtl_function_spirv(vf, "vertex amplification");
-        if (nvmtl_spirv_tess_info(vspa.bytes, vspa.length, &(uint32_t){0}, &(uint32_t){0}))
-            return nvmtl_fail(err, @"pipeline: REFUSED - vertex amplification with tessellation is not carried");
-        const char *mvwhy = nvmtl_mv_vertex_refusal(vspa.bytes, vspa.length / 4);
-        if (mvwhy) return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: REFUSED - %s (%@)", mvwhy, vf->_fname]);
-        NSString *mw = nil;
-        if (vf->_air) {
-            NSData *va = nvmtl_translate_samplers_amp(vf, nil, 0, want, &mw);
-            if (!va) return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: amplified variant of %@ REFUSED: %@", vf->_fname, mw ?: @"?"]);
-            vf = nvmtl_function_with_spirv(vf, va);
-        }
-        if (!noFrag && ff->_air) {
-            NSData *fa = nvmtl_translate_samplers_amp(ff, nil, a8mask, want, &mw);
-            if (!fa) return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: amplified variant of %@ REFUSED: %@", ff->_fname, mw ?: @"?"]);
-            ffx = nvmtl_function_with_spirv(ff, fa);
-        }
+        if (nvmtl_air_nir_amp_ok() && vf->_air.length && (noFrag || ff->_air.length)) ampWant = want;
+        else { NSString *aw = nvmtl_amp_spirv_variants(&vf, &ffx, ff, noFrag, a8mask, want); if (aw) return nvmtl_fail(err, aw); }
         rt.view_mask = mask;
-        static _Atomic unsigned nmv; if (atomic_fetch_add(&nmv, 1) < 8) nvlog("pipeline: vertex amplification %u views (mask 0x%x) for %s / %s", want, mask, vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?");
+        static _Atomic unsigned nmv; if (atomic_fetch_add(&nmv, 1) < 8) nvlog("pipeline: vertex amplification %u views (mask 0x%x) for %s / %s%s", want, mask, vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?", ampWant ? " (the road first)" : "");
     }
     // a descriptor without rasterSampleCount answers the older sampleCount message, sent by name since that property is deprecated
     uint32_t rsc = (uint32_t)([d respondsToSelector:@selector(rasterSampleCount)] ? d.rasterSampleCount : ((NSUInteger (*)(id, SEL))objc_msgSend)(d, @selector(sampleCount))); if (!rsc) rsc = 1;
@@ -2659,8 +2672,8 @@ void nvmtl_air_nir_render_note(NVMTLFunction *vf, NVMTLFunction *ff, BOOL road, 
       // amplified: its stages are the translator's multiview variants (above). Round 14: a descriptor that asks for
       // amplification while the plugin does not amplify (NVMTL_VERTEX_AMPLIFICATION unset, or no multiview) keeps the
       // ordinary stages on the SPIR-V road as well (the id 0, the count 1), which the road reads the same way: it takes it
-      const BOOL amplified = rt.view_mask != 0 || (nvmtl_vk_multiview_views() && [d respondsToSelector:@selector(maxVertexAmplificationCount)] &&
-                                                   d.maxVertexAmplificationCount > 1);
+      const BOOL amplified = !ampWant && (rt.view_mask != 0 || (nvmtl_vk_multiview_views() && [d respondsToSelector:@selector(maxVertexAmplificationCount)] &&
+                                                                d.maxVertexAmplificationCount > 1));
       // a post-tessellation vertex function, as its reflection says (the frontend's for one made without the translator,
       // the translator's otherwise): the pipeline's tessellation as the SPIR-V road makes it below, or that road's refusal
       NSDictionary *vtr = nvmtl_function_reflection(vf)[@"tessellation"];
@@ -2668,7 +2681,9 @@ void nvmtl_air_nir_render_note(NVMTLFunction *vf, NVMTLFunction *ff, BOOL road, 
       const uint32_t vpt = !tess ? 0 : [vtr[@"domain"] isEqual:@"Quad"] ? 2 : [vtr[@"domain"] isEqual:@"Triangle"] ? 1 : 0;
       nvk_tess_desc rtd; memset(&rtd, 0, sizeof rtd);
       NSString *tessNo = !tess ? nil : vpt ? nvmtl_tess_desc_make(vf, d, vpt, 0, &rtd) : @"a patch domain the plugin does not draw";
-      const BOOL onNir = nvmtl_air_nir_render_wanted(vf, ff, noFrag, a8mask, amplified, samplePayload, tess, &nirWhy) &&
+      // round 19: an amplified post-tessellation pipeline is refused below, as the SPIR-V road refuses it
+      if (ampWant && tess) nirWhy = @"vertex amplification with tessellation (refused on the SPIR-V road)";
+      const BOOL onNir = !(ampWant && tess) && nvmtl_air_nir_render_wanted(vf, ff, noFrag, a8mask, amplified, samplePayload, tess, &nirWhy) &&
                          (!tessNo || (nirWhy = tessNo, NO)) &&
                          !nvmtl_air_nir_render_pipeline(vf, ff, &rt, vin.nattr ? &vin : NULL, rsc, vdesc, tess ? &rtd : NULL, &ps->_p, &nirWhy);
       nvmtl_air_nir_render_note(vf, noFrag ? nil : ff, onNir, onNir ? nil : nirWhy, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
@@ -2682,7 +2697,9 @@ void nvmtl_air_nir_render_note(NVMTLFunction *vf, NVMTLFunction *ff, BOOL road, 
       }
       // a pixel-sampler variant's stages made for the road only (NVMTLAirNir.m): the translator's variant is made instead
       if (vf->_roadOnly || ff->_roadOnly)
-          return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: the AIR-to-NIR road does not make this sampler variant: %@", nirWhy ?: @"?"]); }
+          return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: the AIR-to-NIR road does not make this sampler variant: %@", nirWhy ?: @"?"]);
+      // round 19: an amplified pipeline the road did not make: the translator's variants now, as before
+      if (ampWant) { NSString *aw = nvmtl_amp_spirv_variants(&vf, &ffx, ff, noFrag, a8mask, ampWant); if (aw) return nvmtl_fail(err, aw); } }
     // The SPIR-V road: a stage newFunctionWithName: made without the translator (phase 4) is translated now; behind the
     // pipeline's crash marker (round 13, NVMTLAirNir.m nvmtl_compile_mark), until the pipeline is made or refused
     char spvMark[PATH_MAX];

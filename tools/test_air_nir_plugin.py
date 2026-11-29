@@ -138,6 +138,15 @@ def fetch_copy_road(s):
     return ('return g_air_nir_v6 && (!nvmtl_vk_fetch_copy_active() || g_air_nir_v13);' in an and
             'nvmtl_air_nir_fetch_ok() && nvmtl_vk_fetch_copy_active() ? NVMTL_AIR_NIR_FETCH_COPY : 0' in an and
             'out->fetch_copy = nvmtl_fetch_copy_on() ? cin : 0;' in vk and 'sl2[3] = g_fcopyLayout; nsl = 4;' in vk)
+# round 19 (version 13): an amplified pipeline takes the road first (NVMTL_AIR_NIR_AMPLIFIED, its view mask), the
+# translator's variants only when it does not; amplification with tessellation stays refused as the SPIR-V road's
+def amp_road(s):
+    dv, an, vk = strip_comments(s["plugin/NVMTLDevice.m"]), strip_comments(s["plugin/NVMTLAirNir.m"]), strip_comments(s["plugin/nvmtl_vk.c"])
+    return ('if (nvmtl_air_nir_amp_ok() && vf->_air.length && (noFrag || ff->_air.length)) ampWant = want;' in dv and
+            'if (ampWant) { NSString *aw = nvmtl_amp_spirv_variants(&vf, &ffx, ff, noFrag, a8mask, ampWant); if (aw) return nvmtl_fail(err, aw); }' in dv and
+            'const BOOL onNir = !(ampWant && tess) &&' in dv and
+            'if (amp > 1) { req.flags |= NVMTL_AIR_NIR_AMPLIFIED; req.amplification_count = amp; }' in an and
+            vk.count('out->view_mask = g_mv_views ? rt->view_mask : 0u;') == 2)
 def sample_positions_road(s):
     an = strip_comments(s["plugin/NVMTLAirNir.m"])
     return 'if (samplePayload && samplePayload != [NSNull null] && !g_air_nir_v13)' in an
@@ -406,6 +415,8 @@ CHECKS = [
     ("with fetch by copies, a version-13 NVK reads [[color(n)]] through the copies on the road (round 19)", fetch_copy_road,
      ("plugin/NVMTLAirNir.m", 'return g_air_nir_v6 && (!nvmtl_vk_fetch_copy_active() || g_air_nir_v13);',
       'return g_air_nir_v6 && !nvmtl_vk_fetch_copy_active();')),
+    ("an amplified pipeline takes the road first with a version-13 NVK, the translator's variants only after (round 19)", amp_road,
+     ("plugin/NVMTLDevice.m", 'const BOOL onNir = !(ampWant && tess) &&', 'const BOOL onNir =')),
     ("programmable sample positions take the road with a version-13 NVK (round 19)", sample_positions_road,
      ("plugin/NVMTLAirNir.m", 'if (samplePayload && samplePayload != [NSNull null] && !g_air_nir_v13)',
       'if (samplePayload && samplePayload != [NSNull null])')),

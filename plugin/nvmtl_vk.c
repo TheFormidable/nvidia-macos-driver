@@ -7144,7 +7144,7 @@ static int nvmtl_vk_pipeline_create_nir_layout(void *vnir, const struct nvmtl_ai
     out->has_depth = hasDepth; out->dfmt = rt->dfmt; out->cfmt = rt->ncol ? rt->cfmt[0] : 0u; out->samples = samples;
     out->ncol = rt->ncol; memcpy(out->cfmts, rt->cfmt, sizeof out->cfmts);
     out->has_stencil = rt->dfmt >= VK_FORMAT_S8_UINT && rt->dfmt <= VK_FORMAT_D32_SFLOAT_S8_UINT;
-    out->view_mask = 0;
+    out->view_mask = g_mv_views ? rt->view_mask : 0u;   /* round 19: an amplified pipeline's views, as the SPIR-V road's */
     for (uint32_t i = 0; samples > 1 && i < rt->ncol; i++) if (rt->cfmt[i]) out->rmask |= 1u << i;
     if (nvmtl_air_nir_masks(vres, out->gmask[0], &out->stex_hi[0], out->tbm[0]) ||
         nvmtl_air_nir_masks(fres, out->gmask[1], &out->stex_hi[1], out->tbm[1])) {

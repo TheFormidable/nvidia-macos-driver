@@ -249,6 +249,15 @@
                                                  * pixel's position converted to integers (FragCoord.xy), level 0, where
                                                  * the plugin binds the copy of attachment n. An older NVK ignores it and
                                                  * reads an input attachment. */
+#define NVMTL_AIR_NIR_AMPLIFIED     (1u << 29)  /* the pipeline amplifies vertices into amplification_count views (the
+                                                 * plugin's multiview, NVMTL_VERTEX_AMPLIFICATION=1): [[amplification_id]]
+                                                 * reads the view index (in a fragment function too, flat) and
+                                                 * [[amplification_count]] the count, as the translator's variant with its
+                                                 * vertex_amplification_count reads them (stage_input/mod.rs: BuiltIn
+                                                 * ViewIndex); a vertex function that writes [[render_target_array_index]]
+                                                 * or [[viewport_array_index]] is refused, as the plugin refuses such a
+                                                 * variant (nvmtl_mv_vertex_refusal). An older NVK ignores it and reads 0
+                                                 * and 1 (the plugin then gives it no amplified pipeline). */
 
 /* request.descriptor_elem_bits[n]: elements of more than one scalar width, typed member by member (round 11) */
 #define NVMTL_AIR_NIR_ELEM_MIXED     1u
@@ -339,7 +348,8 @@ struct nvmtl_air_nir_request {
    /* Since version 7, read only with NVMTL_AIR_NIR_DESCRIPTORS and a size that reaches it: bit n, [[buffer(n)]] is a
     * storage-buffer descriptor in the translator's module as the plugin lowers it (NVMTL_AIR_NIR_DESCRIPTORS) */
    uint32_t descriptor_buffers;
-   uint32_t reserved7;
+   uint32_t amplification_count;     /* since version 13, read only with NVMTL_AIR_NIR_AMPLIFIED (reserved before, 0): the
+                                      * pipeline's vertex amplification count, 2 or more */
 
    /* Since version 8, read only with NVMTL_AIR_NIR_TESS and a size that reaches them: a post-tessellation vertex
     * function's spacing and vertex order, the SPIR-V execution modes the plugin sets on the translator's module

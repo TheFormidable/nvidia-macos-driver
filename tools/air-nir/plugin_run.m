@@ -977,9 +977,13 @@ median(double *v, unsigned n)
 }
 
 static id<MTLTexture>
-rtarget(MTLPixelFormat f)
+rtarget_layers(MTLPixelFormat f, unsigned layers)
 {
    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:RW height:RH mipmapped:NO];
+   if (layers > 1) {   /* round 19: an amplified pass's layered target */
+      td.textureType = MTLTextureType2DArray;
+      td.arrayLength = layers;
+   }
    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
    td.storageMode = MTLStorageModePrivate;
    id<MTLTexture> t = [dev newTextureWithDescriptor:td];
@@ -989,6 +993,7 @@ rtarget(MTLPixelFormat f)
    }
    return t;
 }
+static id<MTLTexture> rtarget(MTLPixelFormat f) { return rtarget_layers(f, 1); }
 
 static unsigned
 rbpp(MTLPixelFormat f)
@@ -1026,6 +1031,8 @@ rencode(id<MTLCommandBuffer> cb, const struct rtest *t, struct rrun *r, id<MTLRe
    }
    if (t->spos)   /* round 19: programmable sample positions */
       [rp setSamplePositions:t->spos count:t->samples];
+   if (t->views > 1)   /* round 19: an amplified pass over the targets' layers */
+      rp.renderTargetArrayLength = t->views;
    if (depth) {
       rp.depthAttachment.texture = depth;
       rp.depthAttachment.loadAction = MTLLoadActionClear;
@@ -1056,6 +1063,12 @@ rencode(id<MTLCommandBuffer> cb, const struct rtest *t, struct rrun *r, id<MTLRe
    }
    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
    [re setRenderPipelineState:ps];
+   if (t->views > 1) {   /* round 19: view i to layer i, viewport 0 */
+      MTLVertexAmplificationViewMapping m[8];
+      for (unsigned v = 0; v < t->views && v < 8; v++)
+         m[v] = (MTLVertexAmplificationViewMapping){ 0, v };
+      [re setVertexAmplificationCount:t->views viewMappings:m];
+   }
    if (ds)
       [re setDepthStencilState:ds];
    if (t->stencil)
@@ -1108,9 +1121,10 @@ rreadback(id<MTLCommandBuffer> cb, const struct rtest *t, struct rrun *r, id<MTL
    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
    for (unsigned i = 0; i < RMAXCOL; i++)
       if (col[i])
-         [be copyFromTexture:col[i] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(RW, RH, 1)
-                    toBuffer:r->back[i] destinationOffset:0 destinationBytesPerRow:(NSUInteger)RW * rbpp(t->col[i])
-     destinationBytesPerImage:(NSUInteger)RW * RH * rbpp(t->col[i])];
+         for (unsigned l = 0; l < (t->views > 1 ? t->views : 1u); l++)   /* round 19: each layer of an amplified pass's */
+            [be copyFromTexture:col[i] sourceSlice:l sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(RW, RH, 1)
+                       toBuffer:r->back[i] destinationOffset:(NSUInteger)l * RW * RH * rbpp(t->col[i]) destinationBytesPerRow:(NSUInteger)RW * rbpp(t->col[i])
+        destinationBytesPerImage:(NSUInteger)RW * RH * rbpp(t->col[i])];
    if (depth && t->stencil) {   /* round 13: a depth-stencil target, each plane on its own */
       [be copyFromTexture:depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(RW, RH, 1)
                  toBuffer:r->dback destinationOffset:0 destinationBytesPerRow:(NSUInteger)RW * 4 destinationBytesPerImage:(NSUInteger)RW * RH * 4
@@ -1191,6 +1205,8 @@ run_render_test(const struct rtest *t)
       d.stencilAttachmentPixelFormat = t->depth;
    if (t->prim == MTLPrimitiveTypePoint)
       d.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
+   if (t->views > 1)   /* round 19 */
+      d.maxVertexAmplificationCount = t->views;
    if (t->pdesc)
       t->pdesc(d);
    if (t->tess) {
@@ -1277,7 +1293,7 @@ run_render_test(const struct rtest *t)
    id<MTLTexture> col[RMAXCOL] = { nil }, depth = nil;
    for (unsigned i = 0; i < RMAXCOL; i++)
       if (t->col[i]) {
-         col[i] = rtarget(t->col[i]);
+         col[i] = rtarget_layers(t->col[i], t->views);
          if (t->samples > 1) {   /* round 13: the multisampled target the pass draws into, resolved into col[i] */
             MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t->col[i] width:RW height:RH mipmapped:NO];
             md.textureType = MTLTextureType2DMultisample;
@@ -1286,7 +1302,7 @@ run_render_test(const struct rtest *t)
             md.storageMode = MTLStorageModePrivate;
             r.mscol[i] = [dev newTextureWithDescriptor:md];
          }
-         r.back[i] = rbuf(NULL, (size_t)RW * RH * rbpp(t->col[i]));
+         r.back[i] = rbuf(NULL, (size_t)RW * RH * rbpp(t->col[i]) * (t->views > 1 ? t->views : 1u));
       }
    if (t->depth) {
       depth = rtarget(t->depth);
@@ -1373,7 +1389,7 @@ run_render_test(const struct rtest *t)
             snprintf(dp, sizeof dp, "%s/%s.att%u.bin", out_dir, name, i);
             FILE *df = fopen(dp, "wb");
             if (df) {
-               fwrite(r.back[i].contents, 1, (size_t)RW * RH * rbpp(t->col[i]), df);
+               fwrite(r.back[i].contents, 1, (size_t)RW * RH * rbpp(t->col[i]) * (t->views > 1 ? t->views : 1u), df);   /* every layer */
                fclose(df);
             }
          }

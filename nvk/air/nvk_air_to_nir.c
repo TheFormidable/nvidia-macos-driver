@@ -2297,6 +2297,20 @@ air_tess_cp_call(struct air_tr *t, LLVMValueRef call)
    air_set_val(t, call, agg);
 }
 
+/* Round 19: the pipeline's vertex amplification count (NVMTL_AIR_NIR_AMPLIFIED, version 13), 1 without it */
+static uint32_t
+air_amplification_count(struct air_tr *t)
+{
+   if (!(t->req->flags & NVMTL_AIR_NIR_AMPLIFIED) ||
+       t->req->size < offsetof(struct nvmtl_air_nir_request, amplification_count) + sizeof(t->req->amplification_count))
+      return 1;
+   if (t->req->amplification_count < 2 || t->req->amplification_count > 32)
+      air_refuse(t, NVMTL_AIR_NIR_BAD_REQUEST, "an amplification count of %u", t->req->amplification_count);
+   if (t->tess)
+      unsupported(t, "vertex amplification with tessellation is not carried");
+   return t->req->amplification_count;
+}
+
 /* A vertex or fragment function's argument that is a stage input or a builtin: true when a is one */
 static bool
 air_bind_stage_input(struct air_tr *t, const struct air_arg *a, unsigned i)
@@ -2318,7 +2332,20 @@ air_bind_stage_input(struct air_tr *t, const struct air_arg *a, unsigned i)
       struct air_type ty = air_type_of(t, lty);
       if (ty.is_pointer || ty.is_float || ty.components != 1 || air_is_aggregate(lty) || ty.bits < 8 || ty.bits > 64)
          unsupported(t, "%s of type %s", k, a->type_name ? a->type_name : "?");
-      air_set(t, a->param, nir_imm_intN_t(b, !strcmp(k, "air.amplification_count") ? 1 : 0, ty.bits), AIR_VALUE, 0);
+      const uint32_t count = air_amplification_count(t);
+      if (!strcmp(k, "air.amplification_count")) {
+         air_set(t, a->param, nir_imm_intN_t(b, count, ty.bits), AIR_VALUE, 0);
+         return true;
+      }
+      if (count == 1) {
+         air_set(t, a->param, nir_imm_intN_t(b, 0, ty.bits), AIR_VALUE, 0);
+         return true;
+      }
+      /* round 19 (version 13, NVMTL_AIR_NIR_AMPLIFIED): the translator's variant for the count reads a uint Input with
+       * BuiltIn ViewIndex (Flat in a fragment function), converted to the argument's type (LoadVarConverted), which
+       * spirv_to_nir makes the view index system value */
+      nir_def *v = air_sysval(t, SYSTEM_VALUE_VIEW_INDEX, glsl_uint_type());
+      air_set(t, a->param, ty.bits == 32 ? v : nir_u2uN(b, v, ty.bits), AIR_VALUE, 0);
       return true;
    }
    /* Round 13: a fragment's [[viewport_array_index]], as the translator reads it (stage_input/mod.rs: a flat uint Input
@@ -2622,6 +2649,12 @@ air_bind_outputs(struct air_tr *t)
             slot = VARYING_SLOT_VAR0 + air_varying_location(t, semantic ? semantic : name, location);
          else
             unsupported(t, "the vertex output %s (%s)", kind, type_name ? type_name : "?");
+         /* round 19: an amplified pipeline's vertex stage, as the plugin refuses the SPIR-V road's (nvmtl_multiview.h
+          * nvmtl_mv_vertex_refusal of the module's BuiltIn Layer or ViewportIndex) */
+         if (slot == VARYING_SLOT_LAYER && air_amplification_count(t) > 1)
+            unsupported(t, "the vertex shader writes the render target array index, which Vulkan forbids under multiview");
+         if (slot == VARYING_SLOT_VIEWPORT && air_amplification_count(t) > 1)
+            unsupported(t, "the vertex shader writes the viewport array index, which Vulkan forbids under multiview");
       } else {
          if (!strcmp(kind, "air.render_target")) {
             if (rt >= 8)
