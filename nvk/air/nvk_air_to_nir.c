@@ -4522,10 +4522,22 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
             K16_NO("a helper with branches called where its splice is not ported");
       }
       /* part 2: a buffer's pointer passed to a helper may be a byte cursor the emitter refuses to pass, whose call it
-       * splices and emits again with the relooper feed (emit_tiers.rs inline_cursor_call_sites): not ported */
-      for (unsigned a = 0; k.phis && a < L.LLVMGetNumArgOperands(i); a++)
-         if (air_pre_mask(p->ptr, L.LLVMGetOperand(i, a)))
+       * splices and emits again with the relooper feed (emit_tiers.rs inline_cursor_call_sites): not ported. Round 18,
+       * part 2: a pointer that is a function's parameter itself (the entry's buffer argument, or the parameter of a
+       * helper it was passed to) is no cursor. emitter/body/calls.rs refuses an argument the emitter keeps in
+       * unmodeled_pointers with a modelable raw offset, where the callee dereferences the parameter; a name enters
+       * unmodeled_pointers only as the result of an instruction (index_ptr.rs define_unmodeled_pointer_value and
+       * define_unmodeled_byte_pointer_value, emit_unmodeled_byte_pointer_copy; gep_provenance.rs's raw GEPs; the casts,
+       * selects, phis, freezes and calls that carry one in core_inst.rs, select.rs, select_gep.rs, phi_merge.rs,
+       * freeze_unary.rs, calls.rs, air_calls.rs), never a parameter, and raw_device_call_arg_id, which takes a raw
+       * buffer's argument first, finds every such call's constant offset the parameter's own (0): the call is emitted
+       * with the pointer, no splice, no relooper feed, and the spliced helper's access chains are the caller's buffer's
+       * (air_k16_chain follows the parameter to its call sites) */
+      for (unsigned a = 0; k.phis && a < L.LLVMGetNumArgOperands(i); a++) {
+         LLVMValueRef arg = L.LLVMGetOperand(i, a);
+         if (air_pre_mask(p->ptr, arg) && !L.LLVMIsAArgument(arg))
             K16_NO("a buffer pointer passed to a helper with branches present");
+      }
       struct hash_entry *ce = _mesa_hash_table_search(k.calls, callee);
       struct util_dynarray *sites = ce ? ce->data : NULL;
       if (!sites) {
