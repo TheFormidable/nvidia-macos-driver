@@ -1,5 +1,65 @@
 # Changelog
 
+## 3.0.36
+
+**AIR to NIR, round 15** (not released; packaged and signed for the owner's RTX 5050). The code of 3.0.35, with this
+round's documentation. The kept buffers are still the translator's answer.
+
+### What changed
+
+- Nothing in the driver since 3.0.35. `docs/AIR-TO-NIR.md` has round 15: what decides each kept buffer in the
+  translator's modules, by class, and which parts of its native emitter an exact port has to reproduce.
+
+### What ran where
+
+As 3.0.35, again at the final commit (2026-11-29; the four fault counters 0 before and after every run; WindowServer
+logged no GPU error): the same counts on the card and the same sweeps.
+
+## 3.0.35
+
+**AIR to NIR, round 15, checkpoint** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.34.
+SecurityAgent's RenderBox custom effects take the road: the frontend now reads a linked text as the translator reads it,
+and stores a texture handle into a local object as the translator stores it. NVK's AIR-to-NIR ABI is unchanged (version
+12); the translator is unchanged.
+
+### What changed
+
+- **The globals the translator never reads, and its order of static initializers.** A RenderBox custom effect is a
+  fragment with an effect function linked into it. The translator's link gives `@llvm.global_ctors` twice, the
+  fragment's and the effect's. The road refused it as a global defined twice: these were the only SPIR-V pipelines on
+  the desktop at 3.0.34's boot (SecurityAgent). The road now leaves out `@llvm.global_ctors`, `@llvm.global_dtors`,
+  `@llvm.used` and `@llvm.compiler.used` as the translator does, and runs the static initializers as it does: every
+  function of the section `air.static_init`, in the order the text defines them. Test: `r_linkctor` (a fragment and a
+  linked visible function, each with its own static initializer from a function constant).
+- **A texture handle stored into a local object.** Two of RenderBox's effects store their textures into a local
+  structure next to an array a loop fills, then sample the arguments themselves. The translator stores such a pointer as
+  a 64-bit null and keeps the object aside; the road now stores the same eight zero bytes. A load of that field as a
+  handle stays refused. Test: `r_texlocal`.
+- A linked function's SPIR-V line in the system log says "made with the translator at the link".
+- Tools: `airsweep` finds the functions of a linked text that LLVM refuses for those globals, and with
+  `AIRSWEEP_SPV_DIR` writes the translator's module of every function it asks for kept buffers.
+  `tools/air-nir/kept_facts.py` walks those modules as the translator's wrapper does and says what decided each buffer
+  (equal to the translator's kept sets for all 444 of the AIR cache's asking functions).
+- Not changed: the kept buffers are the translator's answer (the retry). Their exact port needs the native emitter's CFG
+  construction, its local variables and its buffer typing; it is not done.
+
+### What ran where
+
+On the RTX 5050 (2026-11-29, macOS 26.7.3; the development plugin, this tree's NVK and round 14's translator, 3.0.34
+installed; the four fault counters were 0 before and after every run; WindowServer logged no GPU error):
+- With the road on, 158 tests pass three times, once from the first run's caches; on the SPIR-V road, 157.
+- With corrupted outputs, every test that dispatches or draws fails on both roads.
+- Compute with buffer robustness: 90 on each road.
+- Attachments equal on both roads byte for byte: 40 render and 5 tile.
+- With `PLUGIN_RUN_NO_SPIRV=1`, only the same 23 tests whose buffers are indexed with data make SPIR-V on the road.
+- Each new test fails with 3.0.34's NVK.
+
+Offline, the AIR cache:
+- 5,929 of 10,814 functions translate with reflections equal to the translator's, 0 different.
+- The refusals other than missing constants: 55, as in 3.0.34.
+- RenderBox's custom effect linked with each of its three effects by the translator's own link: 7 reflections equal,
+  0 different.
+
 ## 3.0.34
 
 **AIR to NIR, round 14** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.33. A sampled cube

@@ -22,6 +22,7 @@ translator"). NVMTL_AIR_NIR=0 turns all of it off; it is off in WindowServer for
 | `tools/air-nir/` | `run.sh`, `airtest.c` and two fixtures: the Linux test |
 | `tools/air-nir/metal/`, `airrun.c`, `run-mac.sh` | the test on the card (macOS): Metal kernels, run and checked against the CPU |
 | `tools/air-nir/airsweep.c`, `sweep.py` | every compute kernel of the plugin's AIR cache through the frontend and NAK, no dispatch |
+| `tools/air-nir/kept_facts.py` | round 15: what decided each kept buffer in the translator's modules (`airsweep` `AIRSWEEP_SPV_DIR`), walked as its wrapper's `kept_roots` |
 | `plugin/NVMTLAirNir.m` | the plugin's road: the request, the shader cache, the pipeline states, the variants, the log |
 | `plugin/nvmtl_air_nir.h` | its pure parts (the switch, the masks, the sizes, the cache entry), tested by `tools/test_air_nir_plugin.c` |
 | `plugin/nvmtl_air_nir_abi.h` | a copy of the ABI header (the plugin is built from `plugin/` alone); `tools/test_air_nir_plugin.py` holds the two equal |
@@ -2019,6 +2020,131 @@ bit.
   framebuffer fetch by copies, mesh and object stages. What still uses the translator at all: those, the reflection of a
   function the road does not reflect, the SPIR-V warm-up of functions the road refuses, and the AIR-to-AIR steps whose
   output the road takes (the visible-function link, the tile rewrite, the mesh lowering).
+
+## The translator's ignored globals and static-initializer order, texture handles stored into local objects, the kept-buffer facts (round 15)
+
+Packages: 3.0.35 (checkpoint) and 3.0.36 (the round). NVK's AIR-to-NIR ABI is unchanged (version 12); the translator is
+unchanged.
+
+Part A (3.0.34 on the desktop since its boot at 03:34:34Z on 2026-11-29, read only): the installed plugin, NVK, both
+translator copies and the five kexts are the package's (by UUID; NVAccel the macOS 26 variant), signed with leaf
+42d3da3a...; the four counters 0 before and after; no Xid, channel recovery, device loss or "AIR to NIR off in" line,
+no WindowServer GPU line, no crash or hang report; WindowServer's marker set at 03:34:47Z and cleared 60 s later. The
+only SPIR-V pipelines were SecurityAgent's (16 or more of 112 or more): `custom_effect_fragment` ("made with the
+translator at newFunctionWithName: the text IR does not parse: the text defines the global @llvm.global_ctors twice,
+differently") and `custom_effect_vertex` beside it. Everything else took the road; the kept-buffer retry made 83 first
+requests (WindowServer 1 function, iconservicesagent 8, NotificationCenter 4, Spotlight 6, SecurityAgent 3); no SPIR-V
+warm-up of a function the road takes.
+
+**The globals the translator never reads, and its order of static initializers (item 1).** SecurityAgent's
+`custom_effect_fragment` is RenderBox's custom effect with an effect function linked into it at pipeline creation. The
+translator's linker appends the linked module after the entry's (`linked_functions.rs append_dependency_module`) and
+keeps a global defined again with another line, so the linked text gives `@llvm.global_ctors` twice: the custom
+effect's lists its two static initializers, the effects linked into it list none (`[0 x ...] zeroinitializer`). The
+frontend refused the text. The translator never reads that line: its text sanitizing (`tools.rs
+sanitize_ll_text_with_datalayout`) and its reader (`native/ir is_ignored_global`) leave out every line that begins,
+after its leading white space, with `@llvm.global_ctors`, `@llvm.global_dtors`, `@llvm.used` or `@llvm.compiler.used`,
+and it runs every function of the section `air.static_init` at the entry in the order the text defines them
+(`native/parse.rs` marks a function by the section its define line names; `inject_static_initializer_calls` calls them
+in the module's order, and the suffix `inline_simple_static_initializers` moves into the entry keeps that order). The
+frontend now does both (`air_translator_ignored_global` in `air_dedupe_globals`; `air_fc_specialize` runs the section's
+functions in define order). Before, it ran `@llvm.global_ctors`' order first; RenderBox's modules list
+`shader_blend`'s initializer before the custom effect's, which the text defines first; the two write disjoint globals.
+A linked function's SPIR-V line now says "made with the translator at the link".
+
+**A texture handle stored into a local object (item 1, the effects themselves).** With the text parsed, two of
+RenderBox's three effects (`displacementMap_v1`, `distanceGradient_v1`, linked by the translator's own link offline,
+`w18/b1/link`) were refused next: they store their texture arguments into a local `RB::Layer` beside an array a loop
+fills, and sample the arguments themselves; once the effect is inlined the store stays, because the array's run-time
+index keeps the object in memory. The translator stores a pointer into a local pointer field as an `OpConstantNull` of a
+64-bit integer and keeps the object aside for a load of that field (`native/emitter/body/reinterpret_pointer.rs
+emit_pointer_to_local_field_store`). The frontend now stores a texture or sampler handle into a field of a local object
+at a place known when the shader is made (an alloca, through GEPs of constant indices) the same way, as eight zero
+bytes. A load of such a field as a handle stays refused (the translator forwards the object it kept aside). Offline,
+`custom_effect_fragment` linked with each of the three effects: 7 reflections equal to the translator's, 0 different, 2
+refused for a texture a made-up constant set leaves out (SecurityAgent's own effect and constants are in caches that
+belong to `_securityagent`).
+
+**The kept-buffer decision: its facts, read from the translator's own modules (item 2, step 1 of the plan).** Not
+ported. `airsweep` `AIRSWEEP_SPV_DIR=<dir>` writes the translator's module of every function it asks for kept buffers,
+as the plugin gets it before the lowering, and `tools/air-nir/kept_facts.py` walks those modules as
+`buffer_addresses.rs kept_roots` does, line for line, by the SPIR-V grammar (rspirv's operands). Over the 446 functions
+of the AIR cache that ask, its kept sets equal the lowered modules' for all 444 the translator makes: 0 different. What
+decided each of the 677 asked buffers:
+
+| in the translator's module | buffers |
+|---|---|
+| not kept: no access-chain index reaches data (OpPhi values followed, Input loads, arithmetic) | 433 |
+| kept: an index reaches an OpLoad of a StorageBuffer pointer | 135 |
+| kept: an index reaches an OpLoad of a Function variable | 30 |
+| not kept: the block holds no runtime array (a reference argument made a sized array of words) | 54 |
+| no StorageBuffer variable at that binding | 25 |
+
+None was decided by the 96-id budget, an image read, a call or a bad use. By function: SceneKit's post-tessellation
+vertex functions (222) keep buffer 14 where its index is a StorageBuffer load (95) and never buffers 7 and 15, whose
+indices are the patch id and the loop counters of the control-point loops (OpPhi with OpLoopMerge in the translator's
+module); Apple's GL `__main` (113) keeps buffer 0 in 30, through one of its 377 to 2,190 Function variables. The
+frontend asks about every phi and every load (`air_pre_data`), so what decides each class is how the native emitter
+makes the SPIR-V: which phis it emits as OpPhi and which it turns into Function variables (its CFG construction:
+`native/rewrites.rs`, `owned_cfg.rs`, `reloop_nest/`, `relooper.rs`, the emitter's phi claims), which locals stay
+Function variables (`native/ir/alloca.rs`, the inliner), and how it types each buffer (`native/ir/raw_buffer.rs`,
+`pointer_pointees.rs`, `metadata_pointees.rs`, the emitter's parameter pointees, the passes that make the
+descriptor's block). Each is thousands of lines whose outcome is a property of the emitted SPIR-V; a rule on the AIR
+that only gives the same answers would be the road's own, which the owner ruled out. The retry stays as in 3.0.32
+(`w18/b2/classes.md`: the classes, counts and the parts each needs).
+
+**Left.** The port of those parts of the native emitter, class by class with the facts above as the check; explicit
+imageblocks (item 3 waited on item 2, as asked); the rest as round 14 left it.
+
+### Tested (round 15)
+
+| test | what | tolerance |
+|---|---|---|
+| r_linkctor | a fragment whose module runs a static initializer (program-scope constants from function constant 0) calling a visible function linked at pipeline creation whose module runs its own: the linked text gives `@llvm.global_ctors` twice, differently, and both initializers run | 1e-5, both roads the same bytes |
+| r_texlocal | a texture stored into a local structure beside an array a loop fills, the structure handed by reference to a helper that reads only the array; the texture sampled through its argument (built at -O1 with the member stored as RenderBox's AIR stores it, a pointer store: this Metal compiler copies a texture member as an integer) | 1e-6, both roads the same bytes |
+
+Each fails with the NVK before its change (`w18/nvk-3034base.dylib`, 3.0.34's frontend; `w18/nvk-b1.dylib`, after the
+first change): the SPIR-V road taken where the road must take it, with SecurityAgent's reasons ("the text defines the
+global @llvm.global_ctors twice, differently", "a texture handle used as a value"). Both pass with
+`PLUGIN_RUN_NO_SPIRV=1` and fail on both roads with `PLUGIN_RUN_CORRUPT=1`.
+
+- `sweep.py --reflect` over the AIR cache (`w18/sweeps.sh`: round 5's list, the round's last NVK, round 14's translator,
+  `AIRSWEEP_GL=1`): of 10,814 functions the frontend translates 5,929, every reflection equal to the translator's
+  (different 0), the same two MPS modules timing out in the translator's reflection. The refusals that are not a missing
+  function-constant value: 55, as at 3.0.34 (implicit imageblocks 26, instance acceleration structures 13, explicit
+  imageblocks 7, visible function tables 4, the rgb unpack 2, 64-component vectors 2, a visible-function reference 1).
+  Kept buffers: 446 functions asked about, 4 decided by the frontend (the same as the translator), 408 translate after
+  the retry, 284 of them the translator keeping none; the exact port decides none more. WindowServer's functions on disk:
+  179 of 211 equal; their constant variants 26 of 26; CoreAnimation's and RenderBox's recorded sets 193 of 193; the
+  desktop's recorded sets (453, `w16/desk/records.py` this round) 453 of 453, 49 asked about.
+- On the card (`w18/cp1-runs.sh`, the checkpoint in `w18/cp1` and again at the final code in `w18/cp2`: the development
+  plugin, this tree's NVK and round 14's translator through `PLUGIN_RUN_INSTALLED=w16/inst`,
+  `MESA_SHADER_CACHE_DISABLE=true`; the four fault counters 0 before and after every run; WindowServer logged no GPU
+  error):
+  - With `NVMTL_AIR_NIR=1`, 158 tests pass twice and once with the first run's caches. With `NVMTL_AIR_NIR=0`, 157
+    pass the same three ways.
+  - `PLUGIN_RUN_CORRUPT=1`: every test that dispatches or draws fails on both roads, and the four refusals pass.
+  - Compute with `NVMTL_COMPUTE_ROBUST=1`: 90 pass on each road.
+  - `PLUGIN_RUN_NO_SPIRV=1`: the same 23 of the road's tests as round 14 make SPIR-V (the kept-buffer retries), and
+    every other passes.
+  - The dumped attachments are equal on both roads byte for byte: 40 render and 5 tile.
+  - The two new tests pass on both roads, and fail on both with corrupted outputs.
+  - The `ws_marker` trio, `warm-run.sh` on each road, `kept-warm-run.sh`, `spirv-log-run.sh` and `crash-run.sh` pass.
+  - The pixel-coordinate tests without the hardware filter pass 9 of 9, framebuffer fetch off and by copies 4 of 4, and
+    the argument-buffer tests run 50 times each pass 150 of 150, on each road.
+  - `airrun` (NVK directly): 7 pass, 59 refused, 0 fail.
+- The translator did not change. Host: `test_air_nir_plugin.py` (67 ok: it failed at 5a5ddf5b, its list of the render
+  road's refusals older than round 14's no-fragment change; two checks added for this round's rules, each failing
+  without what it guards), `test_switch_registry.py` and `test_refusal_reasons.py` pass.
+- What still uses SPIR-V on the main path: the kept-buffer retry (the translator's module of each function that indexes
+  a buffer with data, at its first pipeline: 442 of the 446 asking cache functions, 23 of the road's tests with
+  `PLUGIN_RUN_NO_SPIRV=1`; on the desktop at 3.0.34's boot, WindowServer's `fixed_frag_lpf_cpf` and RenderBox's
+  path, stroke, mask and gradient stages in iconservicesagent, NotificationCenter, Spotlight and SecurityAgent); the
+  functions the road refuses (above: imageblocks, acceleration structures, visible function tables, among them
+  WindowServer's variable blur); real multiview, programmable sample positions, framebuffer fetch by copies, mesh and
+  object stages. What still uses the translator at all: those, the reflection of a function the road does not reflect,
+  the SPIR-V warm-up of functions the road refuses, and the AIR-to-AIR steps whose output the road takes (the
+  visible-function link, the tile rewrite, the mesh lowering).
 
 ## Phases
 
