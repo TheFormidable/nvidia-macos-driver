@@ -3377,11 +3377,9 @@ air_dd_before_passes(struct air_tr *t)
    /* and the ones it surely does not keep: every access a field of the first element (no runtime array is walked:
     * lightfield_frag's calibration block, indexed only inside a member array), nothing that is not sure */
    t->pre_sure_not = nbufs & ~first_var & ~bad & ~sure;
-   /* round 16: the parts of the translator's decision ported (air_k16_*; NVMTL_AIR_NIR_KEPT_PORT=0 leaves them out) */
-   const char *port_env = getenv("NVMTL_AIR_NIR_KEPT_PORT");
-   const bool port = !port_env || strcmp(port_env, "0");
-   const uint32_t part1 = port ? air_k16_part1(&p, f, stage, k16_inputs, k16_ok && k16_args == params,
-                                               t->pre_wanted & ~t->pre_sure, nbufs) : 0;
+   /* round 16: the parts of the translator's decision ported (air_k16_*) */
+   const uint32_t part1 = air_k16_part1(&p, f, stage, k16_inputs, k16_ok && k16_args == params,
+                                        t->pre_wanted & ~t->pre_sure, nbufs);
    t->pre_sure_not |= part1;
    t->pre_part1 = part1;
    if (getenv("NVMTL_AIR_NIR_DEBUG"))
