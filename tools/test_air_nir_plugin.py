@@ -152,9 +152,12 @@ def render_fallback(s):
     mv = m.find('rt.view_mask = mask;')
     return 0 <= mv < ask < make < note < ret < link < spv and 'if (onNir) {' in m[note:ret]
 
-RENDER_REFUSALS = ('if (noFrag || !ff)', 'if (vf->_spirvOnly || ff->_spirvOnly)', 'if (getenv("NVMTL_BDA_PROBE_FILE"))',
+# round 15: the no-fragment refusals as round 14 left them (a pipeline with no fragment function takes the road with the
+# empty fragment; 51d59b0b changed the lines and this list was not)
+RENDER_REFUSALS = ('if (!ff || (noFrag && ff != nvmtl_empty_fragment()))', 'if (vf->_spirvOnly || (!noFrag && ff->_spirvOnly))',
+                   'if (getenv("NVMTL_BDA_PROBE_FILE"))',
                    'if (a8mask && !g_air_nir_v11)', 'if (amplified)', 'if (tess && !g_air_nir_v8)',
-                   'if (!g_air_nir_v11 && (nvmtl_gl_uniform_index(vf) < 32 || nvmtl_gl_uniform_index(ff) < 32))',
+                   'if (!g_air_nir_v11 && (nvmtl_gl_uniform_index(vf) < 32 || (!noFrag && nvmtl_gl_uniform_index(ff) < 32)))',
                    'if (!ff->_spirvLazy && nvmtl_spirv_fetch_mask(ff->_spirv.bytes, ff->_spirv.length) && !nvmtl_air_nir_fetch_ok())',
                    'if (!g_air_nir_v11 && !ff->_spirvLazy && nvmtl_spirv_stencil_emu(ff->_spirv.bytes, ff->_spirv.length))',
                    'if (samplePayload && samplePayload != [NSNull null])', 'nvmtl_app_profile_edit_module(g_app_profile')
@@ -310,6 +313,24 @@ def ws_marker(s):
     return ('nvmtl_air_nir_ws_arm();' in mk and 'nvmtl_air_nir_ws_arm();' in rp and
             'access(g_air_nir_ws_marker, F_OK) == 0' in on)
 
+# --- round 15: the translator's ignored globals, its static-initializer order, a handle stored into a local ----------
+def ignored_globals(s):
+    c = strip_comments(s["nvk/air/nvk_air_to_nir.c"])
+    ig = body(c, 'static bool\nair_translator_ignored_global(const char *line, size_t len)\n{')
+    dd = body(c, 'static int\nair_dedupe_globals(const char *text, size_t size, char **out, size_t *out_n, char *why, size_t why_n)\n{')
+    sp = body(c, 'air_fc_specialize(struct air_tr *t, LLVMContextRef ctx)\n{')
+    return (all(g in ig for g in ('"@llvm.global_ctors"', '"@llvm.global_dtors"', '"@llvm.used"', '"@llvm.compiler.used"'))
+            and 'if (air_translator_ignored_global(line, len)) {' in dd and 'llvm.global_ctors' not in sp
+            and 'strcmp(section, "air.static_init")' in sp)
+
+def local_handle_store(s):
+    c = strip_comments(s["nvk/air/nvk_air_to_nir.c"])
+    st = c[c.find('   case OP_STORE: {\n      struct air_val *p = air_get(t, L.LLVMGetOperand(inst, 1));'):]
+    st = st[:st.find('   case OP_EXTRACTELEMENT:')]
+    return ('p->kind == AIR_SCRATCH && air_local_field_static(L.LLVMGetOperand(inst, 1))' in st
+            and '(v->kind == AIR_TEXTURE || v->kind == AIR_SAMPLER) && !v->def' in st
+            and 'air_store_mem(t, p, nir_imm_int64(&t->b, 0)' in st)
+
 CHECKS = [
     ("a GPU fault turns the road off in the process: the channel-rebuild and device-loss paths tell it, binds and dispatches switch to the SPIR-V twins", gpu_fault_hooks,
      ("plugin/nvmtl_vk.c", '    nvmtl_air_nir_gpu_fault("a channel rebuild dropped a command buffer");\n', '')),
@@ -373,6 +394,11 @@ CHECKS = [
      ("plugin/NVMTLAirNir.m", '    if (samplers.count && !g_air_nir_v5) {', '    if (0) {')),
     ("a pixel-coordinate sampler's variant on the road carries the state words, into the align guard's build too", sampler_states,
      ("plugin/NVMTLAirNir.m", '    if (at) req.flags |= NVMTL_AIR_NIR_SAMPLER_STATES;', '')),
+    ("the frontend leaves out the four globals the translator never reads and runs the static initializers in define "
+     "order, never by @llvm.global_ctors (round 15)", ignored_globals,
+     ("nvk/air/nvk_air_to_nir.c", '      if (air_translator_ignored_global(line, len)) {', '      if (0) {')),
+    ("a texture or sampler handle stored into a local object's field is the translator's 64-bit null (round 15)",
+     local_handle_store, ("nvk/air/nvk_air_to_nir.c", 'air_store_mem(t, p, nir_imm_int64(&t->b, 0)', 'air_store(t, p, L.LLVMGetOperand(inst, 0)')),
 ]
 for what, check, (path, old, new) in CHECKS:
     arm(what, check(src))
