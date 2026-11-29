@@ -1878,6 +1878,148 @@ fail with `PLUGIN_RUN_NO_SPIRV=1` on 3.0.30.
   stages; amplified pipelines; framebuffer fetch by copies); and the translator's AIR-to-AIR steps the road takes the
   output of (the visible-function link, the tile rewrite).
 
+## The warm-up of road functions, the SPIR-V road's log line, cubes read by texel, pipelines without a fragment function (round 14)
+
+Packages: 3.0.33 (checkpoint: items 1 and 3) and 3.0.34 (the round). NVK's AIR-to-NIR ABI is version 12: the plugin and
+NVK change together. The translator changed (its capability bit 5).
+
+Part A (3.0.32 on the desktop, 23:58Z to 00:20Z on 2026-11-29, read only): the four counters 0; no crash or hang report,
+no Xid, channel recovery or device loss line, no WindowServer GPU line; WindowServer 128 render pipelines on the road and
+0 on the SPIR-V road (00:07:13Z), NotificationCenter the same (00:15:57Z); no shader-cache file written in that window.
+
+**Kept buffers stay the translator's answer (item 2, not done).** The kept-buffer retry is the main SPIR-V use left on
+the main path. On the desktop's last boot it covered 80 functions. In the AIR cache it covers 495 asked functions. With
+`PLUGIN_RUN_NO_SPIRV=1` it covers 21 of the road's tests. Only the translator's own rule ported exactly may replace it
+(the owner, 2026-11-29). That rule (`buffer_addresses.rs kept_roots`) reads the SPIR-V the native emitter makes, and
+every term of it depends on how that SPIR-V is made:
+- whether a phi is an `OpPhi` or a Function variable of the CFG construction or the relooper;
+- which helpers stay calls;
+- each buffer's typing, the raw form included;
+- the 96-id budget of `data_dependent`;
+- the emission tier that succeeds.
+Its exact port is the port of those parts of the emitter (about 35,000 lines behind the decision). It is planned as a
+round of its own in `w16/item2-plan.md` (the parts by file and function, the check, two rounds). A rule of the road's
+own (a superset of the translator's kept set) was built and measured this round and dropped: it is in no commit and no
+package. The retry is as in 3.0.32, with one fix. The pre-pass did not read an argument that exists only under a
+function constant (`{index, "air.function_constant", constant, kind, ...}`). So RenderBox's gradient fragments, whose
+`[[buffer(3)]]` is a constant block or a device buffer of stops by a constant, never asked about the device one. Two of
+iconservicesagent's recorded `primitive_gradient_fragment` sets read that buffer through its address on 3.0.32, where
+the translator keeps it bounds-checked. They now take the retry. KEPT_SELF still decides the same 4 functions, the same
+as the translator.
+
+**The warm-up of a function the road takes (item 1).** On 3.0.32 a retry function made with constants had its frontend
+reflection refused: the reflection request was refused for want of the kept buffers (`nrf1` "N"). So
+`newFunctionWithName:constantValues:` translated it at once, and `nvmtl_fcwarm_kick` queued every recorded SPIR-V set of
+it: 27 `primitive_gradient_fragment` variants in iconservicesagent, about 6 of them needed, and 4 in NotificationCenter.
+The translator's reflection does not depend on the kept buffers: it is made before its wrapper lowers anything. Since
+ABI version 12, with `NVMTL_AIR_NIR_REFLECT_ONLY`, a function refused only for want of them is reflected all the same:
+the buffers are read through the table in that result, `descriptor_wanted` is written, and it is marked
+`NVMTL_AIR_NIR_RES_NO_PIPELINE`. The function is then made without the translator. When one of its pipelines needs its
+SPIR-V (the retry's module), that translation queues none of its siblings' SPIR-V (`g_fcwarm_quiet` in
+`nvmtl_function_spirv`); the warm-up of a function the road takes is the road's (`nvmtl_nirwarm_kick`). A function the
+road refuses is translated at `newFunctionWithName:` and warmed on the SPIR-V road, as before.
+
+**Every SPIR-V pipeline says why (item 3).** A pipeline or function that goes to the SPIR-V road while the road is on
+writes one line to the system log at the default level, release builds included, in the style of the "AIR to NIR ON"
+line: `NullMoth: SPIR-V road in <process>: <stage or pipeline> <function>: <why>`. The reason is the frontend's
+refusal, or the plugin's: made with the translator at `newFunctionWithName:`, its SPIR-V made after the road took it,
+or a pipeline-level reason. There is at most one line per function per process (up to 4096 functions), and no shader
+data. SecurityAgent's two SPIR-V pipelines, whose caches belong to `_securityagent`, will name themselves at the next
+boot. Checked with the signed 3.0.33 release plugin.
+
+**A sampled cube read by texel, on both roads (item 5).** `texturecube::read(coord, face, lod)` of a sampled cube read
+0 on the SPIR-V road: the translator declared a cube it never samples by direction a 2D-array image (`discovery.rs`),
+and the heap's slot holds the texture's cube view. The road refused it. Both roads now sample it at the texel's centre:
+- the direction of face's (s, t) = ((2x + 1) / w - 1, (2y + 1) / h - 1), with the size at the read's level;
+- that level explicit;
+- through the bindless heap's last sampler slot (2047, `NVMTL_AIR_NIR_READ_SAMPLER_SLOT`,
+  `reflect::BINDLESS_READ_SAMPLER_SLOT`). The plugin keeps that slot for a read sampler: nearest filters, nearest
+  level, clamp to edge, every level. It is never given to an argument-buffer sampler.
+That sample picks the texel and the level a read picks, in every format. No cube's descriptor changes. The translator
+takes it with its capability bit 5 (cache tag `-cr1`), `TransformOptions::cube_read_sampler`, `discovery.rs` keeps such
+a cube a cube, and `fetch_coord.rs cube_fetch_as_center_sample` reads the read's level. The frontend takes it with
+`NVMTL_AIR_NIR_CUBE_READ`. It is off with the heap's sampler binding (`NVMTL_NO_ARGBUF_SAMPLERS=1`).
+
+**The plugin's SPIR-V-only constructs (item 6, in part).** Counted:
+
+| construct | AIR cache | desktop at the last boot |
+|---|---|---|
+| amplification | 18 functions read `[[amplification_id]]` (VFX and RealityKit) | vertex amplification is off by default |
+| programmable sample positions | 0 | - |
+| framebuffer fetch by copies | only with `nvfetchcopy=1`, which the boot arguments do not set | - |
+| mesh and object stages | 1 mesh function, 0 object | - |
+
+Two cases now take the road:
+- A descriptor that asks for amplification while the plugin does not amplify (`NVMTL_VERTEX_AMPLIFICATION` unset: no
+  multiview pass). It keeps the ordinary stages on the SPIR-V road too (the id 0, the count 1), but was sent there
+  anyway; now it takes the road.
+- A pipeline with no fragment function. It took the SPIR-V road with its vertex function translated; now the road makes
+  it from the vertex stage's NIR, with the same empty fragment module beside it (`nvmtl_vk_empty_fragment_spirv`).
+Left: real multiview on the road, sample positions, fetch by copies, mesh and object stages (`w16/items-4-6-7-notes.md`
+says what each needs).
+
+**Left, with what they would take (items 4 and 7, `w16/items-4-6-7-notes.md`).**
+- Explicit imageblocks (7 cache kernels: CoreAnimation's variable blur in WindowServer, MPS's lanczos, dogConv). This
+  needs the translator's cell inferences (`native/ir/mod.rs`), `float_imageblock.rs` (2,027 lines) with its slice
+  writer, and a harness that dispatches imageblock kernels. They stay refused.
+- The translator's AIR-to-AIR steps the road still consumes: the visible-function link (`linked_functions.rs`, 3,668
+  lines, and `ift_runtime.rs`), the tile rewrite (`native/tile_imageblock.rs`, 334), the mesh lowering. Acceleration
+  structures need NVK's ray queries, which are not turned on in the package.
+
+### Tested (round 14)
+
+| test | what | tolerance |
+|---|---|---|
+| kept-warm-run.sh, r_fckept_a, r_fckept_b | a fragment function made with constants that indexes a buffer with data, both sets recorded on the SPIR-V road; a second process on the road makes one: no translation at `newFunctionWithName:`, no recorded SPIR-V set queued, no fc1 entry but its retry's own | exact |
+| spirv-log-run.sh | the SPIR-V road's line, once per function at the default level, three makings of r_primid and tex_cube_rd in one process (the signed 3.0.33 release plugin too) | - |
+| tex_cube_rd | RGBA8Unorm, RGBA8Unorm_sRGB and R32Uint cubes read by texel at levels 0 and 1, against 2D arrays of the same bytes read by texel, and against the bytes | bit for bit |
+| r_amp_off | r_amp's pipeline with `maxVertexAmplificationCount` 2 while the plugin does not amplify, on the road | 1e-6 |
+| r_nofrag | a pipeline with no fragment function: a depth-only pass, the depth the vertex stage writes | 1e-5, both roads the same bytes |
+
+Each fails with 3.0.32's plugin and NVK (`w16/plugin-3032`, `w16/nvk-3032base.dylib`): kept-warm-run.sh (the function
+made with the translator, its recorded set queued and made: 2 fc1 entries), spirv-log-run.sh (no line), tex_cube_rd (the
+road refuses it; the SPIR-V road reads 0), r_amp_off and r_nofrag (the SPIR-V road taken where the road must take it).
+`r_oob2` compared a lane it does not check with itself as a difference: memory past a buffer's length that reads as a
+NaN made it fail now and then on both roads (seen once in this round's runs); that lane now takes what was read, bit for
+bit.
+
+- `sweep.py --reflect` over the AIR cache (`w16/sweeps.sh`: round 5's list, the round's last NVK and translator,
+  `AIRSWEEP_GL=1`; airsweep asks as the plugin does with a version-12 NVK): of 10,814 functions the frontend translates
+  5,929 (5,927 at 3.0.32; the cube copy kernel among the new ones), every reflection equal to the translator's (different
+  0, not reflected 0), the same two MPS modules timing out in the translator's reflection. The refusals that are not a
+  missing function-constant value: implicit imageblocks 26, instance acceleration structures 13, explicit imageblocks
+  7, visible function tables 4, the rgb unpack 2, 64-component vectors 2, a visible-function reference 1 (55; 58 at
+  3.0.32). Kept buffers: 446 functions asked about, 4 decided by the frontend (the same as the translator), 408 translate
+  after the retry; no buffer the translator keeps is left unasked. WindowServer's functions on disk: 179 of 211 equal
+  (32 refused: implicit imageblocks 13, explicit 3, the rest constants not given); their constant variants 26 of 26;
+  CoreAnimation's and RenderBox's recorded sets 193 of 193; the desktop's recorded sets (`w16/desk/records.py`: the
+  `.fcwarm.v1` and `.nirwarm.v1` records of every readable cache, 451) 451 of 451, 49 asked about, none left unasked
+  (2 on 3.0.32).
+- On the card (`w16/cp2-runs.sh`: the development plugin, this tree's NVK and this round's translator through
+  `PLUGIN_RUN_INSTALLED=w16/inst`, `MESA_SHADER_CACHE_DISABLE=true`; the four fault counters 0 before and after every
+  run; WindowServer logged no GPU error):
+  - With `NVMTL_AIR_NIR=1`, 156 tests pass twice and once with the first run's caches. With `NVMTL_AIR_NIR=0`, 155
+    pass the same three ways.
+  - `PLUGIN_RUN_CORRUPT=1`: every test that dispatches or draws fails on both roads, and the four refusals pass.
+  - Compute with `NVMTL_COMPUTE_ROBUST=1`: 90 pass on each road.
+  - `PLUGIN_RUN_NO_SPIRV=1`: 23 of the road's tests make SPIR-V (the 21 kept-buffer retries, r_fckept_a and b), and
+    every other passes.
+  - The dumped attachments are equal on both roads byte for byte: 37 render (with r_nofrag's depth) and 5 tile.
+  - The four new tests pass on both roads, and fail on both with corrupted outputs.
+  - The `ws_marker` trio, `warm-run.sh` on each road, `kept-warm-run.sh`, `spirv-log-run.sh` and `crash-run.sh` pass.
+  - The pixel-coordinate tests without the hardware filter pass 9 of 9, framebuffer fetch off and by copies 4 of 4, and
+    the argument-buffer tests run 50 times each pass 150 of 150, on each road.
+  - `airrun` (NVK directly): 7 pass, 59 refused, 0 fail.
+- The translator's tests (`w16/ttests.sh`, `--no-fail-fast`): 2,600 pass and 26 fail, exactly the 26 that rounds 11 and 12
+  fail. Host: `test_air_nir_plugin.py` (63 ok), `test_switch_registry.py` and `test_refusal_reasons.py` pass.
+- What still uses SPIR-V on the main path: the kept-buffer retry (the translator's module of each function that indexes
+  a buffer with data, at its first pipeline: 446 cache functions, 23 of the road's tests with `PLUGIN_RUN_NO_SPIRV=1`);
+  the functions the road refuses (above: imageblocks, acceleration structures, visible function tables, among them
+  WindowServer's variable blur); real multiview (`NVMTL_VERTEX_AMPLIFICATION=1`), programmable sample positions,
+  framebuffer fetch by copies, mesh and object stages. What still uses the translator at all: those, the reflection of a
+  function the road does not reflect, the SPIR-V warm-up of functions the road refuses, and the AIR-to-AIR steps whose
+  output the road takes (the visible-function link, the tile rewrite, the mesh lowering).
+
 ## Phases
 
 1. The frontend and its Linux test; then its test on the card (round 1), function constants and textures (round 2).

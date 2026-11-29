@@ -1,5 +1,82 @@
 # Changelog
 
+## 3.0.34
+
+**AIR to NIR, round 14** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.33. A sampled cube
+read by texel on both roads, through the heap's read sampler; a pipeline that asks for amplification while the plugin
+does not amplify takes the road, and so does a pipeline with no fragment function. The translator changed (capability
+bit 5, cache tag `-cr1`).
+
+### What changed
+
+- **A sampled cube read by texel** (`texturecube::read(coord, face, lod)`) read 0 on the SPIR-V road and was refused on
+  the road. Both roads now sample it at the texel's centre at the read's level, with that level explicit, through the
+  bindless heap's last sampler slot. The plugin keeps that slot for a read sampler (nearest filters, nearest level,
+  clamp to edge). Every format reads what a read gives, integers and sRGB included, and no cube's descriptor changes.
+  Test: `tex_cube_rd` (RGBA8Unorm, RGBA8Unorm_sRGB and R32Uint cubes at two levels against 2D arrays of the same bytes
+  read by texel, bit for bit).
+- **A pipeline that asks for vertex amplification while the plugin does not amplify** (the default:
+  `NVMTL_VERTEX_AMPLIFICATION` unset, no multiview pass) takes the road. Its stages are the ordinary ones on both roads
+  (the id 0, the count 1). Test: `r_amp_off`.
+- **A pipeline with no fragment function** takes the road: its vertex stage the road's, the SPIR-V road's empty fragment
+  module beside it. Test: `r_nofrag` (a depth-only pass, its depth the same bytes on both roads).
+- The test harness: `r_oob2`'s lanes that are not compared take what was read, bit for bit. Memory past a buffer's
+  length may read as a NaN, which no read equalled, so the test failed now and then. The sweep tool counts a function
+  reflected only for want of its kept buffers as asked.
+- Not changed: the kept buffers are the translator's answer (the descriptor retry), as in 3.0.32 and 3.0.33. Their exact
+  port is planned as a round of its own. Explicit imageblocks, instance acceleration structures, visible function
+  tables, real multiview, programmable sample positions, mesh and object stages stay refused, with the reason.
+
+### What ran where
+
+On the RTX 5050 (2026-11-29, macOS 26.7.3; the development plugin, this tree's NVK and translator, 3.0.32 installed;
+the four fault counters were 0 before and after every run; WindowServer logged no GPU error):
+- With the road on, 156 tests pass three times, once from the first run's caches; on the SPIR-V road, 155.
+- With corrupted outputs, every test that dispatches or draws fails on both roads.
+- Compute with buffer robustness: 90 on each road.
+- Attachments equal on both roads byte for byte: 37 render and 5 tile.
+- With `PLUGIN_RUN_NO_SPIRV=1`, only the 23 tests whose buffers are indexed with data make SPIR-V on the road.
+- Each new test fails with 3.0.32's plugin and NVK.
+- The translator's tests: 2,600 pass, and the same 26 fail as before.
+
+Offline, the AIR cache:
+- 5,929 of 10,814 functions translate with reflections equal to the translator's, 0 different.
+- No buffer the translator keeps is left unasked.
+- The refusals other than missing constants: 55.
+
+## 3.0.33
+
+**AIR to NIR, round 14, checkpoint** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.32. A
+function the road takes no longer warms SPIR-V at launch, and every pipeline or function that takes the SPIR-V road says
+why in the system log. NVK's AIR-to-NIR ABI is version 12: the plugin and NVK change together.
+
+### What changed
+
+- **No SPIR-V warm-up for a function the road takes.** On 3.0.32 a function with kept buffers and constants (RenderBox's
+  `primitive_gradient_fragment`) had its reflection refused for want of the buffers. It was translated at
+  `newFunctionWithName:constantValues:`, and every recorded SPIR-V set of it was translated in the background:
+  iconservicesagent made 27, about 6 of them needed. The road now reflects such a function: the translator's reflection
+  does not depend on the kept buffers. The function is made without the translator, and the one SPIR-V module its
+  pipeline's kept-buffer retry needs warms none of its siblings. Test: `kept-warm-run.sh` with `r_fckept_a` and
+  `r_fckept_b`.
+- An argument that exists only under a function constant was not read when the road decided which buffers to ask about.
+  Two of iconservicesagent's recorded gradient sets read, through its address, a buffer that the translator keeps
+  bounds-checked. They now ask, and read it bounds-checked through the retry.
+- **Every SPIR-V pipeline says why**: `NullMoth: SPIR-V road in <process>: <stage> <function>: <why>`, at the system
+  log's default level in release builds too, once per function per process, no shader data. Test: `spirv-log-run.sh`.
+
+### What ran where
+
+On the RTX 5050 (2026-11-29, macOS 26.7.3; the development plugin and this tree's NVK, round 12's translator, 3.0.32
+installed; the four fault counters were 0 before and after every run; WindowServer logged no GPU error):
+- With the road on, 154 tests pass three times, once from the first run's caches; on the SPIR-V road, 153.
+- With corrupted outputs, every test that dispatches or draws fails on both roads.
+- Compute with buffer robustness: 90 on each road.
+- Attachments equal on both roads byte for byte: 35 render and 5 tile.
+- With `PLUGIN_RUN_NO_SPIRV=1`, 23 tests make SPIR-V on the road: the 21 kept-buffer retries and the two new ones.
+- The warm-up, crash-marker and WindowServer marker tests pass.
+- Each new test fails with 3.0.32's plugin and NVK.
+
 ## 3.0.32
 
 **AIR to NIR, round 13** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.31. A safe start
