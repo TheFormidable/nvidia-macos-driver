@@ -2195,8 +2195,10 @@ kept. Anything else keeps the retry, and with `NVMTL_AIR_NIR_DEBUG=1` the fronte
 the retry: the translator specializes it first and prunes the branches that become literal (`fc_air_specialize.rs`,
 `fold_static_init_struct_fields`), a CFG the port has not read.
 
-**What it decides.** Of the AIR cache's 446 functions that ask, the road now decides 173 (4 before this round), every one
-the same as the translator's lowered module and as `kept_facts.py`'s verdicts, 0 different: SceneKit's
+**What it decides.** Of the AIR cache's 450 functions the decision concerns (446 asked at 3.0.36, round 12's rule decided
+4), the road now decides 173 (169 of the 446), every one the same as the translator's lowered module and as
+`kept_facts.py`'s verdicts, 0 different; the translator's own planner admitted every one of the 169 on its ordinary path
+(`METAL2VULKAN_RETRY_DEBUG=1`: `planner: ... mode=ordinary result=admit`), as the port claims. SceneKit's
 `commonprofile_vert` with two self loops and a three-block loop (63) and with nested loops, selections in loops and
 shared merges (64), VFX's `bloom_blur` fragments (28), RenderBox's `path_cubic_vert` (8), CoreAnimation's
 `buffer_image_blit_frag` (4), RenderBox's `mask_coverage_fragment` (2), and the 4 of round 12. 277 still ask, by what the
@@ -2230,8 +2232,8 @@ fixture's decision is the translator's (airsweep `KSELF` on its AIR). They pass 
 on both with `PLUGIN_RUN_CORRUPT=1`.
 
 - `sweep.py --reflect` over the AIR cache (`w20/sweeps.sh`): reflections 5,929 equal, 0 different, the same refusals as
-  round 15 and the same two MPS crashes. Kept buffers: 277 functions ask (446 before), 173 decided by the road, all the
-  same as the translator. WindowServer's functions on disk 179 of 211 equal (7 ask, 6 decided); their constant variants
+  round 15 and the same two MPS crashes. Kept buffers: 277 functions ask (446 at 3.0.36), 173 decided by the road (4 at 3.0.36), all
+  the same as the translator; the translator's planner admitted each of the port's 169 on its ordinary path. WindowServer's functions on disk 179 of 211 equal (7 ask, 6 decided); their constant variants
   26 of 26; CoreAnimation's and RenderBox's recorded sets 193 of 193 (33 ask); the desktop's recorded sets 456 of 456 (50
   ask). `kept_port_check.py` checks every decision against the lowered module and `kept_facts.py`'s verdicts.
 - `tools/air-nir/kept-port-stress` (38 fragments of loops, ifs, nests, breaks, continues, switches and indices of

@@ -15,8 +15,9 @@ unchanged (version 12); the plugin and the translator are unchanged.
   constructs nothing, so its wrapper follows an index's phis; the road does the same and decides the buffers it then
   does not keep. A post-tessellation vertex function's `[[patch_id]]` and `[[position_in_patch]]`, and memsets and
   memcpys of a constant length between locals, are ported too. A module with function constants and branches keeps the
-  retry (the translator prunes the branches its constants decide). The AIR cache: 173 of the 446 functions that ask are
-  now decided by the road (16 at 3.0.37), all the same as the translator, among them SceneKit's post-tessellation vertex
+  retry (the translator prunes the branches its constants decide). The AIR cache: of the 450 functions the decision concerns
+  (446 asked at 3.0.36), the road now decides 173 (16 at 3.0.37, 4 at 3.0.36) and 277 still ask, all the same as the
+  translator, among them SceneKit's post-tessellation vertex
   functions (127) and VFX's bloom (28). Tests: `r_k16b`, `r_k16c`, `r_k16d`.
 - `NVMTL_AIR_NIR_DEBUG=1` prints why the port leaves a function to the retry. Tools: `kept_port_reasons.py` (the
   reasons over a sweep), `kept-port-stress` (38 fragments of loops, ifs, breaks and switches, compared with the
@@ -45,8 +46,8 @@ the plugin and the translator are unchanged.
   inputs read from Input variables, helper parameters spliced, arithmetic, conversions and the AIR math calls followed,
   their ids bounded against the translator's 96-id budget. A buffer whose every index is such is not kept, and the road
   says so itself instead of asking for the translator's module. The function is decided only when every buffer it asks
-  about is. The AIR cache: 16 of the 446 functions that ask decided by the road (4 at 3.0.36), all the same as the
-  translator: CoreAnimation's `buffer_image_blit_frag` (Terminal's blit) and RenderBox's `path_cubic_vert`. Test: `r_k16`;
+  about is. The AIR cache: of the 450 functions the decision concerns, 16 decided by the road (4 at 3.0.36) and
+  434 still ask (446 at 3.0.36), all the same as the translator: CoreAnimation's `buffer_image_blit_frag` (Terminal's blit) and RenderBox's `path_cubic_vert`. Test: `r_k16`;
   `r_rleblit` and the `r_qcblit` tests now make no SPIR-V.
 - `sweep.py` writes every kept-buffer decision; `kept_port_check.py` checks them against the translator's module and
   `kept_facts.py`'s verdicts.
