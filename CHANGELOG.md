@@ -13,11 +13,17 @@ translator are unchanged.
   name unmodeled only as an instruction's result), so its call is emitted with the descriptor's pointer and the helper
   spliced; a helper's parameter every call passes one buffer's argument reads as that buffer, for the buffers surely
   kept (round 12's rule), surely not kept and part 5's constant buffers.
+- **CoreAnimation's configuration structures and `air.is_function_constant_defined`** (after the package was made:
+  8a3aa655, 0bd1669a; not in this package): `fold_static_init_struct_fields` ported line for line, the defined calls
+  read as the translator's specialized text has them, folded pointer selects followed to a global, an entry argument
+  or dead uses. CoreAnimation's `fixed_frag` variants now read as the translator folds them. Tests `r_k18e`, `r_k18f`.
 - The desktop's recorded sets: RenderBox's `stroke_lines_vertex` is decided (1 of the 50 asking records). The rest
   need the translator's construction of the functions it does not plan (every gradient, mask and image fragment calls
   `composite_color`, 173 blocks after its switch ladders), pointer phis (the path stages) and CoreAnimation's structure
   fold: `docs/AIR-TO-NIR.md`, round 18. Tests: `r_k18c`, `r_k18d`; kept-port-stress `gen_call.py`, and `gen_fc.py`'s
-  reads under conditions the translator's constfold resolves after planning (44 decided, 0 different).
+  reads under conditions the translator's constfold resolves after planning (with the defined calls: 52 decided, 0
+  different). On the card at 0bd1669a: 172 tests on the road and 171 on the SPIR-V road, as below otherwise (159
+  without SPIR-V, 61 dumps the same).
 
 ### What ran where
 
