@@ -2463,8 +2463,12 @@ is the translator's (airsweep `KSELF`). They pass on both roads with the same by
   of 211 equal (6 decided, 7 ask); their constant variants 26 of 26 (3 ask); CoreAnimation's and RenderBox's recorded
   sets 193 of 193 (33 asking records); the desktop's recorded sets 456 of 456 (49 asking records, 1 decided).
 - `tools/air-nir/kept-port-stress` (nothing on the GPU): `run.sh`'s 50 fragments, 37 decided, all the same as the
-  translator; `run_fc.sh` (`gen_fc.py`: 18 fragments with function constants, each with 8 constant sets and none), 36
-  decided, all the same, the view's blocks the planner's on 296 functions; `GEN=gen_call.py` (8 fragments passing
+  translator; `run_fc.sh` (`gen_fc.py`: 21 fragments with function constants, each with 8 constant sets and none), 44
+  decided, all the same, the view's blocks the planner's on every function compared. Three of them read a buffer with
+  data under a condition the fold leaves (`(fi & 2) != 0`, an `and` of a folded load), which the translator's
+  `constfold::prune_constant_cfg` resolves only after planning: round 12's own kept answer is the rule intersected with
+  the accesses LLVM's passes keep on the specialized module (`post_sure`), so such a read is kept only where it
+  survives, as there; `GEN=gen_call.py` (8 fragments passing
   buffers to helpers with branches), 5 decided, all the same.
 - On the card (`w24/cp-runs.sh`: the checkpoint in `w24/cp1`, the final code in `w24/cp2b`; the development plugin, this
   tree's NVK, round 14's translator, `MESA_SHADER_CACHE_DISABLE=true`; the four fault counters 0 before and after every

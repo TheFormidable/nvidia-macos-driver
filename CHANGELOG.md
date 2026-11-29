@@ -16,7 +16,8 @@ translator are unchanged.
 - The desktop's recorded sets: RenderBox's `stroke_lines_vertex` is decided (1 of the 50 asking records). The rest
   need the translator's construction of the functions it does not plan (every gradient, mask and image fragment calls
   `composite_color`, 173 blocks after its switch ladders), pointer phis (the path stages) and CoreAnimation's structure
-  fold: `docs/AIR-TO-NIR.md`, round 18. Tests: `r_k18c`, `r_k18d`; kept-port-stress `gen_call.py`.
+  fold: `docs/AIR-TO-NIR.md`, round 18. Tests: `r_k18c`, `r_k18d`; kept-port-stress `gen_call.py`, and `gen_fc.py`'s
+  reads under conditions the translator's constfold resolves after planning (44 decided, 0 different).
 
 ### What ran where
 
