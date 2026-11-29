@@ -2505,6 +2505,118 @@ is the translator's (airsweep `KSELF`). They pass on both roads with the same by
 - Host: `test_air_nir_plugin.py` (67 ok), `test_refusal_reasons.py` and `test_switch_registry.py` pass. The translator
   did not change.
 
+## Tile functions, fetch by copies, sample positions, multiview and functions made without constants on the road (round 19)
+
+Package: 3.0.43. NVK's AIR-to-NIR ABI is version 13 (`NVMTL_AIR_NIR_FETCH_COPY`, `NVMTL_AIR_NIR_AMPLIFIED` and
+`request.amplification_count`, the former `reserved7`); the plugin changes with it; the translator is unchanged.
+The kept-buffer port stays where round 18 left it. Round 19 took what still went to the SPIR-V road whole, in the
+brief's order.
+
+**Tile functions (implicit imageblocks).** A tile function (a kernel whose imageblock is `layout_implicit`:
+CoreAnimation's `tile_downsample_*`, `tile_simd_blur_*`, `tile_average_luma*`, 26 functions of the AIR cache, 13 in
+WindowServer's set) went to the translator twice: at `newFunctionWithName:` (the frontend refused the imageblock) and
+at its tile pipeline (`nvmtl_tile_rewrite`, then its SPIR-V made at once). Now neither:
+- the frontend, asked for a reflection only (`NVMTL_AIR_NIR_REFLECT_ONLY`), binds nothing for an implicit imageblock,
+  reads its loads as 0 and drops its stores, and says the result is no pipeline (`NVMTL_AIR_NIR_RES_NO_PIPELINE`):
+  its reflection is the translator's of the function as written (28 of 28 equal; the translator's
+  `imageblock_layouts` and `implicit_imageblock_attachments` keys are not read by the plugin). A pipeline request for
+  such a kernel is refused as before;
+- `plugin/nvmtl_tile_rewrite.h` is the translator's tile rewrite (`native/tile_imageblock.rs` and the wrapper's
+  checks) in C: the same text byte for byte and the same error messages. `tools/test_tile_rewrite.c` compares the
+  two over the cache's 26 tile functions, the two test functions, the translator's own test shapes and 18 variants
+  of them (explicit layouts, computed attachments, pixel rates, 8 attachments, two types, integer and 3- or 5-lane
+  accesses, CRLF, ...) at 7 tile sizes and 5 sample counts: 1,925 cases, 0 different;
+- with the road on, `nvmtl_tile_compute_pipeline` rewrites with it and makes the kernel as `newFunctionWithName:`
+  makes one (`nvmtl_air_nir_lazy`); its SPIR-V is made only when something needs it (`_tileText`:
+  `nvmtl_tile_kernel_spirv`, the call the tile pipeline made before). The road off, or a kernel the frontend does
+  not reflect: as before (the translator's rewrite).
+
+**Explicit imageblocks** (7: CoreAnimation's variable blur, MPS's Lanczos, `dogConv`) were read, not ported. The
+translator stages the cells in a workgroup array whose width and capacity its IR analysis infers
+(`native/ir/mod.rs` `infer_imageblock_cell_scale`, `infer_imageblock_lane_scales`, over its own instructions;
+capacity `min(1024 * scale^2, 16384 / cell bytes)`, index `y * width * scale + x`), and its slice write
+(`float_imageblock.rs lower_imageblock_slice_write`) writes one texel per invocation, refused unless the region is
+1x1 (`imageblock_slice_region_is_one_texel`). Offline, Lanczos and `variable_blur_copy_base_mip_compute` do not
+translate without their constants; `dogConv`, `dogConvFused` and `variable_blur_downsample_compute(_agx2)` do.
+Porting that exactly ports a one-texel slice write; a correct one is a translator change on both roads.
+
+**mediaanalysisd's softmax.** As the plugin asks for a function made without constants (`NVMTL_AIR_NIR_FC_VALUES`
+with none given), all 34 softmax functions were already equal at round 18's NVK; the sweep's own default (no
+`FC_VALUES`) is what refused them. `AIRSWEEP_PLUGIN_FC=1` (airsweep) asks a path-and-entry line as the plugin does,
+against the translator's reflection without constants.
+
+**Functions made without constants, as the plugin makes them.** That sweep (4,742 functions of the cache, all of
+them refused by the default sweep for want of constants) found 375 reflections different from the translator's.
+- `meta::present_gated_buffer_role`: a kernel's or a vertex function's gated buffer whose gate's global the
+  translator's static-initializer values hold not 0 is a buffer (MPS's `isWeightHalf = !isWeightFloat`). Ported for
+  the requests that give no constant (`air_tx_gate_unspecialized`: the round-13 text evaluation with nothing
+  requested); where the translator's value and the function's own differ the translator's reflection is asked for.
+- An argument buffer's embedded samplers (and a sampled embedded texture past 127) take their bindings before the
+  constexpr samplers are placed (`build_reflection`'s `append_embedded_resources`, then `add_static_samplers`), in the
+  reflection and in the translation's slots (RealityKit's `particle_primitive_*_frag`).
+- Left: 13 MPS reductions and pooling gradients whose buffer the translator reflects `Unused`
+  (`refine_buffer_access_from_entry` finds no token of the parameter in its entry's text) and the frontend
+  `ReadOnly`.
+
+**MPS's single-pass scan.** `air.{load,store}.{device,system}_coherent.*` as the translator emits them
+(`native/emitter/ops/air_calls.rs`): a plain load or store through the pointer.
+
+**Framebuffer fetch by copies** (`NVMTL_FETCH_COPY=1`, WindowServer's `nvfetchcopy=1`). Such a fragment went to the
+SPIR-V road, whose module `nvmtl_fetch_copy.h` rewrites. With `NVMTL_AIR_NIR_FETCH_COPY` the frontend reads a
+`[[color(n)]]` input as that rewrite reads it: a sampled 2D image of the same component type at set 3, binding
+192 + n, fetched at `FragCoord.xy` converted to integers, level 0. The road's pipeline takes the copies' layout and
+`fetch_copy` mask as the SPIR-V road's.
+
+**Programmable sample positions.** `air.get_sample_position.v2f32` as `passes/air_calls/sample_positions.rs` lowers
+it: the fragment's push range at 96, the index below 8 (0 past it), the same refusals; the reflection's
+`fragment_sample_positions` is the translator's range.
+
+**Real multiview** (`NVMTL_VERTEX_AMPLIFICATION=1`). With a version-13 NVK the road makes an amplified pipeline first
+from both stages' AIR: `[[amplification_id]]` the view index (the translator's variant: a uint Input with BuiltIn
+ViewIndex, flat in a fragment), `[[amplification_count]]` the count, a vertex function writing
+`[[render_target_array_index]]` or `[[viewport_array_index]]` refused with `nvmtl_mv_vertex_refusal`'s words; the
+plugin's SPIR-V variants (`nvmtl_amp_spirv_variants`) are made only if the road does not make it, and amplification
+with tessellation stays refused. Found on the way, on both roads: in an amplified pipeline a fragment's add of a
+constant to a value derived from the view index lost its fraction (NVK under multiview; `w26/runs/ampx-*`).
+
+**Left, with what they would take.**
+- Visible function tables (4 functions) need the visible-function link; the link itself (`linked_functions.rs`:
+  `specialize_visible_function_tables`, `specialize_visible_function_references` with
+  `native::inline_direct_function_pointer_consumers`, `specialize_opaque_triangle_intersection_tables`) is a
+  text rewrite of several thousand lines; RenderBox's `custom_effect_fragment` takes the road through it today.
+- 64-component vectors are `simdgroup_matrix_8x8` (MPS's `MatrixFullyConnected`, 2): `passes/air_calls/matrix.rs`,
+  3,618 lines with its cooperative-matrix paths.
+- The rgb565 unpack (2, the DXTn decompression kernels) and `color_conversion.MTL_VISIBLE_FN_REF` (1): the translator
+  refuses them too, so neither road makes them.
+- Mesh and object stages: `mesh_lower.rs` (2,023 lines, AIR to AIR) for 1 cache function.
+
+### Tested (round 19)
+
+| test | what | tolerance |
+|---|---|---|
+| r_tile, r_tile_ms_dispatch (with PLUGIN_RUN_NO_SPIRV=1) | the tile function's SPIR-V and its compute pipelines' kernels' are never made with the road on (fail with round 18's NVK or plugin) | as before |
+| tools/test_tile_rewrite.c | the plugin's tile rewrite against the translator's, byte for byte | exact |
+| r_fetch, r_fetch_mrt, r_fetch_noatt, r_rog | must take the road, by copies too | as before |
+| r_spos | 4 programmable sample positions read by a literal, by a buffer's index and past the payload | exact |
+| r_amp_mv | 2 views of a 2-layer target: the view index in both stages, the count 2 | exact |
+| coherent | coherent(device) stores and loads, read back by the same thread | exact |
+| fc_nogate | a kernel made without constants whose buffer a derived gate opens (its reflection: different with the version-13 NVK before, equal now) | exact |
+
+On the card at 5dd4a8a4 (2026-11-29, `w26/cp-runs.sh`, `logs/r19-cp-runs.txt`; the four fault counters 0 before and
+after every run; WindowServer logged no GPU line): every test on the road 175 (twice and warm) and on the SPIR-V road
+174, `PLUGIN_RUN_CORRUPT=1` failing on both (the 4 refusal tests pass), compute with buffer robustness 92 of 92 on
+both, `PLUGIN_RUN_NO_SPIRV=1` 162 with 13 descriptor retries (as round 18), 63 render dumps the same on both roads;
+the tile tests (`NVMTL_TILE_SHADING=1`, the road under `PLUGIN_RUN_NO_SPIRV=1`), fetch by copies (5) and the
+amplified set (`NVMTL_VERTEX_AMPLIFICATION=1`, 5) on both roads with their dumps the same; the WindowServer marker
+trio, the warm-up, kept-buffer warm-up, SPIR-V-road log line and crash-marker scripts pass; the round's 11 new and
+changed tests on both roads (failing under `PLUGIN_RUN_CORRUPT=1`); airrun 7 pass, 61 refused, 0 failed; nohw 9 of 9,
+fetch off 4 of 4 on both roads, times 150 of 150 on both. Host tests: `test_air_nir_plugin.py` 76 ok (with the tile
+rewrite's comparison over the cache), refusal reasons 5 arms, switch registry 68. Sweeps (`logs/r19/*-p6b.*`): the
+cache 5,955 equal, 0 different, 4,857 refused (all but the 26 tile functions as round 18; kept buffers 269 decided,
+0 different), 2 crashes as before; WindowServer 192 of 211 (179 before), its constant sets 26 of 26, CoreAnimation's
+193 of 193, the desktop's 456 of 456; the plugin form 4,650 equal, 57 different (a buffer's access), 14 not reflected,
+21 refused.
+
 ## Phases
 
 1. The frontend and its Linux test; then its test on the card (round 1), function constants and textures (round 2).

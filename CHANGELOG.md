@@ -1,5 +1,45 @@
 # Changelog
 
+## 3.0.43
+
+**AIR to NIR, round 19** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.42. What still
+took the SPIR-V road whole now takes the AIR-to-NIR road where the translator's rule could be ported exactly. NVK's
+AIR-to-NIR ABI is version 13; the plugin changes with it; the translator is unchanged.
+
+### What changed
+
+- **Tile functions without the translator** (`NVMTL_TILE_SHADING=1`): the frontend reflects a tile function at
+  `newFunctionWithName:` (CoreAnimation's 26 tile kernels of the AIR cache, 13 in WindowServer's set), and the plugin
+  rewrites it for its tile pipeline itself (`plugin/nvmtl_tile_rewrite.h`, the translator's rewrite byte for byte:
+  `tools/test_tile_rewrite.c`), the kernel's SPIR-V made only when something needs it.
+- **Framebuffer fetch by copies** (`NVMTL_FETCH_COPY=1`, WindowServer's `nvfetchcopy=1`): a fragment reading
+  `[[color(n)]]` takes the road, reading the copies as `nvmtl_fetch_copy.h` rewrites the SPIR-V road's module
+  (`NVMTL_AIR_NIR_FETCH_COPY`).
+- **Programmable sample positions** (`get_sample_position`): on the road, from the fragment's push range at 96 as
+  the translator reads them.
+- **Real multiview** (`NVMTL_VERTEX_AMPLIFICATION=1`): an amplified pipeline takes the road first
+  (`NVMTL_AIR_NIR_AMPLIFIED`: the view index, the count), the translator's variants only when it does not.
+- **Functions made without constants**: the translator's gated-buffer rule (`present_gated_buffer_role`), and an
+  argument buffer's embedded samplers taking their bindings before the constexpr samplers, in the reflection and the
+  translation; MPS's coherent loads and stores (single-pass scan).
+- Tests: `r_spos`, `r_amp_mv` (2D array targets, `setVertexAmplificationCount:viewMappings:` in the harness),
+  `coherent`, `fc_nogate`; `r_fetch*` and `r_rog` must take the road by copies too; the tile tests fail under
+  `PLUGIN_RUN_NO_SPIRV=1` if the translator ran. `AIRSWEEP_PLUGIN_FC=1`: the sweep asks as the plugin asks a function
+  made without constants.
+- Read, left (`docs/AIR-TO-NIR.md`, round 19): explicit imageblocks (the translator's slice write is one texel per
+  invocation), visible function tables and the visible-function link, `simdgroup_matrix_8x8`, mesh and object stages.
+  Found: under multiview a fragment's add of a constant to a value derived from the view index loses its fraction on
+  both roads (NVK).
+
+### What ran where
+
+On the card at 5dd4a8a4 (2026-11-29; the four fault counters 0 before and after every run; WindowServer logged no GPU
+line): 175 tests on the road and 174 on the SPIR-V road (twice and warm), robust compute 92 of 92 on both, 162
+without SPIR-V and 13 descriptor retries, 63 render dumps the same, the tile, fetch-by-copies and amplified sets the
+same on both roads, the marker, warm-up, log-line and crash scripts passing; host tests 76, 5 and 68 ok. Sweeps: the
+AIR cache 5,955 equal and 0 different; WindowServer's set 192 of 211; the plugin form of the functions made without
+constants 4,650 equal, 57 different (a buffer's access). Not installed.
+
 ## 3.0.42
 
 **AIR to NIR, round 18** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.41. More of the
