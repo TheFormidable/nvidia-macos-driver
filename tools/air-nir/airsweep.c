@@ -496,7 +496,11 @@ main(int argc, char **argv)
                                                     /* round 14: a sampled cube read by texel through the heap's read
                                                      * sampler, as the plugin asks with a version-12 NVK */
                                                     NVMTL_AIR_NIR_CUBE_READ |
-                                                    (fcs ? NVMTL_AIR_NIR_FC_VALUES : 0) |
+                                                    /* round 19, AIRSWEEP_PLUGIN_FC=1: a line with only a path as the
+                                                     * plugin asks a function made without constants (the request
+                                                     * says it gives every constant: none), the translator's reflection
+                                                     * of it without constants (nvmtl_reflect), as the plugin's */
+                                                    (fcs || getenv("AIRSWEEP_PLUGIN_FC") ? NVMTL_AIR_NIR_FC_VALUES : 0) |
                                                     /* a kernel as the plugin's compute pipelines are made by default,
                                                      * without buffer robustness (AIRSWEEP_ROBUST_COMPUTE=1: with it) */
                                                     (l == 0 && !getenv("AIRSWEEP_ROBUST_COMPUTE") ? NVMTL_AIR_NIR_UNCHECKED : 0),

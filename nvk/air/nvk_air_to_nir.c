@@ -6755,6 +6755,14 @@ air_assign_static_samplers(struct air_tr *t)
    }
    qsort(globals, count, sizeof *globals, air_sampler_name_cmp);
    uint32_t taken = t->sampler_args;
+   /* round 19: and the argument buffers' embedded samplers (and a sampled embedded texture past 127, at 160), which the
+    * translator's reflection binds before it places these (append_embedded_resources, then add_static_samplers) */
+   util_dynarray_foreach(&t->ab_samps, struct air_ab_samp, e)
+      if (e->syn < 32)
+         taken |= 1u << e->syn;
+   util_dynarray_foreach(&t->ab_texs, struct air_ab_tex, e)
+      if (!e->writable && e->syn >= 128)
+         taken |= 1u;
    for (unsigned i = 0; i < count; i++) {
       unsigned slot = 0;
       while (slot < 32 && (taken & (1u << slot)))
@@ -8218,6 +8226,23 @@ air_call(struct air_tr *t, LLVMValueRef call)
          unsupported(t, "discard_fragment outside a fragment function");
       nir_demote(b);
       t->fragment_flags |= NVMTL_AIR_NIR_FS_DISCARD;
+      return;
+   }
+
+   /* round 19: a coherent load or store (air.{load,store}.{device,system}_coherent.*, MPS's single-pass scan), as the
+    * translator emits it (native/emitter/ops/air_calls.rs is_coherent_air_store/load): a plain OpLoad or OpStore through
+    * the pointer, as an LLVM load or store of the type's alignment */
+   if ((air_starts(name, "air.store.device_coherent.") || air_starts(name, "air.store.system_coherent.")) && !returns) {
+      if (nargs != 2)
+         unsupported(t, "native emitter: %s expects 2 operands", name);
+      LLVMValueRef v = L.LLVMGetOperand(call, 0);
+      air_store(t, air_get(t, L.LLVMGetOperand(call, 1)), v, L.LLVMABIAlignmentOfType(t->layout, L.LLVMTypeOf(v)));
+      return;
+   }
+   if ((air_starts(name, "air.load.device_coherent.") || air_starts(name, "air.load.system_coherent.")) && returns) {
+      if (nargs != 1)
+         unsupported(t, "native emitter: %s expects 1 operand", name);
+      air_load(t, call, air_get(t, L.LLVMGetOperand(call, 0)), rlty, L.LLVMABIAlignmentOfType(t->layout, rlty));
       return;
    }
 
@@ -11080,6 +11105,22 @@ air_tx_gate(struct air_tr *t, const char *global)
    return (uint32_t)v->v != 0;
 }
 
+/* Round 19: the same value of the translator's text as it is when no constant is given (its meta parse reads
+ * static_init_int_global_values of the AIR itself, no specialization): air_tx_run with nothing requested */
+static int
+air_tx_gate_unspecialized(struct air_tr *t, const char *global)
+{
+   if (!air_tx_ensure(t) || !t->tx_run || t->tx->nreq)
+      return -2;
+   struct hash_entry *e = _mesa_hash_table_search(t->tx->globals, global);
+   if (!e || _mesa_set_search(t->tx->unknown, global))
+      return -1;
+   const struct air_tx_val *v = e->data;
+   if (v->k == AIR_TX_VEC)
+      return -1;
+   return (uint32_t)v->v != 0;
+}
+
 /* ---- Round 18, part 1: the translator's function-constant folding, as the kept-buffer port reads the module ---------
  *
  * Before it plans a function the translator folds what its function constants decide, so the CFG and the values the
@@ -13765,6 +13806,39 @@ air_rf_arg_role(struct air_tr *t, const struct air_rf_node *x, uint32_t *idx, ui
       role = first;   /* "function_constant": a gated buffer whose gate is not known is not bound */
    if (!role)
       return NULL;
+   /* Round 19: meta::present_gated_buffer_role (a kernel's and a vertex function's parse): a gated buffer whose gate's
+    * global the translator's static-initializer values (static_init_int_global_values, air_tx_gate) hold not 0 is a
+    * buffer. With no constant given (the translator's text is the AIR's) the gate is the function's own; where the two
+    * differ the translator's reflection is asked for (rf_computed_gate) */
+   if ((kernel || vertex) && !t->rf_rewrite && !strcmp(role, "function_constant") && primary && !strcmp(primary, "buffer")) {
+      LLVMValueRef gv = NULL;
+      for (unsigned k = 0; k < x->n && !gv; k++) {
+         if (!x->ops[k] || !L.LLVMIsAMDNode(x->ops[k]))
+            continue;
+         struct air_rf_node gn = air_rf_node(t, x->ops[k]);
+         for (unsigned j = 0; j < gn.n && !gv; j++) {
+            LLVMValueRef v = gn.ops[j];
+            while (v && L.LLVMIsAConstantExpr(v))
+               v = L.LLVMGetOperand(v, 0);
+            if (v && L.LLVMIsAGlobalVariable(v))
+               gv = v;
+         }
+      }
+      if (gv) {
+         LLVMValueRef init = L.LLVMIsGlobalConstant(gv) && !L.LLVMIsExternallyInitialized(gv) ? L.LLVMGetInitializer(gv) : NULL;
+         const int own = init && L.LLVMIsAConstantInt(init) ? L.LLVMConstIntGetZExtValue(init) != 0 : -1;
+         size_t len = 0;
+         const char *nm = air_name(gv, &len);
+         const int tr = len ? air_tx_gate_unspecialized(t, ralloc_asprintf(t->mem, "@%.*s", (int)len, nm)) : -2;
+         if (getenv("NVMTL_AIR_NIR_DEBUG"))
+            fprintf(stderr, "air-nir: gated buffer %u (%.*s): the function's value %d, the translator's reflection's %d\n",
+                    *idx, (int)len, nm, own, tr);
+         if (tr == 1 && own == 1)
+            role = "buffer";
+         else if (tr == 1 || own == 1)
+            t->rf_computed_gate = true;
+      }
+   }
    /* a texture whose slot a function constant sums and whose gate is known false is absent */
    if (!strcmp(role, "texture") && global_slot && !strcmp(first, "function_constant") && x->n &&
        air_rf_find(x, "air.function_constant") >= 0) {
@@ -14320,6 +14394,18 @@ air_reflect(struct air_tr *t, LLVMValueRef args_node)
    qsort(vattr, nattrs, sizeof vattr[0], air_rf_loc_cmp);
    for (unsigned i = 0; i < nattrs; i++)
       ralloc_asprintf_append(&attrs, "%s%s", i ? "," : "", vattr[i].json);
+   /* round 19: the argument buffers' embedded resources are the translator's bindings before its constexpr samplers
+    * are placed (build_reflection's append_embedded_resources, then add_static_samplers): their bindings are taken */
+   util_dynarray_foreach(&t->ab_texs, struct air_ab_tex, e) {
+      const uint32_t binding = e->writable ? (e->syn < 128 ? 480 + e->syn : 608) : (e->syn < 128 ? 32 + e->syn : 160);
+      if (binding < ARRAY_SIZE(s->occupied))
+         s->occupied[binding] = 1;
+   }
+   util_dynarray_foreach(&t->ab_samps, struct air_ab_samp, e) {
+      const uint32_t binding = e->syn < 32 ? 160 + e->syn : 192;
+      if (binding < ARRAY_SIZE(s->occupied))
+         s->occupied[binding] = 1;
+   }
    /* the constexpr samplers: each the first free binding of the sampler band, in the translator's order */
    util_dynarray_foreach(&t->statics, struct air_sampler *, ps) {
       unsigned binding = 160;

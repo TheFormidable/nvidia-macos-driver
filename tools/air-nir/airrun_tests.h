@@ -243,6 +243,66 @@ imath_setup(struct run *r)
    b[2] = 3;
 }
 
+/* round 19: a gated buffer of a kernel made without constants (fc_nogate.metal): out = 2 h */
+static void
+fc_nogate_setup(struct run *r)
+{
+   unsigned n = r->threads;
+   slot(r, 0, n * 4);
+   _Float16 *h = slot(r, 1, n * 2);
+   float *f = slot(r, 2, n * 4);
+   for (unsigned i = 0; i < n; i++) {
+      h[i] = (_Float16)((float)(rnd() % 2048) / 64.0f);
+      f[i] = -1.0f;
+   }
+}
+
+static bool
+fc_nogate_check(struct run *r)
+{
+   unsigned n = r->threads;
+   const _Float16 *h = S(r, 1);
+   float *w = calloc(n, 4);
+   for (unsigned i = 0; i < n; i++)
+      w[i] = (float)h[i] * 2.0f;
+   static const float zero[1] = { 0 };
+   bool ok = check_f32(r, "out", S(r, 0), w, n, 1, zero, zero);
+   free(w);
+   return ok;
+}
+
+/* round 19: coherent(device) stores and loads (MPS's single-pass scan) */
+static void
+coherent_setup(struct run *r)
+{
+   unsigned n = r->threads;
+   uint32_t *a = slot(r, 0, n * 4);
+   slot(r, 1, n * 4);
+   slot(r, 2, n * 4);
+   slot(r, 3, n * 4);
+   for (unsigned i = 0; i < n; i++)
+      a[i] = rnd() & 0xffffu;
+}
+
+static bool
+coherent_check(struct run *r)
+{
+   unsigned n = r->threads;
+   const uint32_t *a = S(r, 0);
+   uint32_t *wm = calloc(n, 4);
+   float *wf = calloc(n, 4), *wo = calloc(n, 4);
+   for (unsigned i = 0; i < n; i++) {
+      wm[i] = a[i] * 3u + 1u;
+      wf[i] = (float)a[i] * 0.5f;
+      wo[i] = (float)wm[i] + wf[i];
+   }
+   static const float zero[1] = { 0 };
+   bool ok = check_u32(r, "mid", S(r, 1), wm, n, 1) && check_f32(r, "fmid", S(r, 3), wf, n, 1, zero, zero) &&
+             check_f32(r, "out", S(r, 2), wo, n, 1, zero, zero);
+   free(wm); free(wf); free(wo);
+   return ok;
+}
+
 static bool
 imath_check(struct run *r)
 {
@@ -3900,6 +3960,8 @@ static const struct test tests[] = {
    { "tg_reduce", NULL, "tg_reduce", { 256, 1, 1 }, { 64, 1, 1 }, { 0 }, 0, NULL, tg_reduce_setup, tg_reduce_check },
    { "tg_arg", NULL, "tg_arg", { 128, 1, 1 }, { 32, 1, 1 }, { 128 * 4, 128 * 2 }, 0, NULL, tg_arg_setup, tg_arg_check },
    { "dev_atomics", NULL, "dev_atomics", { 64, 1, 1 }, { 64, 1, 1 }, { 0 }, 0, NULL, dev_atomics_setup, dev_atomics_check },
+   { "fc_nogate", NULL, "fc_nogate", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, MUST_ROAD, NULL, fc_nogate_setup, fc_nogate_check },
+   { "coherent", NULL, "coherent_k", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, MUST_ROAD, NULL, coherent_setup, coherent_check },
    { "tg_atomics", NULL, "tg_atomics", { 256, 1, 1 }, { 32, 1, 1 }, { 0 }, 0, NULL, tg_atomics_setup, tg_atomics_check },
    { "const_table", NULL, "const_table", { 64, 1, 1 }, { 64, 1, 1 }, { 0 }, 0, NULL, const_table_setup, const_table_check },
    { "struct_buf", NULL, "struct_buf", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, 0, NULL, struct_buf_setup, struct_buf_check },
