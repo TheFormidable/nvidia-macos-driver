@@ -339,7 +339,76 @@ main(int argc, char **argv)
       Mod mod = NULL;
       char *err = NULL;
       Buf in = BufferCopy(data, size, "air");   /* LLVM's copy ends in the 0 its text parser wants */
-      if (text ? ParseIR(ctx, in, &mod, &err) : ParseBitcode(ctx, in, &mod)) {
+      int bad = text ? ParseIR(ctx, in, &mod, &err) : ParseBitcode(ctx, in, &mod);
+      if (bad && text && reflect) {
+         /* round 15: a linked text that gives @llvm.global_ctors twice (the translator's linker appends a linked
+          * module's): its functions are found in the text without the four globals the translator never reads (the
+          * frontend leaves them out the same way, air_translator_ignored_global); the frontend and the translator are
+          * still handed the text as it is */
+         char *clean_text = malloc(size + 1);
+         static char *seen[8192];
+         size_t w = 0, nseen = 0;
+         for (size_t at = 0; clean_text && at < size;) {
+            const char *line = data + at, *nl = memchr(line, '\n', size - at);
+            const size_t len = nl ? (size_t)(nl - line) + 1 : size - at;
+            size_t i = 0;
+            while (i < len && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\v' || line[i] == '\f'))
+               i++;
+            static const char *const ignored[] = { "@llvm.global_ctors", "@llvm.global_dtors", "@llvm.used",
+                                                   "@llvm.compiler.used" };
+            bool drop = false;
+            for (unsigned k = 0; k < 4 && !drop; k++)
+               drop = len - i >= strlen(ignored[k]) && !strncmp(line + i, ignored[k], strlen(ignored[k]));
+            /* and, for finding the functions only, what the frontend's air_dedupe_globals leaves out: a declaration of
+             * a function the text defines, a function declared again, a global defined again (the first is kept) */
+            const bool decl = len > 8 && !strncmp(line, "declare ", 8);
+            const char *nm = NULL, *nme = NULL;
+            if (!drop && decl) {
+               nm = memchr(line, '@', len);
+               nme = nm ? memchr(nm, '(', len - (size_t)(nm - line)) : NULL;
+            } else if (!drop && len > 1 && line[0] == '@') {
+               nm = line;
+               nme = memchr(line, ' ', len);
+            }
+            if (!drop && nm && nme) {
+               char key[520];
+               snprintf(key, sizeof key, "%c%.*s", decl ? 'f' : 'g', (int)(nme - nm), nm);
+               if (decl) {
+                  for (const char *q = data; !drop && (q = strstr(q, key + 1)); q += strlen(key + 1)) {
+                     const char *bol = q;
+                     while (bol > data && bol[-1] != '\n')
+                        bol--;
+                     drop = !strncmp(bol, "define ", 7) && q[strlen(key + 1)] == '(';
+                  }
+               }
+               for (size_t k = 0; !drop && k < nseen; k++)
+                  drop = !strcmp(seen[k], key);
+               if (!drop && nseen < 8192)
+                  seen[nseen++] = strdup(key);
+            }
+            if (!drop) {
+               memcpy(clean_text + w, line, len);
+               w += len;
+            }
+            at += len;
+         }
+         if (clean_text && w < size) {
+            if (err)
+               DisposeMessage(err);
+            err = NULL;
+            ContextDispose(ctx);
+            ctx = ContextCreate();
+            SetDiagHandler(ctx, quiet, NULL);
+            in = BufferCopy(clean_text, w, "air");
+            bad = ParseIR(ctx, in, &mod, &err);
+            if (!bad)
+               printf("UNIGNORED\t%s\t-\tits functions found without the globals the translator never reads\n", path);
+         }
+         free(clean_text);
+         for (size_t k = 0; k < nseen; k++)
+            free(seen[k]);
+      }
+      if (bad) {
          char why[200];
          snprintf(why, sizeof why, "%s", err ? err : "does not parse");
          clean(why);

@@ -7764,45 +7764,17 @@ air_fc_specialize(struct air_tr *t, LLVMContextRef ctx)
    struct air_eval e = { .t = t };
    e.mems = _mesa_pointer_hash_table_create(t->mem);
    e.vals = _mesa_pointer_hash_table_create(t->mem);
-   /* in @llvm.global_ctors' order (by priority, then as listed), as the static initializers run; then any other
-    * function of the section */
-   struct set *done = _mesa_pointer_set_create(t->mem);
-   LLVMValueRef ctors = NULL;
-   for (LLVMValueRef g = L.LLVMGetFirstGlobal(t->module); g && !ctors; g = L.LLVMGetNextGlobal(g)) {
-      if (!strcmp(air_name(g, NULL), "llvm.global_ctors"))
-         ctors = L.LLVMGetInitializer(g);
-   }
-   unsigned nctors = ctors && L.LLVMGetTypeKind(L.LLVMTypeOf(ctors)) == TY_ARRAY ?
-                     (unsigned)L.LLVMGetArrayLength2(L.LLVMTypeOf(ctors)) : 0;
-   /* the lowest priority first, then as listed: one scan per priority */
-   uint64_t prio = 0;
-   for (unsigned round = 0; round <= nctors; round++) {
-      uint64_t next = ~0ull;
-      for (unsigned i = 0; i < nctors; i++) {
-         LLVMValueRef c = L.LLVMGetAggregateElement(ctors, i);
-         LLVMValueRef p = c ? L.LLVMGetAggregateElement(c, 0) : NULL, f = c ? L.LLVMGetAggregateElement(c, 1) : NULL;
-         while (f && L.LLVMIsAConstantExpr(f))
-            f = L.LLVMGetOperand(f, 0);
-         if (!p || !f || !L.LLVMIsAConstantInt(p) || !L.LLVMIsAFunction(f))
-            continue;
-         uint64_t pr = L.LLVMConstIntGetZExtValue(p);
-         if (pr == prio && !_mesa_set_search(done, f) && !L.LLVMIsDeclaration(f)) {
-            _mesa_set_add(done, f);
-            air_eval_static_init(&e, f);
-         } else if (pr > prio && pr < next) {
-            next = pr;
-         }
-      }
-      if (next == ~0ull)
-         break;
-      prio = next;
-   }
+   /* Round 15: as the translator runs them (native/emitter/mod.rs: inject_static_initializer_calls at the entry, in the
+    * order of the module's functions, after the suffix inline_simple_static_initializers moves into the entry keeps
+    * that order; native/parse.rs: a function is one by the section its define line names, not by @llvm.global_ctors,
+    * which it never reads): every function of the section air.static_init, in the order the text defines them.
+    * Before round 15 this ran @llvm.global_ctors' order first (RenderBox's modules list shader_blend's before the
+    * custom effect's, which the text defines first). The functions of a parsed text are in the order of their define
+    * lines: nothing references a static initializer before its definition once those lines are left out. */
    for (LLVMValueRef f = L.LLVMGetFirstFunction(t->module); f; f = L.LLVMGetNextFunction(f)) {
       const char *section = L.LLVMGetSection(f);
-      if (!L.LLVMIsDeclaration(f) && section && !strcmp(section, "air.static_init") && !_mesa_set_search(done, f)) {
-         _mesa_set_add(done, f);
+      if (!L.LLVMIsDeclaration(f) && section && !strcmp(section, "air.static_init"))
          air_eval_static_init(&e, f);
-      }
    }
    hash_table_foreach(e.mems, he) {
       struct air_mem *m = he->data;
@@ -10772,7 +10744,32 @@ air_translate(struct air_tr *t, const struct nvk_physical_device *pdev, const st
  * its parameters; the attribute groups are the entry module's after the link) is dropped; one with another signature
  * is refused. 0: nothing repeated; 1: *out (malloc'd, *out_n bytes) is the text without the repeats; -1: a global or
  * a function given twice differently, named in why. Globals are the lines that begin with '@' (a function body's
- * lines do not), functions the lines that begin with "define " or "declare ". */
+ * lines do not), functions the lines that begin with "define " or "declare ".
+ * Round 15: the four globals the translator never reads are left out as it leaves them out (tools.rs
+ * sanitize_ll_text_with_datalayout and native/ir is_ignored_global: a line that begins, after its leading white space,
+ * with @llvm.global_ctors, @llvm.global_dtors, @llvm.used or @llvm.compiler.used), whatever they hold and however
+ * often the text gives them. The translator's linker appends a linked module's @llvm.global_ctors after the entry's
+ * (linked_functions.rs append_dependency_module keeps a global defined again with another line): RenderBox's
+ * custom_effect_fragment lists its two static initializers and the effects linked into it list none, which this
+ * frontend refused as a global defined twice (SecurityAgent, 3.0.34). The static initializers are run as the
+ * translator runs them (air_fc_specialize), so nothing here reads those lines. */
+static bool
+air_translator_ignored_global(const char *line, size_t len)
+{
+   static const char *const ignored[] = { "@llvm.global_ctors", "@llvm.global_dtors", "@llvm.used",
+                                          "@llvm.compiler.used" };
+   size_t i = 0;
+   /* str::trim_start: the white space before the line's text */
+   while (i < len && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\v' || line[i] == '\f'))
+      i++;
+   for (unsigned k = 0; k < ARRAY_SIZE(ignored); k++) {
+      const size_t n = strlen(ignored[k]);
+      if (len - i >= n && !strncmp(line + i, ignored[k], n))
+         return true;
+   }
+   return false;
+}
+
 static size_t
 air_global_def_len(const char *line, size_t len)
 {
@@ -10849,6 +10846,13 @@ air_dedupe_globals(const char *text, size_t size, char **out, size_t *out_n, cha
       const char *nl = memchr(line, '\n', size - at);
       const size_t len = nl ? (size_t)(nl - line) : size - at;
       const size_t next = at + len + (nl ? 1 : 0);
+      if (air_translator_ignored_global(line, len)) {
+         util_dynarray_append(&drop, at);
+         util_dynarray_append(&drop, next);
+         r = 1;
+         at = next;
+         continue;
+      }
       size_t sig = 0;
       char *fname = len > 8 && !strncmp(line, "declare ", 8) ? air_function_line_name(mem, line, len, &sig) : NULL;
       if (fname) {

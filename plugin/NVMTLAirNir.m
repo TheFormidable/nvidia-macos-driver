@@ -1652,7 +1652,8 @@ BOOL nvmtl_air_nir_lazy(NVMTLFunction *f)
     if (!d) {
         nvmtl_air_nir_line("air-nir: %s %s is made with the translator: %s", f->_stage.UTF8String ?: "?", f->_fname.UTF8String ?: "?",
                            why.UTF8String ?: "?");
-        nvmtl_air_nir_spirv_notice(f->_stage.UTF8String, f->_fname, [@"made with the translator at newFunctionWithName: " stringByAppendingString:why ?: @"?"]);
+        // round 15: a linked function (nvmtl_link_stage's text) is made with the translator at the link, not at newFunctionWithName:
+        nvmtl_air_nir_spirv_notice(f->_stage.UTF8String, f->_fname, [(f->_linkedAir ? @"made with the translator at the link: " : @"made with the translator at newFunctionWithName: ") stringByAppendingString:why ?: @"?"]);
         return NO;
     }
     f->_spirv = nil; f->_spirvLazy = YES; f->_nrefl = d; f->_refl = d;

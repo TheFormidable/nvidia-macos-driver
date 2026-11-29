@@ -1388,6 +1388,24 @@ rfn_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_linkctor (round 15): a linked fragment whose two modules each run a static initializer ------------------------ */
+
+static const struct fcset fc_linkctor = { 1, { { 0, 4, { 5 } } } };   /* rlc_n 5 */
+
+static bool
+rlc_check(struct rrun *r)
+{
+   /* rlc_n 5: the fragment's rlc_scale 5 / 8 and rlc_odd (0.75), the effect's rlcx_k (5 + 3) / 16 */
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const float u = px_u(px), v = px_w(py);
+         const float want[4] = { u * 0.625f + v * 0.5f, v * 0.625f + u * 0.5f, 0.75f + 0.5f, 1.0f };
+         if (!rwant(r, 0, px, py, want, 4, 1e-5f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_linksamp: a linked visible function's constexpr sampler beside the fragment's own ---------------------------- */
 
 static float
@@ -2607,6 +2625,10 @@ static const struct rtest rtests[] = {
    { "r_linksamp", "r_linksamp", "rls_vs", "rls_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rt_setup, rls_check,
      "exact; the fragment's constexpr sampler (nearest, clamp_to_zero) and a linked visible function's (nearest, repeat), "
      "both @__air_sampler_state in their modules", false, false, "r_linksamp_fx", "rls_fx" },
+   { "r_linkctor", "r_linkctor", "rlc_vs", "rlc_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_linkctor, NULL, setup_quad,
+     rlc_check, "1e-5; a linked visible function whose module runs its own static initializer: the linked text gives "
+     "@llvm.global_ctors twice, differently, and both initializers run (round 15)", false, false, "r_linkctor_fx", "rlc_fx",
+     .road = true },
    { "r_argbuf", "r_argbuf", "rab_vs", "rab_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rab_setup, rab_check,
      "4e-5 (sums of nearest samples and buffer values); argument buffers in both stages: fields, arrays of textures and "
      "samplers indexed at run time, nested ones, arrays of them", false, false, NULL, NULL },
