@@ -7154,16 +7154,25 @@ static int nvmtl_vk_pipeline_create_nir_layout(void *vnir, const struct nvmtl_ai
     out->tbany = 0; for (int k = 0; k < 4; k++) out->tbany |= (out->tbm[0][k] | out->tbm[1][k]) != 0;
     // [[color(n)]] inputs: the fetch masks and set 3 as the SPIR-V road makes them of its module's bindings 192 + n
     const uint32_t cin = fres->size >= offsetof(struct nvmtl_air_nir_result, resource_flags) ? fres->color_inputs & ((1u << NVMTL_NCOL) - 1u) : 0;
-    if (cin && nvmtl_fetch_copy_on()) { nvlog("vk: AIR-to-NIR fragment reads [[color(n)]] while fetch is emulated by copies - not used"); free(tcs); free(tvs); return -1; }
+    // round 19 (version 13): with fetch emulated by copies the frontend read them as nvmtl_fetch_copy.h rewrites the SPIR-V
+    // road's module (NVMTL_AIR_NIR_FETCH_COPY), so the pipeline reads the copies at set 3 as that road's does
+    if (cin && nvmtl_fetch_copy_on() && nvmtl_vk_air_nir_version() < 13) { nvlog("vk: AIR-to-NIR fragment reads [[color(n)]] while fetch is emulated by copies - not used"); free(tcs); free(tvs); return -1; }
     out->fetch_mask = nvmtl_fbfetch_on() ? cin : 0;
     out->fetch_zero = nvmtl_fbfetch_on() ? 0 : cin;
+    out->fetch_copy = nvmtl_fetch_copy_on() ? cin : 0;
+    if (out->fetch_copy) out->fetch_zero = 0;
     // a GL uniform-buffer variant's stage sets have binding 641 (g_glUniformLayout), as the SPIR-V road's variant's
     const VkDescriptorSetLayout resourceLayout = uniform_layout ? g_glUniformLayout : g_setLayout;
     if (uniform_layout && !g_glUniformLayout) { free(tcs); free(tvs); return -1; }
     out->gl_uniform_layout = (uint32_t)uniform_layout;
     VkDescriptorSetLayout sl2[4] = { resourceLayout, resourceLayout, g_heapLayout, VK_NULL_HANDLE };
     uint32_t nsl = g_heapSet ? 3 : 2;
-    if (cin) {
+    if (out->fetch_copy) {
+        pthread_mutex_lock(&g_desc_lock); const int fl = nvmtl_fcopy_layout_locked(); pthread_mutex_unlock(&g_desc_lock);
+        if (fl) { nvlog("vk: fetch copy layout could not be made - AIR-to-NIR pipeline not used"); free(tcs); free(tvs); return -1; }
+        if (!g_heapSet) sl2[2] = g_emptyLayout;
+        sl2[3] = g_fcopyLayout; nsl = 4;
+    } else if (cin) {
         pthread_mutex_lock(&g_desc_lock); const int fl = nvmtl_fetch_layouts_locked(); pthread_mutex_unlock(&g_desc_lock);
         if (fl) { nvlog("vk: framebuffer fetch layouts could not be made - AIR-to-NIR pipeline not used"); free(tcs); free(tvs); return -1; }
         if (!g_heapSet) sl2[2] = g_emptyLayout;

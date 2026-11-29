@@ -1024,6 +1024,8 @@ rencode(id<MTLCommandBuffer> cb, const struct rtest *t, struct rrun *r, id<MTLRe
       rp.tileWidth = 16;
       rp.tileHeight = 16;
    }
+   if (t->spos)   /* round 19: programmable sample positions */
+      [rp setSamplePositions:t->spos count:t->samples];
    if (depth) {
       rp.depthAttachment.texture = depth;
       rp.depthAttachment.loadAction = MTLLoadActionClear;
@@ -1232,10 +1234,9 @@ run_render_test(const struct rtest *t)
       [vf release]; [ff release]; [lib release];
       return SKIPPED;
    }
-   /* the road is on unless NVMTL_AIR_NIR=0; framebuffer fetch by copies (NVMTL_FETCH_COPY=1) keeps a fragment that
-    * reads [[color(n)]] on the SPIR-V road by design (r_rog's) */
-   const bool road_on = !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0")) &&
-                        !(getenv("NVMTL_FETCH_COPY") && !strcmp(getenv("NVMTL_FETCH_COPY"), "1"));
+   /* the road is on unless NVMTL_AIR_NIR=0; since round 19 (NVK version 13) a fragment that reads [[color(n)]] takes it
+    * with framebuffer fetch by copies too (NVMTL_FETCH_COPY=1: r_rog's, r_fetch's) */
+   const bool road_on = !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0"));
    if (ps && t->road && road_on && road != 1) {
       /* a pipeline the road must make (round 10's): the SPIR-V road's is a failure here */
       printf("%-16s FAIL     took the SPIR-V road, which it must not with the road on (not drawn)\n", name);

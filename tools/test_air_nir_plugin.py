@@ -131,6 +131,17 @@ def tile_own(s):
             ': nvmtl_tile_rewrite(tp->_tileFn->_air, tw, th, samples, &w)' in f and 'if (!nvmtl_air_nir_lazy(v)) v = nil;' in f and
             'spv = nvmtl_tile_kernel_spirv(f->_air, f->_fc, &e);' in sp and '#include "nvmtl_tile_rewrite.h"' in s["plugin/NVMTLDevice.m"])
 
+# round 19 (NVK version 13): with fetch emulated by copies the road reads [[color(n)]] as nvmtl_fetch_copy.h rewrites the
+# SPIR-V road's module (NVMTL_AIR_NIR_FETCH_COPY) and binds the copies' layout; programmable sample positions take it too
+def fetch_copy_road(s):
+    an, vk = strip_comments(s["plugin/NVMTLAirNir.m"]), strip_comments(s["plugin/nvmtl_vk.c"])
+    return ('return g_air_nir_v6 && (!nvmtl_vk_fetch_copy_active() || g_air_nir_v13);' in an and
+            'nvmtl_air_nir_fetch_ok() && nvmtl_vk_fetch_copy_active() ? NVMTL_AIR_NIR_FETCH_COPY : 0' in an and
+            'out->fetch_copy = nvmtl_fetch_copy_on() ? cin : 0;' in vk and 'sl2[3] = g_fcopyLayout; nsl = 4;' in vk)
+def sample_positions_road(s):
+    an = strip_comments(s["plugin/NVMTLAirNir.m"])
+    return 'if (samplePayload && samplePayload != [NSNull null] && !g_air_nir_v13)' in an
+
 def tile_twins(s):
     ob = strip_comments(s["plugin/NVMTLObjects.m"])
     sv = body(ob, 'static void *nvmtl_storage_view_for(NVMTLCommandBuffer *cb, NVMTLTexture *t, BOOL writes) {')
@@ -171,7 +182,7 @@ RENDER_REFUSALS = ('if (!ff || (noFrag && ff != nvmtl_empty_fragment()))', 'if (
                    'if (!g_air_nir_v11 && (nvmtl_gl_uniform_index(vf) < 32 || (!noFrag && nvmtl_gl_uniform_index(ff) < 32)))',
                    'if (!ff->_spirvLazy && nvmtl_spirv_fetch_mask(ff->_spirv.bytes, ff->_spirv.length) && !nvmtl_air_nir_fetch_ok())',
                    'if (!g_air_nir_v11 && !ff->_spirvLazy && nvmtl_spirv_stencil_emu(ff->_spirv.bytes, ff->_spirv.length))',
-                   'if (samplePayload && samplePayload != [NSNull null])', 'nvmtl_app_profile_edit_module(g_app_profile')
+                   'if (samplePayload && samplePayload != [NSNull null] && !g_air_nir_v13)', 'nvmtl_app_profile_edit_module(g_app_profile')
 def render_rewrites(s):
     an = strip_comments(s["plugin/NVMTLAirNir.m"])
     w = body(an, 'BOOL nvmtl_air_nir_render_wanted(')
@@ -203,9 +214,9 @@ def fetch_road(s):
     fl = body(an, 'static uint32_t nvmtl_air_nir_flags(uint32_t extra, BOOL render)')
     nirp = body(vk, 'static int nvmtl_vk_pipeline_create_nir_layout(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir,\n                                               const struct nvmtl_air_nir_result *fres, const nvk_rt *rt,\n                                               const nvk_vertex_input *vin, uint32_t samples, const nvk_tess_desc *td,\n                                               nvk_pipeline *out_, int uniform_layout)\n{')
     return ('(render && nvmtl_air_nir_fetch_ok() ? NVMTL_AIR_NIR_COLOR_INPUTS : 0)' in fl
-            and 'return g_air_nir_v6 && !nvmtl_vk_fetch_copy_active();' in an
+            and 'return g_air_nir_v6 && (!nvmtl_vk_fetch_copy_active() || g_air_nir_v13);' in an
             and 'out->fetch_mask = nvmtl_fbfetch_on() ? cin : 0;' in nirp and 'out->fetch_zero = nvmtl_fbfetch_on() ? 0 : cin;' in nirp
-            and 'sl2[3] = g_fetchLayout; nsl = 4;' in nirp and 'if (cin && nvmtl_fetch_copy_on())' in nirp)
+            and 'sl2[3] = g_fetchLayout; nsl = 4;' in nirp and 'if (cin && nvmtl_fetch_copy_on() && nvmtl_vk_air_nir_version() < 13)' in nirp)
 
 def heap_arrays(s):
     an, fe = strip_comments(s["plugin/NVMTLAirNir.m"]), strip_comments(s["nvk/air/nvk_air_to_nir.c"])
@@ -379,8 +390,8 @@ CHECKS = [
     ("a post-tessellation pipeline takes the road with a version-8 NVK: the SPIR-V road's modes, control and vertex stages "
      "from what the frontend's evaluation stage reads, its description made as the SPIR-V road's", tess_road,
      ("plugin/NVMTLAirNir.m", '@(td->partition == 2 ? 3u : td->partition == 3 ? 2u : 1u)', '@(td->partition == 2 ? 2u : td->partition == 3 ? 3u : 1u)')),
-    ("a fragment's [[color(n)]] inputs take the road only with a version-6 NVK and fetch not by copies, its pipeline with the "
-     "SPIR-V road's set 3 and fetch masks", fetch_road,
+    ("a fragment's [[color(n)]] inputs take the road only with a version-6 NVK, by copies with a version-13 one, its pipeline "
+     "with the SPIR-V road's set 3 and fetch masks", fetch_road,
      ("plugin/nvmtl_vk.c", 'out->fetch_mask = nvmtl_fbfetch_on() ? cin : 0;', 'out->fetch_mask = 0;')),
     ("an array element chosen at run time is read through the heap only when the plugin says it has one, non-uniform and "
      "clamped to the array", heap_arrays,
@@ -392,6 +403,12 @@ CHECKS = [
     ("with the road on, a tile pipeline's rewrite is the plugin's own and its kernel is made without the translator (round 19)",
      tile_own, ("plugin/NVMTLDevice.m", 'road ? nvmtl_tile_rewrite_own(tp->_tileFn->_air, tw, th, samples, &w)',
                 'road ? nvmtl_tile_rewrite(tp->_tileFn->_air, tw, th, samples, &w)')),
+    ("with fetch by copies, a version-13 NVK reads [[color(n)]] through the copies on the road (round 19)", fetch_copy_road,
+     ("plugin/NVMTLAirNir.m", 'return g_air_nir_v6 && (!nvmtl_vk_fetch_copy_active() || g_air_nir_v13);',
+      'return g_air_nir_v6 && !nvmtl_vk_fetch_copy_active();')),
+    ("programmable sample positions take the road with a version-13 NVK (round 19)", sample_positions_road,
+     ("plugin/NVMTLAirNir.m", 'if (samplePayload && samplePayload != [NSNull null] && !g_air_nir_v13)',
+      'if (samplePayload && samplePayload != [NSNull null])')),
     ("the frontend puts a fragment stage's resources in set 1, a vertex stage's and a kernel's in set 0", fragment_set,
      ("nvk/air/nvk_air_to_nir.c", '   x->var->data.descriptor_set = t->set;', '   x->var->data.descriptor_set = 0;')),
     ("newFunctionWithName: (and with constants) asks the frontend before the translator", lazy_first,

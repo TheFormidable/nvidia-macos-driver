@@ -526,6 +526,7 @@ struct air_tr {
    /* round 13: a kernel's stage-input layout (NVMTL_AIR_NIR_STAGE_IN), as the translator's wrapper parses it */
    bool si_given, si_bad;
    bool si_zero;                /* a [[stage_in]] member read as 0 for the reflection only (NVMTL_AIR_NIR_REFLECT_ONLY) */
+   bool sample_positions;       /* round 19: air.get_sample_position reads the draw's sample positions (push range 96) */
    bool ib_zero;                /* round 19: a tile function's implicit imageblock, read as 0 and written nowhere, for the
                                  * reflection only (NVMTL_AIR_NIR_REFLECT_ONLY) */
    nir_variable *vpidx_var;     /* round 13: a fragment's [[viewport_array_index]] input */
@@ -2417,6 +2418,26 @@ air_bind_stage_input(struct air_tr *t, const struct air_arg *a, unsigned i)
                      name, a->type_name ? a->type_name : "?");
       const unsigned n = (unsigned)a->rt_index;
       const enum glsl_base_type base = ty.is_float ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT;
+      if (t->req->flags & NVMTL_AIR_NIR_FETCH_COPY) {
+         /* round 19 (version 13): fetch emulated by copies, as nvmtl_fetch_copy.h rewrites the SPIR-V road's read: the
+          * subpass image becomes a sampled 2D image of the same component type at the same set and binding (no input
+          * attachment index), and its read an OpImageFetch at OpConvertFToS of FragCoord.xy, Lod 0, which is what
+          * spirv_to_nir makes a txf of */
+         nir_variable *var = nir_variable_create(t->nir, nir_var_uniform, glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, base), name);
+         var->data.descriptor_set = NVMTL_AIR_NIR_FETCH_SET;
+         var->data.binding = NVMTL_AIR_NIR_FETCH_BINDING + n;
+         nir_def *fc = air_sysval(t, SYSTEM_VALUE_FRAG_COORD, glsl_vec_type(4));
+         nir_def *coord = nir_f2i32(b, nir_channels(b, fc, 0x3));
+         nir_def *v = nir_txf(b, coord, .lod = nir_imm_int(b, 0), .texture_deref = nir_build_deref_var(b, var),
+                              .dim = GLSL_SAMPLER_DIM_2D, .dest_type = ty.is_float ? nir_type_float32 : nir_type_uint32);
+         if (ty.components < 4)
+            v = nir_trim_vector(b, v, ty.components);
+         if (ty.is_float && ty.bits == 16)
+            v = air_f2f16(b, v);
+         t->color_inputs |= 1u << n;
+         air_set(t, a->param, v, AIR_VALUE, 0);
+         return true;
+      }
       nir_variable *var = nir_variable_create(t->nir, nir_var_image, glsl_image_type(GLSL_SAMPLER_DIM_SUBPASS, false, base), name);
       var->data.descriptor_set = NVMTL_AIR_NIR_FETCH_SET;
       var->data.binding = NVMTL_AIR_NIR_FETCH_BINDING + n;
@@ -8164,6 +8185,34 @@ air_call(struct air_tr *t, LLVMValueRef call)
          unsupported(t, "discard_fragment outside a fragment function");
       nir_demote(b);
       t->fragment_flags |= NVMTL_AIR_NIR_FS_DISCARD;
+      return;
+   }
+
+   /* round 19: a programmable sample position, as the translator reads it (passes/air_calls/sample_positions.rs): the
+    * fragment's push range at 96, eight float2s 8 bytes apart (the plugin pushes the draw's pattern there,
+    * nvmtl_sample_positions.h), the index checked below 8 (0 read past it) */
+   if (!strcmp(name, "air.get_sample_position.v2f32")) {
+      if (t->stage != NVMTL_AIR_NIR_STAGE_FRAGMENT)
+         unsupported(t, "air.get_sample_position requires a fragment render-pass payload");
+      if (nargs != 2)
+         unsupported(t, "air.get_sample_position expects index and constant flags");
+      LLVMValueRef fl = L.LLVMGetOperand(call, 1), ix = L.LLVMGetOperand(call, 0);
+      if (!L.LLVMIsAConstantInt(fl) || L.LLVMConstIntGetZExtValue(fl) != 0)
+         unsupported(t, "air.get_sample_position supports only the authored flags=0 ABI");
+      const struct air_type rty = air_type_of(t, rlty);
+      if (!returns || air_is_aggregate(rlty) || !rty.is_float || rty.bits != 32 || rty.components != 2)
+         unsupported(t, "air.get_sample_position result must be float2");
+      if (L.LLVMGetTypeKind(L.LLVMTypeOf(ix)) != TY_INTEGER || L.LLVMGetIntTypeWidth(L.LLVMTypeOf(ix)) != 32 ||
+          L.LLVMGetTypeKind(L.LLVMTypeOf(fl)) != TY_INTEGER || L.LLVMGetIntTypeWidth(L.LLVMTypeOf(fl)) != 32)
+         unsupported(t, "air.get_sample_position index must be a 32-bit integer");
+      if (L.LLVMIsAConstantInt(ix) && L.LLVMConstIntGetZExtValue(ix) >= 8)
+         unsupported(t, "air.get_sample_position index exceeds the eight-position payload");
+      nir_def *i = air_vdef(t, air_get(t, ix));
+      nir_def *within = nir_ult_imm(b, i, 8);
+      nir_def *safe = nir_bcsel(b, within, i, nir_imm_int(b, 0));
+      nir_def *v = nir_load_push_constant(b, 2, 32, nir_imul_imm(b, safe, 8), .base = 96, .range = 64);
+      t->sample_positions = true;
+      air_set(t, call, nir_bcsel(b, within, v, nir_imm_zero(b, 2, 32)), AIR_VALUE, 0);
       return;
    }
 
@@ -14355,9 +14404,11 @@ air_reflect(struct air_tr *t, LLVMValueRef args_node)
    char *j = ralloc_asprintf(t->mem, "{\"reflection_source\":\"air-to-nir\",\"stage\":\"%s\",\"entry_point\":",
                              kernel ? "Kernel" : vertex ? (t->tess ? "TessellationEvaluation" : "Vertex") : "Fragment");
    air_rf_jstr(&j, air_name(t->function, NULL));
+   /* round 19: the translator's SamplePositionPushConstantRange of a module that reads sample positions (lib.rs) */
    ralloc_asprintf_append(&j, ",\"bindings\":[%s],\"argument_buffer_fields\":[%s],\"vertex_attributes\":[%s],\"varyings\":[%s],"
-                          "\"tessellation\":%s,\"fragment_sample_positions\":null,\"local_size\":",
-                          s->b, fields, attrs, vary, tess);
+                          "\"tessellation\":%s,\"fragment_sample_positions\":%s,\"local_size\":",
+                          s->b, fields, attrs, vary, tess,
+                          t->sample_positions ? "{\"offset\":96,\"size\":64,\"positions\":8,\"stride\":8}" : "null");
    /* a kernel's default size: the translator's (TransformOptions::default().kernel_local_size), its SpecIds' defaults */
    ralloc_strcat(&j, kernel ? "[64,1,1]}" : "null}");
    t->rf_json = j;

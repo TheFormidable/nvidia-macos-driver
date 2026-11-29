@@ -87,6 +87,7 @@ struct rtest {
                                       * (compare always, write mask 0xff, depth compare always), read back into sback */
    bool needs_cbuf;                  /* round 13: variant_log only with the GL uniform-buffer promotion on (NVMTL_UNIFORM_CBUF
                                       * not 0) */
+   const MTLSamplePosition *spos;    /* round 19: the pass's programmable sample positions (samples of them) */
 };
 
 static id<MTLBuffer>
@@ -1385,6 +1386,30 @@ rfn_check(struct rrun *r)
          if (!rwant(r, 0, px, py, want, 4, 1e-6f))
             return false;
       }
+   return true;
+}
+
+/* ---- r_spos (round 19): programmable sample positions ------------------------------------------------------------- */
+
+static const MTLSamplePosition rsp_pos[4] = { { 0.25f, 0.25f }, { 0.75f, 0.25f }, { 0.25f, 0.75f }, { 0.8125f, 0.6875f } };
+
+static void
+rsp_setup(struct rrun *r)
+{
+   setup_quad(r);
+   const uint32_t k = 2;
+   r->fbuf[0] = rbuf(&k, sizeof k);
+}
+
+/* every pixel: positions 0 and 1, 2 (by a buffer's index) and 11 (past the payload: 0), exactly */
+static bool
+rsp_check(struct rrun *r)
+{
+   const float a[4] = { rsp_pos[0].x, rsp_pos[0].y, rsp_pos[1].x, rsp_pos[1].y }, b[4] = { rsp_pos[2].x, rsp_pos[2].y, 0, 0 };
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++)
+         if (!rwant(r, 0, px, py, a, 4, 0) || !rwant(r, 1, px, py, b, 4, 0))
+            return false;
    return true;
 }
 
@@ -3187,12 +3212,13 @@ static const struct rtest rtests[] = {
      "exact; a vertex function's buffer past its end, 8- and 16-bit elements at a buffer's tail (the 4-byte rounding "
      "not compared), offsets past 4 GiB" },
    { "r_fetch", "r_fetch", "rff_vs", "rff_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 2, 0, NULL, NULL, setup_quad, rff_check,
-     "1e-6; [[color(0)]] read, two instances (the second reads the first's); NVMTL_NO_FBFETCH=1: zeros read" },
+     "1e-6; [[color(0)]] read, two instances (the second reads the first's); NVMTL_NO_FBFETCH=1: zeros read; with "
+     "NVMTL_FETCH_COPY=1 too, the copies (on the road since round 19)", .road = true },
    { "r_fetch_mrt", "r_fetch", "rff_vs", "rfm_fs", { MTLPixelFormatRGBA8Unorm, MTLPixelFormatR32Float, MTLPixelFormatR32Uint }, NOC,
      MTLPrimitiveTypeTriangle, 0, 6, 2, 0, NULL, NULL, setup_quad, rfm_check,
-     "rgba8 2 LSB, r32float 1e-5, r32uint exact; color(0..2) read as half4, float, uint" },
+     "rgba8 2 LSB, r32float 1e-5, r32uint exact; color(0..2) read as half4, float, uint", .road = true },
    { "r_fetch_noatt", "r_fetch", "rff_vs", "rfn_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, setup_quad, rfn_check,
-     "1e-6; color(1) read with no attachment 1: the dummy image's zeros" },
+     "1e-6; color(1) read with no attachment 1: the dummy image's zeros", .road = true },
    { "r_handlechoice", "r_handlechoice", "rhc_vs", "rhc_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rhc_setup,
      rhc_check, "1/128; textures and samplers chosen through a switch on a known value (built with -O0)", false, false, NULL, NULL,
      "the translator does not take the -O0 module (a texture operand from a local object it does not forward)" },
@@ -3288,6 +3314,10 @@ static const struct rtest rtests[] = {
    { "r_argbuf_reuse", "r_argbuf", "rab_vs", "rab_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rsr_setup,
      rsr_check, "4e-5; r_argbuf after six samplers of other states held heap slots and were released: no slot changes its "
      "sampler state", false, false, NULL, NULL },
+   { "r_spos", "r_spos", "rsp_vs", "rsp_fs", { F32, F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rsp_setup, rsp_check,
+     "exact; get_sample_position of the pass's 4 programmable positions (setSamplePositions:count:), by a literal and by "
+     "a buffer's index, and past the eight-position payload (0), on the road since round 19", .road = true, .samples = 4,
+     .spos = rsp_pos },
    { "r_rog", "r_rog", "rrog_vs", "rrog_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 2, 0, NULL, NULL, rrog_setup, rrog_check,
      "1e-6; raster order groups on [[color(0)]], a written texture and a device buffer (WindowServer's inplace_copy): "
      "bound as without them, no interlock, on both roads", false, false, NULL, NULL, NULL, true, NULL },

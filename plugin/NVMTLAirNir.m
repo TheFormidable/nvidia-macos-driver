@@ -44,6 +44,7 @@ static int g_air_nir_v9;                           // the NVK reads version 9: n
 static int g_air_nir_v10;                          // the NVK reads version 10: kept buffers it is sure of, decided itself
 static int g_air_nir_v11;                          // the NVK reads version 11: stencil export emulated as the SPIR-V road's
 static int g_air_nir_v12;                          // the NVK reads version 12: a sampled cube read by texel through the read sampler
+static int g_air_nir_v13;                          // the NVK reads version 13: [[color(n)]] read through copies (NVMTL_AIR_NIR_FETCH_COPY)
 static int nvmtl_air_nir_stage_in_ok(void) { return nvmtl_air_nir_on() && g_air_nir_v11; }
 static NSString *g_air_nir_ids;                    // this NVK's and this LLVM's identity, in every cache key
 
@@ -212,6 +213,7 @@ static int nvmtl_air_nir_on(void)
             g_air_nir_v10 = nvmtl_vk_air_nir_version() >= 10;
             g_air_nir_v11 = nvmtl_vk_air_nir_version() >= 11;
             g_air_nir_v12 = nvmtl_vk_air_nir_version() >= 12;
+            g_air_nir_v13 = nvmtl_vk_air_nir_version() >= 13;
             g_air_nir_ids = [NSString stringWithFormat:@"nvk %s llvm %llu.%ld.%llu", uuid, (unsigned long long)st.st_size,
                              (long)st.st_mtimespec.tv_sec, (unsigned long long)st.st_ino];
             if (nvmtl_air_nir_off_listed_here(g_air_nir_ids.UTF8String))
@@ -301,11 +303,13 @@ void nvmtl_air_nir_note(NVMTLFunction *f, int road, BOOL variant, NSString *why,
 
 // ---- the frontend, through the shader cache ----------------------------------------------------------------------
 
-// Whether a fragment stage's [[color(n)]] inputs (framebuffer fetch) are the road's: with an NVK of version 6, unless
-// the process emulates fetch by copies (NVMTL_FETCH_COPY, WindowServer's nvfetchcopy=1), which rewrites the SPIR-V
-// road's module (nvmtl_fetch_copy.h): such a pipeline stays on that road. The road's pipeline then binds the pass's
-// colour views (or the dummy image with fetch off) at set 3 exactly as the SPIR-V road's does (nvmtl_vk_pipeline_create_nir).
-static int nvmtl_air_nir_fetch_ok(void) { return g_air_nir_v6 && !nvmtl_vk_fetch_copy_active(); }
+// Whether a fragment stage's [[color(n)]] inputs (framebuffer fetch) are the road's: with an NVK of version 6. The road's
+// pipeline then binds the pass's colour views (or the dummy image with fetch off) at set 3 exactly as the SPIR-V road's
+// does (nvmtl_vk_pipeline_create_nir). Where the process emulates fetch by copies (NVMTL_FETCH_COPY, WindowServer's
+// nvfetchcopy=1), which rewrites the SPIR-V road's module (nvmtl_fetch_copy.h), an NVK of version 13 reads them as that
+// rewrite does (NVMTL_AIR_NIR_FETCH_COPY: texel fetches of the copies, round 19); an older one leaves such a pipeline to
+// the SPIR-V road.
+static int nvmtl_air_nir_fetch_ok(void) { return g_air_nir_v6 && (!nvmtl_vk_fetch_copy_active() || g_air_nir_v13); }
 
 // A render stage (varyings given) is made with the device's robustness, as every render pipeline is; a kernel without
 // buffer robustness when compute pipelines are made so
@@ -321,6 +325,7 @@ static uint32_t nvmtl_air_nir_flags(uint32_t extra, BOOL render)
     return NVMTL_AIR_NIR_TEXT_IR | NVMTL_AIR_NIR_FC_VALUES | NVMTL_AIR_NIR_TG_DEFAULT
          | (nvmtl_table_ubo() ? 0 : NVMTL_AIR_NIR_TABLE_SSBO) | (g_compute_unchecked && !render ? NVMTL_AIR_NIR_UNCHECKED : 0)
          | (render ? NVMTL_AIR_NIR_VARYINGS : 0) | (render && nvmtl_air_nir_fetch_ok() ? NVMTL_AIR_NIR_COLOR_INPUTS : 0)
+         | (render && nvmtl_air_nir_fetch_ok() && nvmtl_vk_fetch_copy_active() ? NVMTL_AIR_NIR_FETCH_COPY : 0)
          | (g_air_nir_v6 ? NVMTL_AIR_NIR_TEXTURE_ARRAYS : 0) | (g_air_nir_v6 && nvmtl_vk_bindless_heap() ? NVMTL_AIR_NIR_HEAP : 0)
          | (g_air_nir_v7 && nvmtl_vk_bindless_heap_bindings() == 5 ? NVMTL_AIR_NIR_ARGBUF : 0)
          | (g_air_nir_v7 && nvmtl_typed_dummies_wanted() ? NVMTL_AIR_NIR_TYPED_DUMMIES : 0)
@@ -1119,7 +1124,8 @@ BOOL nvmtl_air_nir_render_wanted(NVMTLFunction *vf, NVMTLFunction *ff, BOOL noFr
         *why = g_air_nir_v6 ? @"it reads [[color(n)]] and framebuffer fetch is emulated by copies here (NVMTL_FETCH_COPY)"
                             : @"it reads [[color(n)]] (framebuffer fetch) and this NVK's frontend is older than version 6"; return NO; }
     if (!g_air_nir_v11 && !ff->_spirvLazy && nvmtl_spirv_stencil_emu(ff->_spirv.bytes, ff->_spirv.length)) { *why = @"it exports stencil (emulated on the SPIR-V road) and this NVK's frontend is older than version 11"; return NO; }
-    if (samplePayload && samplePayload != [NSNull null]) { *why = @"it reads programmable sample positions"; return NO; }
+    // round 19 (version 13): the frontend reads programmable sample positions as the translator does (the push range at 96)
+    if (samplePayload && samplePayload != [NSNull null] && !g_air_nir_v13) { *why = @"it reads programmable sample positions and this NVK's frontend is older than version 13"; return NO; }
     if (g_app_profile) {
         NVMTLFunction *fs[2] = { vf, ff };
         for (int i = 0; i < 2; i++) {

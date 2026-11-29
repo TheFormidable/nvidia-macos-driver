@@ -240,6 +240,15 @@
                                                  * the plugin keeps that heap slot for the sampler. Without it such a read
                                                  * is refused. */
 #define NVMTL_AIR_NIR_READ_SAMPLER_SLOT 2047u   /* reflect::BINDLESS_READ_SAMPLER_SLOT: the heap's last sampler slot */
+/* Since version 13: */
+#define NVMTL_AIR_NIR_FETCH_COPY    (1u << 28)  /* with NVMTL_AIR_NIR_COLOR_INPUTS, framebuffer fetch is emulated by copies
+                                                 * (the plugin's NVMTL_FETCH_COPY): a [[color(n)]] input is read as
+                                                 * plugin/nvmtl_fetch_copy.h rewrites the SPIR-V road's read of it, a texel
+                                                 * fetch of a sampled 2D image (not multisampled) at set
+                                                 * NVMTL_AIR_NIR_FETCH_SET, binding NVMTL_AIR_NIR_FETCH_BINDING + n, at the
+                                                 * pixel's position converted to integers (FragCoord.xy), level 0, where
+                                                 * the plugin binds the copy of attachment n. An older NVK ignores it and
+                                                 * reads an input attachment. */
 
 /* request.descriptor_elem_bits[n]: elements of more than one scalar width, typed member by member (round 11) */
 #define NVMTL_AIR_NIR_ELEM_MIXED     1u
@@ -491,9 +500,9 @@ typedef void *(*nvmtl_air_nir_deserialize_v1_fn)(void *device, const void *data,
  * version 8 ignores NVMTL_AIR_NIR_TESS and refuses a post-tessellation vertex function; one older than version 9
  * ignores NVMTL_AIR_NIR_NULL_TEXTURES and refuses a null texture; one older than version 10 ignores
  * NVMTL_AIR_NIR_KEPT_SELF (it always refuses with descriptor_wanted) and reads a constant the request does not give as
- * not known (it refuses what depends on it). */
+ * not known (it refuses what depends on it); one older than version 13 ignores NVMTL_AIR_NIR_FETCH_COPY. */
 typedef int (*nvmtl_air_nir_version_v1_fn)(void);
-#define NVMTL_AIR_NIR_VERSION 12
+#define NVMTL_AIR_NIR_VERSION 13
 #ifdef __cplusplus
 }
 #endif
