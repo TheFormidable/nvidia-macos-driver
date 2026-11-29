@@ -574,6 +574,15 @@ rfc_check(struct rrun *r)
 
 /* [[amplification_id]] 0 and [[amplification_count]] 1 in a pipeline that is not amplified: the quad unmoved, every
  * pixel (0.25, 0.5, 0.125, 0.75) */
+/* r_amp_off (round 14): r_amp's pipeline made with maxVertexAmplificationCount 2 while the plugin does not amplify
+ * (NVMTL_VERTEX_AMPLIFICATION unset: no multiview pass, the stages the ordinary ones on the SPIR-V road too): the count 1,
+ * the id 0, and with the road on it takes the road */
+static void
+ramp2_pdesc(MTLRenderPipelineDescriptor *d)
+{
+   d.maxVertexAmplificationCount = 2;
+}
+
 static bool
 ramp_check(struct rrun *r)
 {
@@ -2499,6 +2508,9 @@ static const struct rtest rtests[] = {
    { "r_amp", "r_amp", "ramp_vs", "ramp_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      NULL, setup_quad, ramp_check, "1e-6; [[amplification_id]] and [[amplification_count]] of a pipeline not amplified: 0 and 1, as the translator reads them (round 13)",
      .road = true },
+   { "r_amp_off", "r_amp", "ramp_vs", "ramp_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
+     NULL, setup_quad, ramp_check, "1e-6; r_amp with maxVertexAmplificationCount 2 while the plugin does not amplify (NVMTL_VERTEX_AMPLIFICATION unset): 0 and 1, on the road (round 14)",
+     .road = true, .pdesc = ramp2_pdesc },
    { "r_nospace", "r_nospace", "rb_vs", "rb_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      NULL, rb_setup, rb_check, "exact; r_buffers without air.address_space in its metadata" },
    { "r_clip", "r_clip", "rc_vs", "rc_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,

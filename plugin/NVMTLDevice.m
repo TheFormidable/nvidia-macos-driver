@@ -2653,7 +2653,11 @@ void nvmtl_air_nir_render_note(NVMTLFunction *vf, NVMTLFunction *ff, BOOL road, 
     // AIR to NIR first (NVMTLAirNir.m): NVK translates both stages' AIR itself. A pipeline either stage of which it refuses,
     // one that needs a SPIR-V rewrite of its stages, or one NVK will not make, takes the SPIR-V road below, unchanged.
     { NSString *nirWhy = nil; const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-      const BOOL amplified = rt.view_mask != 0 || ([d respondsToSelector:@selector(maxVertexAmplificationCount)] && d.maxVertexAmplificationCount > 1);
+      // amplified: its stages are the translator's multiview variants (above). Round 14: a descriptor that asks for
+      // amplification while the plugin does not amplify (NVMTL_VERTEX_AMPLIFICATION unset, or no multiview) keeps the
+      // ordinary stages on the SPIR-V road as well (the id 0, the count 1), which the road reads the same way: it takes it
+      const BOOL amplified = rt.view_mask != 0 || (nvmtl_vk_multiview_views() && [d respondsToSelector:@selector(maxVertexAmplificationCount)] &&
+                                                   d.maxVertexAmplificationCount > 1);
       // a post-tessellation vertex function, as its reflection says (the frontend's for one made without the translator,
       // the translator's otherwise): the pipeline's tessellation as the SPIR-V road makes it below, or that road's refusal
       NSDictionary *vtr = nvmtl_function_reflection(vf)[@"tessellation"];
