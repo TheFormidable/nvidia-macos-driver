@@ -410,6 +410,9 @@ main(int argc, char **argv)
                                                     /* round 13: for the reflection only, a kernel's [[stage_in]]
                                                      * members (no layout at newFunctionWithName:) read 0 */
                                                     NVMTL_AIR_NIR_REFLECT_ONLY |
+                                                    /* round 14: a sampled cube read by texel through the heap's read
+                                                     * sampler, as the plugin asks with a version-12 NVK */
+                                                    NVMTL_AIR_NIR_CUBE_READ |
                                                     (fcs ? NVMTL_AIR_NIR_FC_VALUES : 0) |
                                                     /* a kernel as the plugin's compute pipelines are made by default,
                                                      * without buffer robustness (AIRSWEEP_ROBUST_COMPUTE=1: with it) */
@@ -484,9 +487,14 @@ main(int argc, char **argv)
                         printf(" %u:%u", b, bits[b]);
                   printf(" g%#x\t%s%s\n", guarded, k ? "ERR:" : same ? "SAME" : "DIFFERENT", k ? ke : "");
                }
-               if ((st && res.descriptor_wanted) ||
+               /* round 14: with NVMTL_AIR_NIR_REFLECT_ONLY a function refused only for want of its kept buffers is
+                * reflected all the same (RES_NO_PIPELINE, descriptor_wanted written): the plugin's pipeline request
+                * (no REFLECT_ONLY) is refused and asks again, as before; count it as asked */
+               const bool asked = (st && res.descriptor_wanted) ||
+                                  (!st && (res.resource_flags & NVMTL_AIR_NIR_RES_NO_PIPELINE) && res.descriptor_wanted);
+               if (asked ||
                    (!st && render && getenv("AIRSWEEP_KEPT_ALL") && !(res.resource_flags & NVMTL_AIR_NIR_RES_KEPT_SELF))) {
-                  const uint32_t wanted = st ? res.descriptor_wanted : 0;
+                  const uint32_t wanted = asked ? res.descriptor_wanted : 0;
                   uint32_t kept = 0, guarded = 0;
                   uint8_t bits[32];
                   char ke[512] = { 0 };
@@ -497,11 +505,11 @@ main(int argc, char **argv)
                   printf("DSC\t%s\t%s\t%s\t%#x\t", path, name, lists[l][1], wanted);
                   if (k)
                      printf("ERR:%s\t%d\n", ke, st);
-                  else if (!st)
+                  else if (!asked)
                      printf("%#x\t%d\n", kept, st);
                   else {
                      free(res.reflection);
-                     req.flags |= NVMTL_AIR_NIR_DESCRIPTORS;
+                     req.flags = (req.flags | NVMTL_AIR_NIR_DESCRIPTORS) & ~NVMTL_AIR_NIR_REFLECT_ONLY;
                      req.descriptor_buffers = kept;
                      memcpy(req.descriptor_elem_bits, bits, sizeof req.descriptor_elem_bits);
                      req.descriptor_store_guarded = guarded;
