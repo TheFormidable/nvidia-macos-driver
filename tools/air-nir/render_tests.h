@@ -1388,6 +1388,38 @@ rfn_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k16 (round 16): buffers whose kept set part 1 of the port decides, without the translator's module ---------- */
+
+struct rk16_point { float pos[2], uv[2], k, pad; };   /* K16P: float2, float2, float (24 bytes, align 8) */
+static const struct rk16_point rk16_pts[6] = {
+   { { -1, -1 }, { 0.25f, 0.5f }, 0.75f, 0 }, { { 1, -1 }, { 0.25f, 0.5f }, 0.75f, 0 },
+   { { -1, 1 }, { 0.25f, 0.5f }, 0.75f, 0 }, { { 1, -1 }, { 0.25f, 0.5f }, 0.75f, 0 },
+   { { 1, 1 }, { 0.25f, 0.5f }, 0.75f, 0 }, { { -1, 1 }, { 0.25f, 0.5f }, 0.75f, 0 },
+};
+static uint8_t rk16_bytes[64 * 64];
+
+static void
+rk16_setup(struct rrun *r)
+{
+   for (unsigned i = 0; i < sizeof rk16_bytes; i++)
+      rk16_bytes[i] = (uint8_t)(rnd() >> 24);
+   r->vbuf[1] = rbuf(rk16_pts, sizeof rk16_pts);
+   r->fbuf[2] = rbuf(rk16_bytes, sizeof rk16_bytes);
+}
+
+static bool
+rk16_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         /* min(floor(position), 63): the pixel itself; the byte at x + y * 64 of the target's top-left-origin rows */
+         const float want[4] = { rk16_bytes[py * 64 + px] / 255.0f, 0.25f, 0.5f, 0.75f };
+         if (!rwant(r, 0, px, py, want, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_texlocal (round 15): a texture handle stored into a local structure nothing reads it back from ------------------ */
 
 static const float rtl_k[2] = { 0.5f, 0.75f };   /* the array's m[i] = k * (i + 1) */
@@ -2656,6 +2688,11 @@ static const struct rtest rtests[] = {
    { "r_linkctor", "r_linkctor", "rlc_vs", "rlc_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_linkctor, NULL, setup_quad,
      rlc_check, "1e-5; a linked visible function whose module runs its own static initializer: the linked text gives "
      "@llvm.global_ctors twice, differently, and both initializers run (round 15)", false, false, "r_linkctor_fx", "rlc_fx",
+     .road = true },
+   { "r_k16", "r_k16", "rk16_vs", "rk16_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk16_setup,
+     rk16_check, "1e-6; a vertex helper's buffer read at an index of [[vertex_id]] and [[instance_id]], a fragment's byte "
+     "read at an index of [[position]] through floor, min and a conversion: the translator keeps neither, and with "
+     "round 16's part 1 the road says so itself (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL,
      .road = true },
    { "r_texlocal", "r_texlocal", "rtl_vs", "rtl_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rtl_setup,
      rtl_check, "1e-6; a texture handle stored into a local structure (as RenderBox's RB::Layer) that nothing reads back, "

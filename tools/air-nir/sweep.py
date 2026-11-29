@@ -102,8 +102,8 @@ def reflect_main(args):
             if f[0] == "KSELF" and len(f) >= 7:
                 # round 12: kept buffers the frontend decided itself, against the translator's module
                 descs["decided by the frontend: " + ("same as the translator" if f[6] == "SAME" else f[6][:40])] += 1
-                if f[6] != "SAME":
-                    o.write("KSELF\t%s\t%s\t%s\tfrontend %s translator %s %s\n" % (f[1], f[2], f[3], f[4], f[5], f[6]))
+                # round 16: every decision written, the same ones too (kept_port_check.py counts them by verdict)
+                o.write("KSELF\t%s\t%s\t%s\tfrontend %s translator %s %s\n" % (f[1], f[2], f[3], f[4], f[5], f[6]))
                 continue
             if f[0] != "RFL" or len(f) < 8:
                 continue

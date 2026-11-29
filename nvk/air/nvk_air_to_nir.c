@@ -423,6 +423,7 @@ struct air_tr {
    uint32_t pre_sure;           /* round 12: of those, the ones the translator's wrapper is sure to keep, as 32-bit words
                                  * its module only reads (air_dd_before_passes, NVMTL_AIR_NIR_KEPT_SELF) */
    uint32_t pre_sure_not;       /* ... and the ones it is sure not to keep */
+   uint32_t pre_part1;          /* round 16: of those, the ones part 1 of the port decides (air_k16_part1) */
    bool kept_self;              /* the kept buffers are this frontend's own answer (NVMTL_AIR_NIR_RES_KEPT_SELF) */
    bool reflect_kept;           /* round 14: refused only for want of the kept buffers, reflected all the same
                                  * (NVMTL_AIR_NIR_REFLECT_ONLY): no pipeline may be made of the result */
@@ -2861,6 +2862,298 @@ air_pre_direct(struct air_pre *p, LLVMValueRef v, uint32_t nbufs)
    return m && !(m & (m - 1)) && !_mesa_set_search(p->insts, v) ? m : 0;
 }
 
+/* ---- round 16: the translator's kept-buffer decision, ported part by part ---------------------------------------------
+ *
+ * The translator's wrapper keeps a buffer a storage-buffer descriptor when an access chain rooted at its StorageBuffer
+ * variable has an index data_dependent calls data (translator/wrapper/src/buffer_addresses.rs: an OpLoad of anything
+ * but an Input variable, an image read, sample or gather, an atomic load, an OpFunctionCall, or more than 96 distinct ids
+ * reached through the index's IdRef operands, OpPhi values followed, `seen` and the budget shared by one chain's
+ * indices), the root's block holds a runtime array and its pointers have no other use. Such a buffer with no index that
+ * reaches data is not kept, whatever its block and its other uses. A part decides a buffer only where every construct
+ * its verdict depends on is one the part has ported; the function is decided only when every buffer it asks about is
+ * (air_bind_arguments); anything else keeps the translator's module (descriptor_wanted), as before.
+ *
+ * Part 1 (w20/port-order.md): the index as the translator's emitter makes it, in a module the translator leaves in one
+ * block. Its CFG side: a function of one block is never constructed (native/rewrites.rs construct_cfg_functions_module
+ * drops every function_is_already_structured one from the selection, so no relooper or reloop_nest spills its values
+ * into Function variables), and the control flow the emitter and the passes add for the constructs admitted here is
+ * structured (OpSelectionMerge: emitter/memory/store.rs guarded stores, pointers/raw_select.rs, memory/device_addr.rs;
+ * passes/air_calls/block_split.rs only for ray queries, imageblock copies and agx masks, which are refused below). Every
+ * internal function is one block too, so inline_all_emitted_helpers' splice keeps one block. Its data side, the
+ * values an index may be built of and what the emitter makes of each:
+ * - a constant: an OpConstant or OpUndef, a global id (counted, not followed);
+ * - [[vertex_id]], [[instance_id]] (passes/stage_input/mod.rs: an OpLoad of the VertexIndex or InstanceIndex Input
+ *   variable, then an OpUConvert to the parameter's type: ParamBinding::LoadVar / LoadVarConverted,
+ *   passes/resources/collapse.rs), a fragment's [[position]] (FragCoord, LoadVar) and its non-interpolant inputs
+ *   (role "varying": LoadVar, LoadVarConverted, LoadVarBoolFromUint): an OpLoad of an Input variable, not data, and
+ *   data_dependent does not follow its pointer;
+ * - a helper's parameter: the caller's argument once inline_all_emitted_helpers splices the helper, an
+ *   OpFunctionParameter (not an instruction of the body: not data) where it does not; then the buffer's pointer is an
+ *   OpFunctionCall operand, a bad use, and the buffer is not kept either way;
+ * - integer and floating-point arithmetic, conversions, extractelement of a constant lane, freeze, and the AIR math
+ *   calls lowered to one GLSL.std.450 OpExtInst (passes/air_calls/mod.rs glsl_extinst: floor, fmin, fmax) or to an
+ *   OpConvert* (passes/air_calls/conversions.rs lower_convert_narrow; passes/finalize.rs adds OpIsNan and an OpSelect
+ *   of a constant for a float-to-integer one): instructions data_dependent follows, none a load or a call.
+ * A load (of a buffer, a local or a global), a phi, a select, any other call or value is not ported: not decided.
+ * The budget: every ported value is at most K16_INST_IDS ids besides its operands (the most any of their lowerings
+ * adds: a float-to-integer conversion's OpConvertFToS, OpIsNan, OpSelect and its 0; a signed integer op's two
+ * operand bitcasts, the op and its result's bitcast, emitter/ops/binary_ops.rs emit_signed_binary_int_op_resolved; a
+ * narrow shift's mask; one instruction for the float ops of up to 4 lanes, emit_binary_float_op_resolved, the
+ * extracts and the OpExtInst ones), a stage input K16_INPUT_IDS (the load, its conversion, a bool's 0), a constant
+ * one, the extended-instruction-set import one, and every GEP of the chain K16_GEP_IDS + K16_INDEX_IDS per index (the
+ * block's member index, the chain's constants, the linearized or raw-word index arithmetic:
+ * pointers/gep_linearize.rs, memory/word_access.rs); a chain whose bound passes 96 is not decided. A value of more than
+ * 4 lanes (lowered lane by lane), of bfloat or double, is not ported. */
+#define K16_INST_IDS 4
+#define K16_INPUT_IDS 3
+#define K16_GEP_IDS 6
+#define K16_INDEX_IDS 4
+#define K16_BUDGET 96
+#define K16_MAX_VALUES 64
+
+struct air_k16 {
+   struct air_pre *p;
+   LLVMValueRef entry;
+   struct set *inputs;          /* entry parameters the translator reads with an OpLoad of an Input variable */
+   struct hash_table *calls;    /* a defined function other than the entry -> struct util_dynarray of its call sites */
+   struct hash_table *param_of; /* a helper's parameter -> (its index + 1) */
+   struct hash_table *param_fn; /* a helper's parameter -> its function */
+};
+
+/* the AIR math calls part 1 ports: one OpExtInst or one conversion (the narrow and bfloat float formats excepted) */
+static bool
+air_k16_call_ok(const char *name)
+{
+   if (strstr(name, "bf16") || strstr(name, "f8"))
+      return false;
+   return air_starts(name, "air.convert.") || air_starts(name, "air.fast_floor.") || air_starts(name, "air.floor.") ||
+          air_starts(name, "air.fast_fmin.") || air_starts(name, "air.fast_fmax.") || air_starts(name, "air.fmin.") ||
+          air_starts(name, "air.fmax.");
+}
+
+/* the types part 1 ports a value of: a scalar or a vector of up to 4 lanes of integers of up to 64 bits, half or float */
+static bool
+air_k16_type_ok(LLVMTypeRef ty)
+{
+   if (L.LLVMGetTypeKind(ty) == TY_VECTOR) {
+      if (L.LLVMGetVectorSize(ty) > 4)
+         return false;
+      ty = L.LLVMGetElementType(ty);
+   }
+   const int kind = L.LLVMGetTypeKind(ty);
+   return kind == TY_HALF || kind == TY_FLOAT || (kind == TY_INTEGER && L.LLVMGetIntTypeWidth(ty) <= 64);
+}
+
+/* v as an index value of part 1: true when every value it is built of is ported (above), adding the ids its emission
+ * may add to *ids; `seen` is the chain's, as data_dependent's */
+static bool
+air_k16_index(struct air_k16 *k, LLVMValueRef v, struct set *seen, unsigned *ids, unsigned depth)
+{
+   if (!v || depth > 32)
+      return false;
+   if (_mesa_set_search(seen, v))
+      return true;
+   _mesa_set_add(seen, v);
+   if (seen->entries > K16_MAX_VALUES)
+      return false;
+   if (L.LLVMIsAConstantInt(v) || L.LLVMIsAConstantFP(v) || L.LLVMIsAUndefValue(v)) {
+      *ids += 1;
+      return true;
+   }
+   if (_mesa_set_search(k->inputs, v)) {
+      *ids += K16_INPUT_IDS;
+      return true;
+   }
+   struct hash_entry *pe = _mesa_hash_table_search(k->param_of, v);
+   if (pe) {
+      struct hash_entry *fe = _mesa_hash_table_search(k->param_fn, v);
+      struct hash_entry *ce = fe ? _mesa_hash_table_search(k->calls, fe->data) : NULL;
+      if (!ce)
+         return false;   /* a helper nothing calls */
+      const unsigned index = (unsigned)(uintptr_t)pe->data - 1;
+      *ids += 1;         /* the OpFunctionParameter, where the helper is not spliced */
+      util_dynarray_foreach((struct util_dynarray *)ce->data, LLVMValueRef, call) {
+         if (index >= L.LLVMGetNumArgOperands(*call) || !air_k16_index(k, L.LLVMGetOperand(*call, index), seen, ids, depth + 1))
+            return false;
+      }
+      return true;
+   }
+   if (!_mesa_set_search(k->p->insts, v) || !air_k16_type_ok(L.LLVMTypeOf(v)))
+      return false;   /* another entry argument, a global, a function, an aggregate constant */
+   const int op = L.LLVMGetInstructionOpcode(v);
+   switch (op) {
+   case OP_ADD: case OP_SUB: case OP_MUL: case OP_SHL: case OP_LSHR: case OP_ASHR: case OP_AND: case OP_OR: case OP_XOR:
+   case OP_ZEXT: case OP_SEXT: case OP_TRUNC: case OP_FPTOUI: case OP_FPTOSI: case OP_UITOFP: case OP_SITOFP:
+   case OP_FPTRUNC: case OP_FPEXT: case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FNEG: case OP_FREEZE:
+      break;
+   case OP_BITCAST:
+      if (L.LLVMGetTypeKind(L.LLVMTypeOf(v)) == TY_POINTER)
+         return false;
+      break;
+   case OP_EXTRACTELEMENT:
+      if (!L.LLVMIsAConstantInt(L.LLVMGetOperand(v, 1)))
+         return false;
+      break;
+   case OP_CALL: {
+      LLVMValueRef callee = L.LLVMGetCalledValue(v);
+      if (!callee || !L.LLVMIsAFunction(callee) || !L.LLVMIsDeclaration(callee) || !air_k16_call_ok(air_name(callee, NULL)))
+         return false;
+      *ids += K16_INST_IDS;
+      for (unsigned i = 0; i < L.LLVMGetNumArgOperands(v); i++)
+         if (!air_k16_index(k, L.LLVMGetOperand(v, i), seen, ids, depth + 1))
+            return false;
+      return true;
+   }
+   default:
+      return false;
+   }
+   *ids += K16_INST_IDS;
+   for (int i = 0; i < L.LLVMGetNumOperands(v); i++)
+      if (!air_k16_index(k, L.LLVMGetOperand(v, i), seen, ids, depth + 1))
+         return false;
+   return true;
+}
+
+/* the GEPs one access chain of the GEP `gep` may combine (compose_chained_access_chains, the spliced helpers' chains
+ * on the caller's), their indices checked as one chain's: true when every index is ported and the chain's bound is
+ * within the budget */
+static bool
+air_k16_chain(struct air_k16 *k, LLVMValueRef gep, struct set *seen, unsigned *ids, unsigned depth)
+{
+   for (LLVMValueRef v = gep; v && depth < 32; depth++) {
+      if (_mesa_set_search(k->p->insts, v)) {
+         const int op = L.LLVMGetInstructionOpcode(v);
+         if (op == OP_BITCAST || op == OP_ADDRSPACECAST) {
+            v = L.LLVMGetOperand(v, 0);
+            continue;
+         }
+         if (op != OP_GEP)
+            return false;
+         *ids += K16_GEP_IDS;
+         for (int i = 1; i < L.LLVMGetNumOperands(v); i++) {
+            LLVMValueRef index = L.LLVMGetOperand(v, i);
+            *ids += K16_INDEX_IDS;
+            /* a scalar integer index (a vector GEP makes a vector of pointers, which is not ported) */
+            if (L.LLVMGetTypeKind(L.LLVMTypeOf(index)) != TY_INTEGER || !air_k16_index(k, index, seen, ids, 0))
+               return false;
+         }
+         v = L.LLVMGetOperand(v, 0);
+         continue;
+      }
+      struct hash_entry *pe = _mesa_hash_table_search(k->param_of, v);
+      if (!pe)
+         return true;   /* the entry's buffer argument */
+      struct hash_entry *fe = _mesa_hash_table_search(k->param_fn, v);
+      struct hash_entry *ce = fe ? _mesa_hash_table_search(k->calls, fe->data) : NULL;
+      if (!ce)
+         return false;
+      const unsigned index = (unsigned)(uintptr_t)pe->data - 1;
+      util_dynarray_foreach((struct util_dynarray *)ce->data, LLVMValueRef, call) {
+         if (index >= L.LLVMGetNumArgOperands(*call) || !air_k16_chain(k, L.LLVMGetOperand(*call, index), seen, ids, depth + 1))
+            return false;
+      }
+      return true;
+   }
+   return false;
+}
+
+/* Part 1: the buffers (of `asked`) that are surely not kept: every function one block, no construct that adds control
+ * flow or another reading of the buffer, every use of a pointer into the buffer a GEP's base, a cast, a load's address
+ * or a helper's argument, and every access chain's indices ported values within the budget. 0 when the module is not
+ * one part 1 covers. */
+static uint32_t
+air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set *inputs, bool args_ok, uint32_t asked,
+              uint32_t nbufs)
+{
+   if (!asked || !args_ok || stage == 0)
+      return 0;
+   struct air_tr *t = p->t;
+   struct air_k16 k = { p, entry, inputs, _mesa_pointer_hash_table_create(t->mem), _mesa_pointer_hash_table_create(t->mem),
+                        _mesa_pointer_hash_table_create(t->mem) };
+   for (LLVMValueRef g = L.LLVMGetFirstFunction(t->module); g; g = L.LLVMGetNextFunction(g)) {
+      if (L.LLVMIsDeclaration(g))
+         continue;
+      LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(g);
+      if (!bb || L.LLVMGetNextBasicBlock(bb))
+         return 0;   /* a branch: the CFG construction decides (part 2) */
+      if (g != entry)
+         for (unsigned i = 0; i < L.LLVMCountParams(g); i++) {
+            _mesa_hash_table_insert(k.param_of, L.LLVMGetParam(g, i), (void *)(uintptr_t)(i + 1));
+            _mesa_hash_table_insert(k.param_fn, L.LLVMGetParam(g, i), g);
+         }
+   }
+   set_foreach(p->insts, e) {
+      LLVMValueRef i = (LLVMValueRef)e->key;
+      const int op = L.LLVMGetInstructionOpcode(i);
+      /* pointers made or read in ways the translator rewrites before or while it emits (vec_scalar_merge, inline.rs
+       * inline_pointer_select_consumers, ptr_phi_load.rs, ptr_table_offsets.rs, device addresses), stores through a
+       * buffer (the raw form's guarded stores), atomics and fences */
+      if (op == OP_PHI || op == OP_PTRTOINT || op == OP_INTTOPTR || op == 61 /* fence */ || op == 62 /* cmpxchg */ ||
+          op == 63 /* atomicrmw */ || (op == OP_SELECT && L.LLVMGetTypeKind(L.LLVMTypeOf(i)) == TY_POINTER) ||
+          (op == OP_STORE && air_pre_mask(p->ptr, L.LLVMGetOperand(i, 1))))
+         return 0;
+      if (op != OP_CALL)
+         continue;
+      LLVMValueRef callee = L.LLVMGetCalledValue(i);
+      if (!callee || !L.LLVMIsAFunction(callee))
+         return 0;   /* an indirect call */
+      if (L.LLVMIsDeclaration(callee)) {
+         const char *name = air_name(callee, NULL);
+         if (strstr(name, "atomic") || strstr(name, "imageblock") || strstr(name, "ray") || strstr(name, "intersection") ||
+             strstr(name, "matrix") || strstr(name, "agx") || strstr(name, "simdgroup") || strstr(name, "memcpy") ||
+             strstr(name, "memmove") || strstr(name, "memset"))
+            return 0;
+         continue;
+      }
+      if (callee == entry)
+         return 0;
+      struct hash_entry *ce = _mesa_hash_table_search(k.calls, callee);
+      struct util_dynarray *sites = ce ? ce->data : NULL;
+      if (!sites) {
+         sites = rzalloc(t->mem, struct util_dynarray);
+         util_dynarray_init(sites, t->mem);
+         _mesa_hash_table_insert(k.calls, callee, sites);
+      }
+      util_dynarray_append(sites, i);
+   }
+   uint32_t covered = 0;
+   u_foreach_bit(b, asked & nbufs) {
+      const uint32_t bit = 1u << b;
+      bool ok = true;
+      set_foreach(p->insts, e) {
+         LLVMValueRef i = (LLVMValueRef)e->key;
+         const int op = L.LLVMGetInstructionOpcode(i);
+         for (int o = 0; ok && o < L.LLVMGetNumOperands(i); o++) {
+            const uint32_t m = air_pre_mask(p->ptr, L.LLVMGetOperand(i, o));
+            if (!(m & bit))
+               continue;
+            if (m != bit)
+               ok = false;   /* a pointer into more than one buffer */
+            else if (op == OP_GEP || op == OP_BITCAST || op == OP_ADDRSPACECAST || op == OP_LOAD)
+               ok = o == 0;
+            else if (op == OP_CALL) {
+               LLVMValueRef callee = L.LLVMGetCalledValue(i);
+               ok = callee && L.LLVMIsAFunction(callee) && !L.LLVMIsDeclaration(callee) &&
+                    (unsigned)o < L.LLVMGetNumArgOperands(i) && (unsigned)o < L.LLVMCountParams(callee);
+            } else
+               ok = false;
+         }
+         if (!ok)
+            break;
+         if (op == OP_GEP && (air_pre_mask(p->ptr, L.LLVMGetOperand(i, 0)) & bit)) {
+            struct set *seen = _mesa_pointer_set_create(t->mem);
+            unsigned ids = 1;   /* the GLSL.std.450 import an OpExtInst names */
+            ok = air_k16_chain(&k, i, seen, &ids, 0) && ids <= K16_BUDGET;
+            if (!ok)
+               break;
+         }
+      }
+      if (ok)
+         covered |= bit;
+   }
+   return covered;
+}
+
 static void
 air_dd_before_passes(struct air_tr *t)
 {
@@ -2906,13 +3199,33 @@ air_dd_before_passes(struct air_tr *t)
    unsigned na = air_md_operands(args_node, &nodes, t->mem);
    const unsigned params = L.LLVMCountParams(f);
    uint32_t nunsure = 0, nbufs = 0;   /* buffers whose block the translator may not type a runtime array; every buffer */
+   /* round 16, part 1: the stage inputs the translator reads with an OpLoad of an Input variable, and whether every
+    * argument is of a kind part 1 ports (a buffer or one of those inputs, none under a function constant) */
+   struct set *k16_inputs = _mesa_pointer_set_create(t->mem);
+   unsigned k16_args = 0;
+   bool k16_ok = na == params;
    for (unsigned i = 0; i < na; i++) {
       LLVMValueRef *ops;
       unsigned c = air_md_operands(nodes[i], &ops, t->mem);
       uint64_t index;
       const char *kind = c >= 2 ? air_md_string(ops[1]) : NULL;
-      if (!kind || !air_md_int(ops[0], &index) || index >= params)
+      if (!kind || !air_md_int(ops[0], &index) || index >= params) {
+         k16_ok = false;
          continue;
+      }
+      {
+         LLVMValueRef kp = L.LLVMGetParam(f, (unsigned)index);
+         const bool value = L.LLVMGetTypeKind(L.LLVMTypeOf(kp)) != TY_POINTER;
+         if (value && (stage == 1 ? !strcmp(kind, "air.vertex_id") || !strcmp(kind, "air.instance_id")
+                                  : stage == 2 && (!strcmp(kind, "air.fragment_input") || !strcmp(kind, "air.position")))) {
+            _mesa_set_add(k16_inputs, kp);
+            k16_args++;
+         } else if (!strcmp(kind, "air.buffer") && !value) {
+            k16_args++;
+         } else {
+            k16_ok = false;
+         }
+      }
       /* round 14: an argument that exists only under a function constant ({index, "air.function_constant", constant,
        * kind, ...}, as air_read_arg reads it): its kind and keys after the constant; one the constant leaves out is not
        * bound. Before, such a buffer was never asked about: RenderBox's gradient fragments, whose [[buffer(3)]] is a
@@ -3064,10 +3377,17 @@ air_dd_before_passes(struct air_tr *t)
    /* and the ones it surely does not keep: every access a field of the first element (no runtime array is walked:
     * lightfield_frag's calibration block, indexed only inside a member array), nothing that is not sure */
    t->pre_sure_not = nbufs & ~first_var & ~bad & ~sure;
+   /* round 16: the parts of the translator's decision ported (air_k16_*; NVMTL_AIR_NIR_KEPT_PORT=0 leaves them out) */
+   const char *port_env = getenv("NVMTL_AIR_NIR_KEPT_PORT");
+   const bool port = !port_env || strcmp(port_env, "0");
+   const uint32_t part1 = port ? air_k16_part1(&p, f, stage, k16_inputs, k16_ok && k16_args == params,
+                                               t->pre_wanted & ~t->pre_sure, nbufs) : 0;
+   t->pre_sure_not |= part1;
+   t->pre_part1 = part1;
    if (getenv("NVMTL_AIR_NIR_DEBUG"))
       fprintf(stderr, "air-nir: kept buffers: asked %#x, sure %#x, surely not %#x, not sure %#x (not an unsized device "
-              "buffer %#x, words %#x, first index walked %#x)\n", t->pre_wanted, t->pre_sure, t->pre_sure_not, bad, nunsure,
-              words, first_var);
+              "buffer %#x, words %#x, first index walked %#x; port part 1 %#x)\n", t->pre_wanted, t->pre_sure,
+              t->pre_sure_not, bad, nunsure, words, first_var, t->pre_part1);
 }
 
 /* The buffers the translator may keep as storage-buffer descriptors: a buffer argument that a GEP indexes with a value
