@@ -1623,6 +1623,44 @@ rk17b_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k17c (round 17): loops entered from a conditional branch whose buffer part 7 of the port decides ------------ */
+
+static float rk17c_w[8][4];
+
+static void
+rk17c_setup(struct rrun *r)
+{
+   setup_quad(r);
+   for (unsigned i = 0; i < 8; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk17c_w[i][c] = (float)(int)(rnd() % 64) / 64.0f;   /* multiples of 1/64: every value below is exact in float */
+   r->fbuf[0] = rbuf(rk17c_w, sizeof rk17c_w);
+}
+
+static bool
+rk17c_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         /* the varying is the vertex's NDC position: n = int(x * 4 + 4) = (2px + 1) / 16, m = int(y * 2 + 2), at the
+          * pixel's centre never on a threshold */
+         const float x = px_u(px) * 2 - 1, y = px_v(py) * 2 - 1;
+         const int n = (int)(x * 4.0f + 4.0f), m = (int)(y * 2.0f + 2.0f);
+         float v[4] = { 0, 0, 0, 0 };
+         for (int i = 0; i < n; i++)
+            for (unsigned c = 0; c < 4; c++)
+               v[c] += rk17c_w[i][c];
+         for (int i = 0; i < m; i++) {
+            const float add[4] = { (float)i, 0.25f, 0.0f, 0.125f };
+            for (unsigned c = 0; c < 4; c++)
+               v[c] = v[c] * 0.5f + add[c];
+         }
+         if (!rwant(r, 0, px, py, v, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_texlocal (round 15): a texture handle stored into a local structure nothing reads it back from ------------------ */
 
 static const float rtl_k[2] = { 0.5f, 0.75f };   /* the array's m[i] = k * (i + 1) */
@@ -2920,6 +2958,11 @@ static const struct rtest rtests[] = {
      "last block, the entry reading a constant buffer at a self loop's counter: the translator plans the helper as it "
      "plans the entry and splices it (inline_multiblock), and with round 17's part 6 the road says so itself (no SPIR-V "
      "made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
+   { "r_k17c", "r_k17c", "rk17c_vs", "rk17c_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk17c_setup,
+     rk17c_check, "1e-6 (exact sums); loops of a run-time count, each entered from its guard's branch (in the entry, "
+     "reading a constant buffer at its counter, and in a helper with branches): the translator keeps no descriptor, and "
+     "with round 17's part 7 the road says so itself (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL,
+     .road = true },
    { "r_texlocal", "r_texlocal", "rtl_vs", "rtl_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rtl_setup,
      rtl_check, "1e-6; a texture handle stored into a local structure (as RenderBox's RB::Layer) that nothing reads back, "
      "the texture sampled through its argument (round 15)", false, false, NULL, NULL, .road = true },

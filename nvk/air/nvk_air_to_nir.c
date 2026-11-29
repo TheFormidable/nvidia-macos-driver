@@ -3658,6 +3658,43 @@ air_k16_graph(struct air_tr *t, LLVMValueRef fn, struct k16_graph *g)
          lsize[nl] += (unsigned)__builtin_popcountll(lbody[nl][w]);
       nl++;
    }
+   /* round 17, part 7: a loop entered from a conditional branch (its header an arm of a selection, a loop's guard).
+    * requires_loop_exit_sibling_dispatch (construct_tree.rs, on the plan's blocks): a conditional branch one of whose
+    * arms is in a loop the branch and the other arm are not in, the branch's post-dominator not that other arm, and an
+    * exit of the loop reaching the other arm through blocks of one successor outside the loop, selects the regional
+    * dispatch (renest_loop_exit_sibling): not ported */
+   {
+      int pidom0[K16_MAX_NODES];
+      air_k16_pidom(g, pidom0);
+      for (unsigned h = 0; h < g->n; h++) {
+         if (g->sw[h] || g->nsucc[h] != 2)
+            continue;
+         for (unsigned side = 0; side < 2; side++) {
+            const unsigned le = (unsigned)g->succ[h][side], sib = (unsigned)g->succ[h][!side];
+            if (pidom0[h] == (int)sib)
+               continue;
+            for (unsigned l = 0; l < nl; l++) {
+               if (!K16_HAS(lbody[l], le) || K16_HAS(lbody[l], h) || K16_HAS(lbody[l], sib))
+                  continue;
+               for (unsigned b = 0; b < g->n; b++)
+                  for (unsigned k = 0; K16_HAS(lbody[l], b) && k < g->nsucc[b]; k++) {
+                     unsigned cur = (unsigned)g->succ[b][k];
+                     if (K16_HAS(lbody[l], cur))
+                        continue;   /* not an exit */
+                     bool seen[K16_MAX_NODES] = { false };
+                     for (;;) {
+                        if (cur == sib)
+                           K16_NO("a loop exit's sibling dispatch (requires_loop_exit_sibling_dispatch)");
+                        if (seen[cur] || K16_HAS(lbody[l], cur) || g->nsucc[cur] != 1)
+                           break;
+                        seen[cur] = true;
+                        cur = (unsigned)g->succ[cur][0];
+                     }
+                  }
+            }
+         }
+      }
+   }
    /* a kept switch outside every loop */
    for (unsigned s = 0; s < g->src; s++)
       for (unsigned l = 0; g->sw[s] && l < nl; l++)
@@ -3826,6 +3863,10 @@ air_k16_cfg(struct air_tr *t, LLVMValueRef fn)
     * an exit, whose one predecessor is a latch). In unique_selection_merges_with_loop_exit_and_forced_inner a latch is
     * a break-or-continue block (loop_break_continue_merge: its loop's merge X and continue), its merge the continue;
     * reject.rs's checks hold (is_enclosing_break for the edge to X).
+    * Part 7 (round 17): the block before a loop (P) may end in a conditional branch, the loop's header one of its arms
+    * (a loop's guard): the planner sees one selection of P whose arm holds the loop (its exit split in front of P's
+    * merge when that is the exit, collides), the dispatch requires_loop_exit_sibling_dispatch would select excluded in
+    * air_k16_graph.
     * Part 4: loops inside loops (bodies disjoint or nested, an inner loop's exit in the loop around it), a header ending
     * in a selection between two blocks of its body (split_loop_header_selection moves it into a block of its own: a
     * selection of the body), selections inside a body (their merge in the same body), and a merge several selections
@@ -3850,7 +3891,7 @@ air_k16_cfg(struct air_tr *t, LLVMValueRef fn)
             if ((unsigned)succ[q][k] == v && q != u)
                pre = q;
       const unsigned x = (unsigned)(succ[u][0] == (int)v ? succ[u][1] : succ[u][0]);
-      if (pre == n || nsucc[pre] != 1 || npred[x] != 1 || self[x] || dw_latch[x] >= 0)
+      if (pre == n || (nsucc[pre] != 1 && (nsucc[pre] != 2 || g->sw[pre])) || npred[x] != 1 || self[x] || dw_latch[x] >= 0)
          K16_NO("a loop entered or left not as the ported shape");
       /* the body: v and every block reaching u without passing v */
       bool body[K16_MAX_NODES] = { false };
@@ -3951,7 +3992,7 @@ air_k16_cfg(struct air_tr *t, LLVMValueRef fn)
                   preds++;
                   pre = p;
                }
-         if (preds != 1 || nsucc[pre] != 1 || npred[x] != 1 || self[x] || dw_latch[x] >= 0 ||
+         if (preds != 1 || (nsucc[pre] != 1 && (nsucc[pre] != 2 || g->sw[pre])) || npred[x] != 1 || self[x] || dw_latch[x] >= 0 ||
              (inner[i] >= 0 && !K16_IN(lb[inner[i]], x)))
             K16_NO("a self loop not of the ported shape");
          continue;
