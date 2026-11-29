@@ -1701,6 +1701,64 @@ rk17e_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k18, r_k18b (round 18): function constants with branches, whose buffers part 1 of the port decides ---------- */
+
+static float rk18_w[8][4], rk18_x[2][4];
+/* rk18_twice true and rk18_pick 2; rk18_twice false (extra disabled) and rk18_pick 5 */
+static const struct fcset fc_k18a = { 2, { { 0, 1, { 1 } }, { 1, 4, { 2, 0, 0, 0 } } } };
+static const struct fcset fc_k18b = { 2, { { 0, 1, { 0 } }, { 1, 4, { 5, 0, 0, 0 } } } };
+
+static void
+rk18_setup(struct rrun *r)
+{
+   setup_quad(r);
+   for (unsigned i = 0; i < 8; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk18_w[i][c] = (float)(int)(rnd() % 64) / 64.0f;
+   for (unsigned i = 0; i < 2; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk18_x[i][c] = (float)(int)(rnd() % 64) / 64.0f;
+   r->fbuf[0] = rbuf(rk18_w, sizeof rk18_w);
+   r->fbuf[1] = rbuf(rk18_x, sizeof rk18_x);
+}
+
+static bool
+rk18_check_fc(struct rrun *r, bool twice, unsigned pick)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const float x = px_u(px) * 2 - 1;
+         float v[4];
+         for (unsigned c = 0; c < 4; c++) {
+            v[c] = rk18_w[pick][c];
+            for (unsigned i = 0; i < 4; i++)
+               v[c] += rk18_w[i][c];
+            if (twice) {
+               v[c] *= 2.0f;
+               for (unsigned j = 0; j < 2; j++)
+                  v[c] = v[c] * 0.5f + rk18_x[j][c];
+            }
+            if (x > 0.0f)
+               v[c] += rk18_w[4][c];
+         }
+         if (!rwant(r, 0, px, py, v, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
+static bool
+rk18_check_a(struct rrun *r)
+{
+   return rk18_check_fc(r, true, 2);
+}
+
+static bool
+rk18_check_b(struct rrun *r)
+{
+   return rk18_check_fc(r, false, 5);
+}
+
 /* ---- r_texlocal (round 15): a texture handle stored into a local structure nothing reads it back from ------------------ */
 
 static const float rtl_k[2] = { 0.5f, 0.75f };   /* the array's m[i] = k * (i + 1) */
@@ -3008,6 +3066,15 @@ static const struct rtest rtests[] = {
      "row): the translator clones Y for the inner test (privatize_deep_shared_continuations) and keeps no descriptor of "
      "the constant buffer X reads at a self loop's counter, and with round 17's part 8 the road says so itself (no SPIR-V "
      "made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
+   { "r_k18", "r_k18", "rk18_vs", "rk18_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_k18a, NULL,
+     rk18_setup, rk18_check_a, "1e-6 (exact sums); function constants with branches (rk18_twice true, rk18_pick 2): the "
+     "translator folds the load of the pick's global to its literal (an index that is no load), the branch to its arm "
+     "and unwraps the argument the constant gates, keeping no descriptor, and with round 18's part 1 the road reads the "
+     "module as folded and says so itself (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
+   { "r_k18b", "r_k18", "rk18_vs", "rk18_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_k18b, NULL,
+     rk18_setup, rk18_check_b, "1e-6 (exact sums); r_k18 with rk18_twice false (the arm's two blocks dropped, the argument "
+     "it gates disabled) and rk18_pick 5: decided by the road as by the translator (no SPIR-V made: "
+     "PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
    { "r_texlocal", "r_texlocal", "rtl_vs", "rtl_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rtl_setup,
      rtl_check, "1e-6; a texture handle stored into a local structure (as RenderBox's RB::Layer) that nothing reads back, "
      "the texture sampled through its argument (round 15)", false, false, NULL, NULL, .road = true },
