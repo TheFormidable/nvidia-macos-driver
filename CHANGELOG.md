@@ -1,5 +1,57 @@
 # Changelog
 
+## 3.0.42
+
+**AIR to NIR, round 18** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.41. More of the
+translator's kept-buffer decision ported exactly. NVK's AIR-to-NIR ABI is unchanged (version 12); the plugin and the
+translator are unchanged.
+
+### What changed
+
+- **Buffers passed to helpers** (part 2): a buffer's pointer that is a function's parameter itself (the entry's
+  argument, or a helper's parameter it was passed to) is no byte cursor (`emitter/body/calls.rs`: the emitter marks a
+  name unmodeled only as an instruction's result), so its call is emitted with the descriptor's pointer and the helper
+  spliced; a helper's parameter every call passes one buffer's argument reads as that buffer, for the buffers surely
+  kept (round 12's rule), surely not kept and part 5's constant buffers.
+- The desktop's recorded sets: RenderBox's `stroke_lines_vertex` is decided (1 of the 50 asking records). The rest
+  need the translator's construction of the functions it does not plan (every gradient, mask and image fragment calls
+  `composite_color`, 173 blocks after its switch ladders), pointer phis (the path stages) and CoreAnimation's structure
+  fold: `docs/AIR-TO-NIR.md`, round 18. Tests: `r_k18c`, `r_k18d`; kept-port-stress `gen_call.py`.
+
+### What ran where
+
+On the card at the final code (2026-11-29; the four fault counters 0 before and after every run; WindowServer logged no
+GPU error): 170 tests on the road and 169 on the SPIR-V road, each twice and with the first run's caches; corrupted
+outputs fail on both; compute with buffer robustness 90 of 90 on each; with `PLUGIN_RUN_NO_SPIRV=1` 157 pass and 13
+make SPIR-V; 59 render and 3 tile dumps the same bytes on both roads. The sweeps: reflections 5,929 equal, 0 different;
+kept buffers 269 decided, 0 different, 177 ask; WindowServer 179 of 211, its variants 26 of 26, CoreAnimation and
+RenderBox 193 of 193, the desktop's 456 of 456 (1 of its 50 asking records decided).
+
+## 3.0.41
+
+**AIR to NIR, round 18, checkpoint** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.40.
+NVK's AIR-to-NIR ABI is unchanged (version 12); the plugin and the translator are unchanged.
+
+### What changed
+
+- **Function constants folded as the translator folds them** (part 1, `nvk_air_to_nir.c` `air_k18_build`): a module
+  with function constants and branches is read as the translator has it before planning: the specialized text's
+  `static_init_foldable_global_values`, `fold_static_initializer_constants` per function (loads, extracts, `icmp`,
+  selects), `prune_constant_cfg_edges` and `prune_unreachable_function_bodies`; the arguments a constant gates as
+  `specialize_function_constant_metadata` leaves them (enabled, or disabled: a constant zero or an unused pointer);
+  colour inputs accepted. The view's kept blocks match the translator's planner on every function compared.
+- Tests: `r_k18`, `r_k18b`; kept-port-stress `gen_fc.py` and `run_fc.sh` (36 decided, 0 different);
+  `tools/air-nir/kept_port_blocks.py`.
+
+### What ran where
+
+On the card at the checkpoint (2026-11-29; the four fault counters 0 before and after every run; WindowServer logged no
+GPU error): 168 tests on the road and 167 on the SPIR-V road, each twice and with the first run's caches; corrupted
+outputs fail on both; compute with buffer robustness 90 of 90 on each; with `PLUGIN_RUN_NO_SPIRV=1` 155 pass and 13
+make SPIR-V; 57 render and 3 tile dumps the same bytes on both roads. The sweeps: reflections 5,929 equal, 0 different;
+kept buffers 269 decided, 0 different; WindowServer 179 of 211, its variants 26 of 26, CoreAnimation and RenderBox 193
+of 193, the desktop's 456 of 456.
+
 ## 3.0.40
 
 **AIR to NIR, round 17** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.39. More of the

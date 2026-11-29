@@ -2373,6 +2373,110 @@ folder, `w22/k17d`) is the function-constant measurement above, not a test of th
   did not change.
 
 
+## The kept-buffer port with function constants folded, buffers passed to helpers (round 18)
+
+Packages: 3.0.41 (checkpoint, part 1) and 3.0.42 (the round). NVK's AIR-to-NIR ABI is unchanged (version 12); the
+plugin and the translator are unchanged.
+
+Part A (3.0.40 on the desktop since the boot at 16:46Z on 2026-11-29, read only): the four counters 0; no Xid, channel
+recovery or device loss, no "AIR to NIR off", no crash or hang report, no WindowServer GPU line; WindowServer's marker
+cleared after 60 s. The SPIR-V road's 30 records in 6 processes are all kept-buffer retries (RenderBox's path, stroke,
+gradient, mask, alpha and custom effect stages, CoreAnimation's `fixed_frag_lpf_cpf`); `custom_effect_fragment`'s
+`@llvm.global_ctors` reason of 3.0.34 is gone.
+
+**Part 1: function constants, folded as the translator folds them** (`air_k18_build`). Round 17 left every module with
+function constants and branches to the retry. Before it plans a function the translator folds what its constants
+decide, and the port now reads the module as that leaves it:
+
+- the specialized text (`fc_air_specialize.rs`, round 13's `air_tx_run`) and `fold_static_init_struct_fields`, which
+  leaves the text as it is when `candidate_structs` finds no structure (a module with one, or with
+  `air.is_function_constant_defined`, keeps the retry: CoreAnimation's `fixed_frag` uber-shaders);
+- `static_init_foldable_global_values` (`meta/globals.rs`, `air_k18_foldable`, line for line): the static initializers'
+  values of the globals derived from an `air.fc_initializer` global through the initializers' stores and locals, read
+  nowhere in the shader's functions but by a load, the initializer globals themselves left out. Without the request's
+  constants the initializer globals read 0 (`integer_initializer` of an undef one), so a module swept without them is
+  folded too;
+- `Emitter::new`'s `fold_static_initializer_constants` (`native/ir/static_init.rs`, `air_k18_fold_fn`): every function
+  in the module's order, its instructions in the text's order; a load of such a global, an `extractelement` of a folded
+  vector at a constant lane, `icmp eq`/`ne` of two integers, `icmp ult`/`uge` against 0 and a `select` on a folded
+  condition become substitutions, LLVM's literals read as its text prints them (`i1 true`/`false`, other integers
+  signed: a folded load is the global's unsigned value, so an `i8` 255 is not `-1` here, as there). Where a function has
+  any, `prune_constant_cfg_edges`: a branch on `true` or `false` and a switch on a literal (matched by the case's text)
+  go to their one target, the blocks no longer reached are dropped and the phis lose the incomings of the edges gone;
+  then `prune_unreachable_function_bodies` drops the functions no call of a kept block reaches from the entry and the
+  static initializers. A substitution chain, a folded pointer, a vector literal an extract would fold, a load of a
+  non-integer folded, `icmp samesign`, a select with fast-math flags (its condition does not parse there) are not
+  ported; a branch the fold leaves on another literal (a load of an `i1` global: `1`) is not ported.
+- The analyses read that view: the kept functions, blocks and instructions, a folded value as its literal (one
+  OpConstant) or the value a folded select chose, the planner's graph without the dropped blocks (their labels and
+  values keep their numbers).
+- Arguments a constant gates (`specialize_function_constant_metadata`: the gate's value in
+  `static_init_int_global_values`, which must agree with the frontend's own): enabled, the kind after the gate;
+  disabled, a value is `ParamBinding::ZeroValue` (its constant zero) and a pointer `ZeroPointer`, ported where nothing
+  the translator keeps uses it. Colour inputs (`[[color(n)]]`, an input-attachment read) are arguments an index of
+  which is not ported.
+
+The view's kept blocks match the translator's planner (`METAL2VULKAN_RETRY_DEBUG=1`, `tools/air-nir/kept_port_blocks.py`)
+on every function compared where no switch is left: about 840 over the asked cache files, the desktop's records,
+CoreAnimation's and WindowServer's constant sets and the stress fragments, 0 mismatches.
+
+**Part 2: buffers passed to helpers.** A buffer's pointer passed to a helper with branches present was not ported
+(`emitter/body/calls.rs` may refuse a byte cursor, splice the call and emit again with the relooper feed). A pointer
+that is a function's parameter itself, the entry's buffer argument or a helper's parameter it was passed to, is never
+one: the emitter marks a name unmodeled only as the result of an instruction, and `raw_device_call_arg_id` finds every
+such call's offset the parameter's own. The call passes the descriptor's pointer and `inline_all_emitted_helpers`
+splices the helper, so the helper's access chains are the buffer's: a helper's parameter that every call passes one
+buffer's argument reads as that argument for round 12's rule (a buffer surely kept), the buffers surely not kept and
+part 5's constant buffers, and `air_k16_chain` follows it to its call sites for part 1's.
+
+**What it decides.** The AIR cache: 269 of the functions the decision concerns, all the same as the translator, as at
+3.0.40; 177 still ask, four that asked are now refused without asking when swept without constants (RenderBox's
+`mask_accumulate_fragment` and `stroke_lines_vertex` read values their constants decide, as before). The desktop's
+recorded sets: `stroke_lines_vertex` (1 of the 50 asking records). What the others need: every gradient, mask, alpha
+and image fragment calls `composite_color`, which the translator does not plan (173 blocks after its switch ladders):
+its body is spliced into the entry, which `construct_cfg_functions_module` then restructures (its unowned headers),
+so the port must read the construction's values (which it rematerializes, which it spills); the path stages carry
+pointer phis and selects (`phi_merge.rs`, `raw_select.rs`) and are kept; CoreAnimation's `fixed_frag` needs the
+structure fold and `air.is_function_constant_defined`.
+
+**What is left, in rounds.** A function the translator constructs (the plan rejected in a helper or the entry): its
+construction's SSA values and spills, two rounds. Pointer phis and selects, the kept decision through them: one round.
+`fold_static_init_struct_fields` and `air.is_function_constant_defined`: one round. Copied regions with loops and
+merges shared across regions: one round. GL needs the construction path too, several rounds.
+
+### Tested (round 18)
+
+| test | what | tolerance |
+|---|---|---|
+| r_k18, r_k18b | function constants with branches (`rk18_twice` true and false, `rk18_pick` 2 and 5): an index loaded from a constant's global (folded to its literal), a loop in the arm a constant decides (dropped when false), an argument the constant gates (unwrapped or disabled) | 1e-6, exact sums |
+| r_k18c | a device buffer passed, as the entry's argument itself, to a helper with branches and a loop that reads it at its counter and a constant (not kept) | 1e-6, exact sums |
+| r_k18d | a device buffer and an index buffer passed to a helper with branches that reads the first at indices loaded from the second (kept, the others not) | 1e-6, exact sums |
+
+With `PLUGIN_RUN_NO_SPIRV=1` each makes no SPIR-V (the road decided its kept set); on the NVK before its part (3.0.40's
+for r_k18 and r_k18b, part 1's for r_k18c, part 2's first commit for r_k18d) each makes SPIR-V. Each fixture's decision
+is the translator's (airsweep `KSELF`). They pass on both roads with the same bytes and fail on both with
+`PLUGIN_RUN_CORRUPT=1`.
+
+- `sweep.py --reflect` over the AIR cache (`w24/sweeps.sh`): reflections 5,929 equal, 0 different, the same refusals
+  and the same two MPS timeouts as round 17. Kept buffers: 269 decided by the road, all the same as the translator
+  (`kept_port_check.py` against the lowered module and `kept_facts.py`), 177 ask. WindowServer's functions on disk 179
+  of 211 equal (6 decided, 7 ask); their constant variants 26 of 26 (3 ask); CoreAnimation's and RenderBox's recorded
+  sets 193 of 193 (33 asking records); the desktop's recorded sets 456 of 456 (49 asking records, 1 decided).
+- `tools/air-nir/kept-port-stress` (nothing on the GPU): `run.sh`'s 50 fragments, 37 decided, all the same as the
+  translator; `run_fc.sh` (`gen_fc.py`: 18 fragments with function constants, each with 8 constant sets and none), 36
+  decided, all the same, the view's blocks the planner's on 296 functions; `GEN=gen_call.py` (8 fragments passing
+  buffers to helpers with branches), 5 decided, all the same.
+- On the card (`w24/cp-runs.sh`: the checkpoint in `w24/cp1`, the final code in `w24/cp2b`; the development plugin, this
+  tree's NVK, round 14's translator, `MESA_SHADER_CACHE_DISABLE=true`; the four fault counters 0 before and after every
+  run; WindowServer logged no GPU error): with `NVMTL_AIR_NIR=1` 170 tests pass twice and with the first run's caches,
+  with `NVMTL_AIR_NIR=0` 169; `PLUGIN_RUN_CORRUPT=1` fails every test that draws or dispatches on both roads; compute
+  with buffer robustness 90 of 90 on each road; `PLUGIN_RUN_NO_SPIRV=1` 157 pass and 13 make SPIR-V (the retries the
+  port does not decide yet, as round 17's); the dumped attachments 59 render and 3 tile the same bytes on both roads; the
+  `ws_marker` trio, the warm-up, kept warm-up, SPIR-V log and crash scripts pass; `airrun` 7 pass, 59 refused, 0 fail;
+  pixel-coordinate, framebuffer-fetch and 50-times argument-buffer tests as round 17.
+- Host: `test_air_nir_plugin.py` (67 ok), `test_refusal_reasons.py` and `test_switch_registry.py` pass. The translator
+  did not change.
+
 ## Phases
 
 1. The frontend and its Linux test; then its test on the card (round 1), function constants and textures (round 2).
