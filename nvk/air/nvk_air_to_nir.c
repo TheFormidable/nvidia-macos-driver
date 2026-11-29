@@ -426,6 +426,7 @@ struct air_tr {
    uint32_t pre_part1;          /* round 16: of those, the ones part 1 of the port decides (air_k16_part1) */
    uint32_t pre_part2;          /* ... and part 2 (air_k16_cfg's class) */
    uint32_t pre_part3;          /* ... and part 3 (a do-while loop of more than one block in it) */
+   uint32_t pre_part4;          /* ... and part 4 (loops in loops, selections in loops, shared merges) */
    const char *k16_why;         /* ... or why the port did not decide them */
    bool kept_self;              /* the kept buffers are this frontend's own answer (NVMTL_AIR_NIR_RES_KEPT_SELF) */
    bool reflect_kept;           /* round 14: refused only for want of the kept buffers, reflected all the same
@@ -3220,14 +3221,13 @@ air_k16_cfg(struct air_tr *t, LLVMValueRef fn)
       }
    }
    /* self loops, selections and their merges */
-   int merge[K16_MAX_BLOCKS], idom[K16_MAX_BLOCKS], dw_latch[K16_MAX_BLOCKS], in_loop[K16_MAX_BLOCKS];
+   int merge[K16_MAX_BLOCKS], idom[K16_MAX_BLOCKS], dw_latch[K16_MAX_BLOCKS];
    bool self[K16_MAX_BLOCKS] = { false }, is_latch[K16_MAX_BLOCKS] = { false };
    unsigned loops = 0;
    for (unsigned i = 0; i < n; i++) {
       merge[i] = -1;
       idom[i] = -1;
       dw_latch[i] = -1;
-      in_loop[i] = -1;
       /* the immediate dominator: the strict dominator every other strict dominator dominates */
       for (unsigned d = 0; i && d < n; d++) {
          if (d == i || !air_k16_dominates(dom, d, i))
@@ -3252,22 +3252,32 @@ air_k16_cfg(struct air_tr *t, LLVMValueRef fn)
             self[i] = true;
       }
    }
-   /* Part 3: do-while loops of more than one block. A header v ending `br B` whose other predecessor P ends `br v`; its
-    * latch u, the loop's one exiting block, ending `br c, X, v` (either order), with no phi; X's one predecessor u, X no
-    * loop of its own; every other block of the body (the natural loop of the back edge) either ends `br` to a block of
-    * the body or is a self loop exiting into the body, and no loop of more than one block inside it. In
-    * forest_loop_merges (loops by body size, so the self loops first) a self loop exiting into the latch is
-    * Restructure::MergeIsEnclosingContinue: the latch without a phi, split_no_phi_overlap gives it a pass-through
-    * merge, then synth_dowhile_continue its continue; the loop itself has no Restructure (one latch, one exit that is
-    * no latch) and takes the do-while path, its header's unconditional branch left by split_loop_header_selection. In
-    * unique_selection_merges_with_loop_exit_and_forced_inner the latch is a break-or-continue block
-    * (loop_break_continue_merge: the loop's merge X and its continue), its merge the continue; reject.rs's checks hold
-    * (is_enclosing_break for the edge to X). */
+   /* Part 3: do-while loops of more than one block. A header v whose other predecessor P ends `br v`; its latch u, the
+    * loop's one exiting block, ending `br c, X, v` (either order), with no phi; X's one predecessor u, X no loop header.
+    * In forest_loop_merges (loops by body size: inner ones first) a loop or self loop exiting into the latch of the loop
+    * around it is Restructure::MergeIsEnclosingContinue: that latch without a phi, split_no_phi_overlap gives it a
+    * pass-through merge, then synth_dowhile_continue its continue; any other has no Restructure (one latch, one exit
+    * that is no latch) and takes the do-while path (merge_collides_with_outer_selection_from: no selection's merge is
+    * an exit, whose one predecessor is a latch). In unique_selection_merges_with_loop_exit_and_forced_inner a latch is
+    * a break-or-continue block (loop_break_continue_merge: its loop's merge X and continue), its merge the continue;
+    * reject.rs's checks hold (is_enclosing_break for the edge to X).
+    * Part 4: loops inside loops (bodies disjoint or nested, an inner loop's exit in the loop around it), a header ending
+    * in a selection between two blocks of its body (split_loop_header_selection moves it into a block of its own: a
+    * selection of the body), selections inside a body (their merge in the same body), and a merge several selections
+    * share when each is in the region of the next (unique_selection_merges, deepest first: every one collides,
+    * synth_unique_selection_merge or its _phi form gives it its own merge block, the merge's phis carried through new
+    * OpPhi; the self-checks then hold as for unique merges). */
+   uint64_t lb[K16_MAX_BLOCKS][2];   /* a loop header's body, as a bit set */
+   int lexit[K16_MAX_BLOCKS], inner[K16_MAX_BLOCKS];
+   bool part4 = false;
+#define K16_IN(set, b) ((((set)[(b) >> 6]) >> ((b) & 63)) & 1)
    for (unsigned v = 0; v < n; v++) {
+      lexit[v] = -1;
+      inner[v] = -1;
       if (dw_latch[v] < 0)
          continue;
       const unsigned u = (unsigned)dw_latch[v];
-      if (nsucc[v] != 1 || self[v] || npred[v] != 2 || nsucc[u] != 2)
+      if (self[v] || npred[v] != 2 || nsucc[u] != 2)
          K16_NO("a loop header or latch not of the ported shape");
       unsigned pre = n;
       for (unsigned q = 0; q < n; q++)
@@ -3277,9 +3287,6 @@ air_k16_cfg(struct air_tr *t, LLVMValueRef fn)
       const unsigned x = (unsigned)(succ[u][0] == (int)v ? succ[u][1] : succ[u][0]);
       if (pre == n || nsucc[pre] != 1 || npred[x] != 1 || self[x] || dw_latch[x] >= 0)
          K16_NO("a loop entered or left not as the ported shape");
-      for (LLVMValueRef ins = L.LLVMGetFirstInstruction(bb[u]); ins; ins = L.LLVMGetNextInstruction(ins))
-         if (L.LLVMGetInstructionOpcode(ins) == OP_PHI)
-            K16_NO("a loop latch with a phi");
       /* the body: v and every block reaching u without passing v */
       bool body[K16_MAX_BLOCKS] = { false };
       unsigned stack[K16_MAX_BLOCKS], top = 0;
@@ -3296,29 +3303,70 @@ air_k16_cfg(struct air_tr *t, LLVMValueRef fn)
                   stack[top++] = q;
                }
       }
-      if (pre < n && body[pre])
+      if (body[pre] || body[x])
          K16_NO("a loop entered or left not as the ported shape");
+      lb[v][0] = lb[v][1] = 0;
       for (unsigned b = 0; b < n; b++) {
          if (!body[b])
             continue;
-         if (in_loop[b] >= 0)
-            K16_NO("a loop inside a loop");
-         in_loop[b] = (int)v;
-         if (b == u || (b != v && dw_latch[b] < 0 && self[b]))
-            continue;
-         if (b != v && dw_latch[b] >= 0)
-            K16_NO("a loop inside a loop");
-         if (nsucc[b] != 1 || !body[succ[b][0]])
-            K16_NO("a loop body block not of the ported shape");
+         lb[v][b >> 6] |= 1ull << (b & 63);
+         for (unsigned k = 0; k < nsucc[b]; k++)
+            if (!body[succ[b][k]] && !(b == u && (unsigned)succ[b][k] == x))
+               K16_NO("a loop left other than by its latch");
       }
-      for (unsigned k = 0; k < 2; k++)
-         if (succ[u][k] != (int)v && body[succ[u][k]])
-            K16_NO("a loop body block not of the ported shape");
+      if (nsucc[v] == 2)
+         part4 = true;   /* the header's selection, split off by split_loop_header_selection */
+      lexit[v] = (int)x;
       is_latch[u] = true;
+   }
+   /* nesting: bodies disjoint or one inside the other; each block's innermost loop */
+   for (unsigned a = 0; a < n; a++) {
+      if (lexit[a] < 0)
+         continue;
+      for (unsigned c = 0; c < n; c++) {
+         if (c == a || lexit[c] < 0)
+            continue;
+         const uint64_t i0 = lb[a][0] & lb[c][0], i1 = lb[a][1] & lb[c][1];
+         if ((i0 || i1) && !(i0 == lb[a][0] && i1 == lb[a][1]) && !(i0 == lb[c][0] && i1 == lb[c][1]))
+            K16_NO("loops that overlap");
+      }
+   }
+   for (unsigned b = 0; b < n; b++) {
+      unsigned best = n + 1;
+      for (unsigned a = 0; a < n; a++) {
+         if (lexit[a] < 0 || !K16_IN(lb[a], b))
+            continue;
+         const unsigned size = (unsigned)__builtin_popcountll(lb[a][0]) + (unsigned)__builtin_popcountll(lb[a][1]);
+         if (size < best) {
+            best = size;
+            inner[b] = (int)a;
+         }
+      }
+   }
+   for (unsigned a = 0; a < n; a++) {
+      if (lexit[a] < 0)
+         continue;
+      /* the loop around a: the smallest other loop holding a's header */
+      int par = -1;
+      unsigned best = n + 1;
+      for (unsigned c = 0; c < n; c++) {
+         if (c == a || lexit[c] < 0 || !K16_IN(lb[c], a))
+            continue;
+         const unsigned size = (unsigned)__builtin_popcountll(lb[c][0]) + (unsigned)__builtin_popcountll(lb[c][1]);
+         if (size < best) {
+            best = size;
+            par = (int)c;
+         }
+      }
+      if (par >= 0) {
+         part4 = true;
+         if (!K16_IN(lb[par], (unsigned)lexit[a]))
+            K16_NO("an inner loop left out of its outer loop");
+      }
    }
    for (unsigned i = 0; i < n; i++) {
       if (is_latch[i])
-         continue;   /* part 3: a latch is the loop's break-or-continue block, no selection */
+         continue;   /* a latch is its loop's break-or-continue block, no selection */
       if (self[i]) {
          const unsigned x = (unsigned)(succ[i][0] == (int)i ? succ[i][1] : succ[i][0]);
          unsigned preds = 0, pre = 0;
@@ -3329,13 +3377,13 @@ air_k16_cfg(struct air_tr *t, LLVMValueRef fn)
                   pre = p;
                }
          if (preds != 1 || nsucc[pre] != 1 || npred[x] != 1 || self[x] || dw_latch[x] >= 0 ||
-             (in_loop[i] >= 0 && in_loop[x] != in_loop[i]))
+             (inner[i] >= 0 && !K16_IN(lb[inner[i]], x)))
             K16_NO("a self loop not of the ported shape");
          continue;
       }
       if (nsucc[i] != 2)
          continue;
-      /* a selection: the immediate post-dominator, dominated by its header */
+      /* a selection: the immediate post-dominator, dominated by its header, in the same loop */
       int m = -1;
       for (unsigned d = 0; d < n; d++) {
          if (d == i || !air_k16_dominates(pdom, d, i))
@@ -3347,22 +3395,53 @@ air_k16_cfg(struct air_tr *t, LLVMValueRef fn)
          if (imm)
             m = (int)d;
       }
-      if (m < 0 || !air_k16_dominates(dom, i, (unsigned)m) || self[m])
+      /* (a header that does not dominate its merge is checked below: one inside another selection with that merge) */
+      if (m < 0 || self[m] || dw_latch[m] >= 0 || (inner[i] >= 0 && !K16_IN(lb[inner[i]], (unsigned)m)))
          K16_NO("a selection whose merge is not its own");
-      for (unsigned j = 0; j < i; j++)
-         if (merge[j] == m)
-            K16_NO("a merge two selections share");   /* a merge two headers claim: the planner synthesizes one (not ported) */
       for (unsigned k = 0; k < 2; k++)
          if (succ[i][k] != m && !air_k16_dominates(dom, i, (unsigned)succ[i][k]))
             K16_NO("a selection arm its header does not dominate");
+      if (inner[i] >= 0)
+         part4 = true;
       merge[i] = m;
+   }
+   /* a latch a loop or a self loop exits into: MergeIsEnclosingContinue's split_no_phi_overlap, so no phi there (the
+    * phi form, split_phi_overlap, is not ported) */
+   for (unsigned w = 0; w < n; w++) {
+      int into = -1;
+      if (lexit[w] >= 0)
+         into = lexit[w];
+      else if (self[w])
+         into = succ[w][0] == (int)w ? succ[w][1] : succ[w][0];
+      if (into < 0 || !is_latch[into])
+         continue;
+      for (LLVMValueRef ins = L.LLVMGetFirstInstruction(bb[into]); ins; ins = L.LLVMGetNextInstruction(ins))
+         if (L.LLVMGetInstructionOpcode(ins) == OP_PHI)
+            K16_NO("a loop exiting into a latch with a phi");
    }
    /* the blocks of a selection's region: dominated by its header, neither its merge nor after it */
 #define K16_IN_REGION(h, b) (merge[h] >= 0 && air_k16_dominates(dom, (h), (b)) && (int)(b) != merge[h] && \
                              !air_k16_dominates(dom, (unsigned)merge[h], (b)))
+   /* a merge several selections share: each in the region of the next, the outermost dominating it (the inner ones
+    * collide in unique_selection_merges: not dominating, claimed more than once) */
+   for (unsigned a = 0; a < n; a++) {
+      if (merge[a] < 0)
+         continue;
+      bool outer = false;
+      for (unsigned c = 0; c < n; c++) {
+         if (c == a || merge[c] != merge[a])
+            continue;
+         if (!K16_IN_REGION(a, c) && !K16_IN_REGION(c, a))
+            K16_NO("a merge selections share that are not nested");
+         outer |= K16_IN_REGION(c, a);   /* a is inside c */
+         part4 = true;
+      }
+      if (!outer && !air_k16_dominates(dom, a, (unsigned)merge[a]))
+         K16_NO("a selection whose merge is not its own");
+   }
    for (unsigned u = 0; u < n; u++) {
-      for (unsigned h = 0; (self[u] || in_loop[u] >= 0) && h < n; h++)
-         if (K16_IN_REGION(h, u))
+      for (unsigned h = 0; (self[u] || lexit[u] >= 0) && h < n; h++)
+         if (h != u && K16_IN_REGION(h, u))
             K16_NO("a loop inside a selection");
       for (unsigned k = 0; k < nsucc[u]; k++) {
          const unsigned v = (unsigned)succ[u][k];
@@ -3377,7 +3456,8 @@ air_k16_cfg(struct air_tr *t, LLVMValueRef fn)
       }
    }
 #undef K16_IN_REGION
-   return loops ? 3 : 2;
+#undef K16_IN
+   return part4 ? 4 : loops ? 3 : 2;
 }
 
 /* Part 1: the buffers (of `asked`) that are surely not kept: every function one block, no construct that adds control
@@ -3397,7 +3477,11 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
    /* part 1: every function one block; part 2: the entry a CFG of the class air_k16_cfg ports, every helper one block */
    const unsigned shape = air_k16_cfg(t, entry);
    if (!shape)
-      K16_NO("the CFG");
+      return 0;   /* air_k16_cfg said why */
+   /* with function constants the translator specializes the text first (fc_air_specialize.rs) and prunes the branches
+    * that become literal (prune_literal_branch_dead_blocks): its CFG is not the one air_k16_cfg read (not ported) */
+   if (shape >= 2 && L.LLVMGetNamedMetadataNumOperands(t->module, "air.function_constants"))
+      K16_NO("function constants in a module with branches");
    k.phis = shape >= 2;
    for (LLVMValueRef g = L.LLVMGetFirstFunction(t->module); g; g = L.LLVMGetNextFunction(g)) {
       if (L.LLVMIsDeclaration(g))
@@ -3757,10 +3841,12 @@ air_dd_before_passes(struct air_tr *t)
    t->pre_part1 = part == 1 ? ported : 0;
    t->pre_part2 = part == 2 ? ported : 0;
    t->pre_part3 = part == 3 ? ported : 0;
+   t->pre_part4 = part == 4 ? ported : 0;
    if (getenv("NVMTL_AIR_NIR_DEBUG"))
       fprintf(stderr, "air-nir: kept buffers: asked %#x, sure %#x, surely not %#x, not sure %#x (not an unsized device "
-              "buffer %#x, words %#x, first index walked %#x; port part 1 %#x, part 2 %#x, part 3 %#x%s%s)\n", t->pre_wanted,
-              t->pre_sure, t->pre_sure_not, bad, nunsure, words, first_var, t->pre_part1, t->pre_part2, t->pre_part3,
+              "buffer %#x, words %#x, first index walked %#x; port part 1 %#x, part 2 %#x, part 3 %#x, part 4 %#x%s%s)\n",
+              t->pre_wanted, t->pre_sure, t->pre_sure_not, bad, nunsure, words, first_var, t->pre_part1, t->pre_part2,
+              t->pre_part3, t->pre_part4,
               t->k16_why ? ", not ported: " : "",
               t->k16_why ? t->k16_why : "");
 }
