@@ -1,7 +1,7 @@
 # NullMoth NVIDIA driver for macOS
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #
-# kept-port-stress/gen.py (round 16; round 17 added part 5's switches and splits): CFG stress variants for the kept-buffer port, each a fragment reading buffers at indices of loop counters,
+# kept-port-stress/gen.py (round 16; round 17 added part 5's switches and splits, part 6's helpers with branches): CFG stress variants for the kept-buffer port, each a fragment reading buffers at indices of loop counters,
 # [[position]] or loaded values, in loops, ifs, nests, breaks, continues and switches; compiled by run.sh and compared
 # with the translator by airsweep (KSELF: the road's decision against the translator's lowered module)
 import itertools, os
@@ -82,3 +82,25 @@ part5 = {
 for name, body in part5.items():
     open('src/s_%s.metal' % name, 'w').write(H % ('s_' + name, body))
 print(len(part5))
+HH = """#include <metal_stdlib>
+using namespace metal;
+struct VOut { float4 pos [[position]]; float2 uv; };
+__attribute__((noinline)) static float4 shade(float4 c, float2 uv)
+{
+%s
+}
+fragment float4 %s(VOut in [[stage_in]], constant float4 *w [[buffer(0)]], device const float *d [[buffer(1)]],
+                   device const uint *ix [[buffer(2)]])
+{
+   float4 acc = 0;
+%s
+}
+"""
+part6 = {
+ 'helper_if': ('   if (uv.x > 0) c *= 2.0f; else c += 1.0f;\n   return c;', U + '   for (int i = 0; i < 4; i++) acc += w[i];\n   return shade(acc, in.uv);'),
+ 'helper_loop': ('   float4 r = c;\n' + U + '   for (int i = 0; i < 3; i++) r = r * 0.5f + float4(uv, 0, 1);\n   return r;', '   acc = w[int(in.uv.x * 2.0f + 2.0f) & 3];\n   return shade(acc, in.uv);'),
+ 'helper_mid': ('   if (uv.y > 0.5f) return c * 3.0f;\n   return c;', '   acc = shade(w[1], in.uv);\n' + U + '   for (int i = 0; i < 2; i++) acc += w[i + 2];\n   return acc;'),
+}
+for name, (hbody, body) in part6.items():
+    open('src/s_%s.metal' % name, 'w').write(HH % (hbody, 's_' + name, body))
+print(len(part6))

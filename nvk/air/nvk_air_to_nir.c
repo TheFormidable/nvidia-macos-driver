@@ -173,6 +173,7 @@ enum {
    X(int, LLVMIsDeclaration, (LLVMValueRef))                                                                     \
    X(const char *, LLVMGetValueName2, (LLVMValueRef, size_t *))                                                  \
    X(const char *, LLVMGetBasicBlockName, (LLVMBasicBlockRef))                                                   \
+   X(LLVMValueRef, LLVMGetBasicBlockParent, (LLVMBasicBlockRef))                                                 \
    X(int, LLVMGetICmpPredicate, (LLVMValueRef))                                                                  \
    X(int, LLVMGetFCmpPredicate, (LLVMValueRef))                                                                  \
    X(LLVMValueRef, LLVMGetCalledValue, (LLVMValueRef))                                                           \
@@ -430,8 +431,10 @@ struct air_tr {
    uint32_t pre_part4;          /* ... and part 4 (loops in loops, selections in loops, shared merges) */
    const char *k16_why;         /* ... or why the port did not decide them */
    struct k16_graph *k16_graph; /* round 17: the entry's CFG as the planner reads it (air_k16_graph) */
+   struct hash_table *k16_blocks; /* ... every planned function's source blocks -> struct k16_blk */
    uint32_t pre_part5;          /* ... and part 5 (switches, splits, loops inside selections) */
    uint32_t pre_kept5;          /* ... and the constant buffers part 5 decides kept */
+   uint32_t pre_part6;          /* ... and the ones decided with a helper with branches (part 6) */
    bool kept_self;              /* the kept buffers are this frontend's own answer (NVMTL_AIR_NIR_RES_KEPT_SELF) */
    bool reflect_kept;           /* round 14: refused only for want of the kept buffers, reflected all the same
                                  * (NVMTL_AIR_NIR_REFLECT_ONLY): no pipeline may be made of the result */
@@ -3147,12 +3150,16 @@ struct k16_graph {
 };
 
 /* the phis the planner's splits and synthesized merges may put in front of the block of `phi`, carrying its value */
+struct k16_blk {
+   unsigned carry;   /* the phis the planner may put in front of it carrying its phis' values */
+   bool header;      /* a loop header in the plan */
+};
+
 static unsigned
 air_k16_carry(const struct air_tr *t, LLVMValueRef phi)
 {
-   const struct k16_graph *g = t->k16_graph;
-   struct hash_entry *ne = g ? _mesa_hash_table_search(g->node_of, L.LLVMGetInstructionParent(phi)) : NULL;
-   return ne ? g->carry[(uintptr_t)ne->data - 1] : 0;
+   struct hash_entry *ne = t->k16_blocks ? _mesa_hash_table_search(t->k16_blocks, L.LLVMGetInstructionParent(phi)) : NULL;
+   return ne ? ((const struct k16_blk *)ne->data)->carry : 0;
 }
 
 static int
@@ -4051,6 +4058,15 @@ air_k16_cfg(struct air_tr *t, LLVMValueRef fn)
          if (m >= 0)
             g->carry[m]++;
       }
+   if (!t->k16_blocks)
+      t->k16_blocks = _mesa_pointer_hash_table_create(t->mem);
+   hash_table_foreach(g->node_of, he) {
+      const unsigned v = (unsigned)(uintptr_t)he->data - 1;
+      struct k16_blk *kb = rzalloc(t->mem, struct k16_blk);
+      kb->carry = g->carry[v];
+      kb->header = self[v] || dw_latch[v] >= 0;
+      _mesa_hash_table_insert(t->k16_blocks, he->key, kb);
+   }
    return part5 ? 5 : part4 ? 4 : loops ? 3 : 2;
 }
 
@@ -4082,10 +4098,28 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
       K16_NO("not asked, an argument kind not ported, or a kernel");
    struct air_k16 k = { p, entry, false, inputs, _mesa_pointer_hash_table_create(t->mem),
                         _mesa_pointer_hash_table_create(t->mem), _mesa_pointer_hash_table_create(t->mem) };
-   /* part 1: every function one block; part 2: the entry a CFG of the class air_k16_cfg ports, every helper one block */
-   const unsigned shape = air_k16_cfg(t, entry);
+   /* part 1: every function one block; part 2: the entry a CFG of the class air_k16_cfg ports, every helper one block;
+    * part 6 (round 17): a helper with branches, its CFG of that class too (emit_function plans every function alike) */
+   unsigned shape = air_k16_cfg(t, entry);
    if (!shape)
       return 0;   /* air_k16_cfg said why */
+   struct set *multi = _mesa_pointer_set_create(t->mem);
+   bool helpers = false;
+   for (LLVMValueRef g = L.LLVMGetFirstFunction(t->module); g; g = L.LLVMGetNextFunction(g)) {
+      if (L.LLVMIsDeclaration(g) || g == entry)
+         continue;
+      LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(g);
+      if (!bb)
+         K16_NO("a helper without a block");
+      if (!L.LLVMGetNextBasicBlock(bb))
+         continue;
+      const unsigned hs = air_k16_cfg(t, g);
+      if (!hs)
+         return 0;   /* air_k16_cfg said why, of the helper */
+      _mesa_set_add(multi, g);
+      helpers = true;
+      shape = MAX2(shape, hs);
+   }
    /* with function constants the translator specializes the text first (fc_air_specialize.rs) and prunes the branches
     * that become literal (prune_literal_branch_dead_blocks): its CFG is not the one air_k16_cfg read (not ported) */
    if (shape >= 2 && L.LLVMGetNamedMetadataNumOperands(t->module, "air.function_constants"))
@@ -4094,9 +4128,6 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
    for (LLVMValueRef g = L.LLVMGetFirstFunction(t->module); g; g = L.LLVMGetNextFunction(g)) {
       if (L.LLVMIsDeclaration(g))
          continue;
-      LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(g);
-      if (g != entry && (!bb || L.LLVMGetNextBasicBlock(bb)))
-         K16_NO("a helper with a branch");   /* a helper with a branch: its splice into the entry (inline_multiblock) is not ported */
       if (g != entry)
          for (unsigned i = 0; i < L.LLVMCountParams(g); i++) {
             _mesa_hash_table_insert(k.param_of, L.LLVMGetParam(g, i), (void *)(uintptr_t)(i + 1));
@@ -4149,6 +4180,25 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
       }
       if (callee == entry)
          K16_NO("the entry called");
+      /* part 6: inline_multiblock splices a helper with branches at its call: the call's block split at the call, the
+       * head branching to the callee's entry (or its entry's instructions appended to the head), every return a branch
+       * to the continuation, which takes the rest of the block and an OpPhi of the returned values; the caller's phis
+       * that named the block name the continuation. A call in a loop header or a selection header (its OpLoopMerge or
+       * OpSelectionMerge after the call: lift_loop_merge_from_split_tail, split_inlined_selection_merge) is not ported:
+       * the call's block ends in a branch to one block or a return, and is no loop header; and its function is the
+       * entry or a helper with branches (a one-block helper is spliced into its caller's block first) */
+      if (_mesa_set_search(multi, callee)) {
+         LLVMBasicBlockRef cb = L.LLVMGetInstructionParent(i);
+         LLVMValueRef cf = L.LLVMGetBasicBlockParent(cb);
+         LLVMValueRef term = L.LLVMGetBasicBlockTerminator(cb);
+         const int top = term ? L.LLVMGetInstructionOpcode(term) : -1;
+         struct hash_entry *be = t->k16_blocks ? _mesa_hash_table_search(t->k16_blocks, cb) : NULL;
+         const bool one_block = L.LLVMGetFirstBasicBlock(cf) && !L.LLVMGetNextBasicBlock(L.LLVMGetFirstBasicBlock(cf));
+         if ((cf != entry && !_mesa_set_search(multi, cf)) ||
+             !(top == OP_RET || (top == OP_BR && L.LLVMGetNumSuccessors(term) == 1)) ||
+             (!one_block && (!be || ((const struct k16_blk *)be->data)->header)))
+            K16_NO("a helper with branches called where its splice is not ported");
+      }
       /* part 2: a buffer's pointer passed to a helper may be a byte cursor the emitter refuses to pass, whose call it
        * splices and emits again with the relooper feed (emit_tiers.rs inline_cursor_call_sites): not ported */
       for (unsigned a = 0; k.phis && a < L.LLVMGetNumArgOperands(i); a++)
@@ -4201,7 +4251,7 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
          t->k16_why = "a buffer used, or indexed, in a way not ported";
    }
    *kept = kc;
-   *part = covered || kc ? shape : 0;
+   *part = covered || kc ? (helpers ? 6 : shape) : 0;
    return covered;
 }
 
@@ -4473,12 +4523,13 @@ air_dd_before_passes(struct air_tr *t)
    t->pre_part3 = part == 3 ? ported : 0;
    t->pre_part4 = part == 4 ? ported : 0;
    t->pre_part5 = part == 5 ? ported : 0;
+   t->pre_part6 = part == 6 ? ported : 0;
    if (getenv("NVMTL_AIR_NIR_DEBUG"))
       fprintf(stderr, "air-nir: kept buffers: asked %#x, sure %#x, surely not %#x, not sure %#x (not an unsized device "
               "buffer %#x, words %#x, first index walked %#x; port part 1 %#x, part 2 %#x, part 3 %#x, part 4 %#x, part 5 "
-              "%#x, kept by part 5 %#x%s%s)\n",
+              "%#x, kept by part 5 %#x, part 6 %#x%s%s)\n",
               t->pre_wanted, t->pre_sure, t->pre_sure_not, bad, nunsure, words, first_var, t->pre_part1, t->pre_part2,
-              t->pre_part3, t->pre_part4, t->pre_part5, t->pre_kept5,
+              t->pre_part3, t->pre_part4, t->pre_part5, t->pre_kept5, t->pre_part6,
               t->k16_why ? ", not ported: " : "",
               t->k16_why ? t->k16_why : "");
 }

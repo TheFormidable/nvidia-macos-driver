@@ -1585,6 +1585,44 @@ rk17_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k17b (round 17): a helper with branches whose caller's buffer part 6 of the port decides ------------------- */
+
+static float rk17b_w[4][4];
+
+static void
+rk17b_setup(struct rrun *r)
+{
+   setup_quad(r);
+   for (unsigned i = 0; i < 4; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk17b_w[i][c] = (float)(int)(rnd() % 64) / 64.0f;
+   r->fbuf[0] = rbuf(rk17b_w, sizeof rk17b_w);
+}
+
+static bool
+rk17b_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         /* the varying is the vertex's NDC position: at the pixel's centre, never on a threshold */
+         const float x = px_u(px) * 2 - 1, y = px_v(py) * 2 - 1, add[4] = { x, y, 0.0f, 0.125f };
+         float v[4];
+         for (unsigned c = 0; c < 4; c++) {
+            v[c] = rk17b_w[0][c] + rk17b_w[1][c] + rk17b_w[2][c] + rk17b_w[3][c];
+            if (x > 0.25f) {
+               v[c] *= 0.5f;
+               if (y > 0.25f)
+                  v[c] += 0.25f;
+            }
+            for (unsigned i = 0; i < 3; i++)
+               v[c] = v[c] * 0.5f + add[c];
+         }
+         if (!rwant(r, 0, px, py, v, 4, 1e-5f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_texlocal (round 15): a texture handle stored into a local structure nothing reads it back from ------------------ */
 
 static const float rtl_k[2] = { 0.5f, 0.75f };   /* the array's m[i] = k * (i + 1) */
@@ -2877,6 +2915,11 @@ static const struct rtest rtests[] = {
      "hold self loops (one exiting into another), a self loop in an if exiting into its merge's phi, reading an index "
      "buffer (not kept) and a constant float buffer at twice the index read (kept, read past its end: 0): with round 17's "
      "part 5 the road says so itself (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
+   { "r_k17b", "r_k17b", "rk17b_vs", "rk17b_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk17b_setup,
+     rk17b_check, "1e-5; a helper with branches and a loop (not inlined by Apple's compiler) called from the entry's "
+     "last block, the entry reading a constant buffer at a self loop's counter: the translator plans the helper as it "
+     "plans the entry and splices it (inline_multiblock), and with round 17's part 6 the road says so itself (no SPIR-V "
+     "made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
    { "r_texlocal", "r_texlocal", "rtl_vs", "rtl_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rtl_setup,
      rtl_check, "1e-6; a texture handle stored into a local structure (as RenderBox's RB::Layer) that nothing reads back, "
      "the texture sampled through its argument (round 15)", false, false, NULL, NULL, .road = true },
