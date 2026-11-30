@@ -2780,6 +2780,68 @@ constant sets 26 of 26, CoreAnimation's 193 of 193, the desktop's 456 of 456; th
 different (a buffer's access, left), 14 not reflected, 19 refused (round 19: 4,650 and 21; the 2 more are MPS's
 `MatrixFullyConnected_FP32_G13P` in two files).
 
+## Mesh outputs under constants, a table of uber_fragment's signature, an inexact conversion, and the kept-buffer port again (round 21, in progress)
+
+Round 21 takes what round 20 left refused or asked, and goes back to the kept-buffer port (rounds 16 to 18), exactly as
+before: the translator's rule copied, never one of the road's own. This section is written while the round runs; "Tested"
+says what has run and what has not.
+
+- **Mesh outputs gated by function constants** (`particle_gaussian_mesh`). The mesh lowering now takes the pipeline's
+  constants: the translator's `mesh_lower.rs` (`lower_mesh_linked_fc`, the wrapper's `nvmtl_lower_mesh3`) and the
+  plugin's copy (`nvmtl_mesh_lower_text_fc`, with `plugin/nvmtl_fc_gates.h`, a standalone copy of the frontend's gate
+  reading); `nvmtlMeshVariant` passes the function's constants to both. Its mode 0 lowers; modes 1 and 2 stay refused by
+  both lowerings (`thread_position_in_grid` behind an object stage or an indirect draw). Found on the way and fixed: a
+  mesh handle written `captures(none)` was not replaced, so every block was written to block 0 and an indirect draw's
+  header was overwritten (a draw of 1.2 s, no fault).
+- **A visible function table of `uber_fragment` 867b's signature** (three `texture2d<half>`, a `float2`, a `half4` and
+  two device byte pointers): four functions of it written and linked by the plugin and by the translator, the same
+  bytes; `vft_tex` hands three textures to a linked function on both roads. RenderBox's own render is not reproduced
+  (its state is RenderBox's).
+- **The fraction a multiview fragment lost** (round 19's note) was not multiview's: the NAK pass that turns an unsigned
+  conversion into `fadd(0x4B000000 | x, -2^23)` built the add inexact, and fast math folded a following `+ 0.125` into
+  the constant. `nvk/nvk-u2f-exact.patch` builds it exact (in the 3.0 chain before `nvk-air-nir`).
+- **`unpack_unorm565_to_float`** (two of MoltenVK's functions) stays refused on both roads. Metal's specification gives
+  the conversion (c / 31 and c / 63) but not which bits are x, y and z; the translator's existing pack and MoltenVK's
+  use of the unpack read them in opposite orders. Neither is taken as the definition: it is to be read from Apple's
+  compiler.
+- **Kept buffers, a disabled buffer argument** (part C1a). The translator binds a buffer argument its function constant
+  disables to a zero Private variable: every read through it becomes a constant and it is no root its wrapper keeps.
+  The port refused any use of such an argument; it now follows GEPs, casts, selects and phis of the argument alone,
+  loads through them and the value handed to a defined helper (`air_k21_zero_uses`), and never decides from it.
+- **Kept buffers, a helper past the plan's budget** (part C1b, as RenderBox's `composite_color` is: a blend switch of
+  about 50 cases). `emit_function` plans no function of more than 128 blocks with its switches lowered (or blocks times
+  branching blocks over 4096): it emits the source blocks with inferred merges, `inline_all_emitted_helpers` splices
+  them at the call, and the finish fold (`prune_constant_cfg`) folds what the call's constants decide. Where every
+  block left ends in a branch to one block, the spliced region is a straight line, the construction takes no function
+  and the caller keeps its plan and its phis: for the kept decision the helper is what a one-block helper is.
+  `air_k21_build` reads such a helper (plain values only, one return, forward branches, its switches lowered as
+  `emit_function` lowers them, the budget's two counts) and `air_k21_folds` runs the fold at each call, round by round
+  as `prune_constant_branches_impl` does, over the value forms the fold reads and that were looked at in the
+  translator's modules (32-bit constants, comparisons, and, or, xor, lshr, add, sub, mul, and/or of booleans, a 32-bit
+  select, zext and sext of a boolean, a phi whose incomings left are one constant, an extract the splice elides down the
+  argument's insert chain). A value it does not read is no constant, so the translator folds at least what the port
+  does. Anything else (a pointer parameter, a call of a defined function, a switch the translator keeps an `OpSwitch`,
+  a caller that is a one-block helper) asks the translator as before. The debug line reports these as `part 7`.
+
+Still asked or refused after this: the gradients' pointer phis and selects, helpers the planner rejects inside its
+budget, CoreAnimation's `fixed_frag` gate, the 57 reflections made without constants, MPS's 16 Winograd kernels (a
+`void` threadgroup pointer whose length the translator takes from its pointee typing), instance acceleration structures.
+
+### Tested (round 21, so far)
+
+| test | what | tolerance |
+|---|---|---|
+| r_mesh_inline, r_mesh_inline_ind, r_mesh_fc, r_mesh_fc2, r_mesh_fc_ind | mesh pipelines whose outputs function constants gate, direct and indirect, both roads (round 20's plugin and translator fail 3) | as r_mesh |
+| tools/test_mesh_lower.c | the plugin's mesh lowering with constants against the translator's: 47 compared, 0 different | exact |
+| vft_tex, tools/test_link_tables.c | a table of the 867b signature: 7 compared, 0 different; three textures through a linked function | exact |
+| r_amp_frac, u2f_frac | the fraction after an unsigned conversion (fail with round 20's NVK) | exact |
+| r_k21 | a disabled buffer argument read through a helper, a select and loads: decided by the road, no SPIR-V made | 1e-6 |
+| kept-port-stress/gen_chain.py, run_chain.sh | 132 modules written as LLVM text (36 by hand, 96 random helpers), the port against the translator, on Linux: where the port says a helper is a straight line (68), the translator's construction took no function, its module keeps one conditional branch (the caller's) and the kept answer is the same; 63 refused (in 40 of the random ones the translator's construction does take the function); 0 failed | exact |
+| r_k21b | a helper of 52 cases on a field the entry fills from a function constant: written, not yet compiled or run | 1e-5 |
+
+Not yet run for part C1b: modules with function constants, the desktop's real `mask_color` records, the cache sweeps
+with the kept answers compared, the card. The round's full set, its sweeps and its package come at its end.
+
 ## Phases
 
 The sections above are the record, round by round, and each keeps the numbers of its day. This is where the phases
