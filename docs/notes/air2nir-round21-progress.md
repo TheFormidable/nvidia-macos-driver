@@ -157,10 +157,12 @@ the drm shim + the translator as a .so + airsweep; recipe in the project files, 
   (`pre_part7`); the reason of a refusal is `<air_k16_cfg's>; as a helper past the plan's budget: <why>` or "a helper past
   the plan's budget that a call's constants do not fold to a straight line". K16 limits untouched (a graph of its own).
 - Translator: one retry-debug line in `construct_cfg_functions_module` (`construct: selected=N named=N functions=N`).
-- `tools/air-nir/kept-port-stress/gen_chain.py` + `run_chain.sh`: 132 modules as LLVM text (36 written by hand, 96 random
-  helpers), Linux: failed 0; chain 68 (each: KSELF SAME, `construct: selected=0`, one conditional branch left in the
-  translator's module, the caller's own), refuse 63 (40 of the random ones are functions the translator's construction
-  takes, `selected=1`: the hazard the rule exists for), other 1.
+- `tools/air-nir/kept-port-stress/gen_chain.py` + `run_chain.sh`: 139 modules as LLVM text (43 written by hand, 96 random
+  helpers), Linux: failed 0; chain 72 (each: KSELF SAME, `construct: selected=0`, and the translator's module holds only
+  the conditional branches outside the helper: cases.txt's third column, 0 for a one-block caller, 1 for a selection or
+  a loop, 2 with a helper with a selection in between), refuse 66 (40 of the random ones are functions the translator's
+  construction takes, `selected=1`: the hazard the rule exists for; `via_helper_param` is a selector that is a literal
+  only once two helpers are spliced: the translator folds it, the port refuses, which is the safe side), other 1.
 What the Linux run does NOT cover, for the Mac session:
 1. The function-constant view (`air_k18_*`) inside `air_k21_*`: no module with `air.function_constants` ran (they need
    Apple's compiler and a request with constants). Real composite_color depends on it (RenderState from FC literals):

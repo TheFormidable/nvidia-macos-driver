@@ -4,9 +4,11 @@ that a call's constants fold to a straight line.
 
 Writes AIR modules as LLVM text (no Apple compiler: they run on Linux too, run_chain.sh) and cases.txt, one line per
 module: its file and what the port must say of it (chain: decided with such a helper, part 7; refuse: the translator
-is asked; other: another part of the port decides; any: a random helper, whatever the port says of it must hold).
-Each module is a fragment function whose device buffer is indexed through a phi (so the kept answer is
-asked and the port decides it from the function's CFG) and that calls the helper `big` one or more times.
+is asked; other: another part of the port decides; any: a random helper, whatever the port says of it must hold),
+and the conditional branches outside that helper (what the translator's module holds where the port says chain).
+Each module is a fragment function whose device buffer is indexed through a phi, a loop's counter or an AIR
+conversion's result (so the kept answer is asked and the port decides it from the function's CFG) and that calls the
+helper `big` one or more times, itself or through another helper.
 
     gen_chain.py OUTDIR
 """
@@ -165,8 +167,10 @@ def module(entry_text, helper_text):
 CASES = []
 
 
-def case(name, expect, entry_text, helper_text):
-    CASES.append((name, expect, module(entry_text, helper_text)))
+def case(name, expect, entry_text, helper_text, own=1):
+    """`own`: the conditional branches outside the helper past the budget (the caller's, another helper's), which are
+    all that the translator's module holds where the port says chain"""
+    CASES.append((name, expect, own, module(entry_text, helper_text)))
 
 
 def call(args, res='r'):
@@ -289,6 +293,88 @@ case('pointer', 'refuse', entry(call('i32 5, float %v.ef, ptr addrspace(2) %3'))
          post='  %v.ld = load float, ptr addrspace(2) %2, align 4\n  %v.out = fadd fast float %v.phi, %v.ld\n'))
 
 
+# ---- other callers: a one-block entry, a helper with branches between the entry and the helper, a loop's body
+
+def entry_flat(calls):
+    """A one-block fragment function: the buffer indexed with an AIR conversion's result (asked; no phi anywhere)."""
+    body = '''  %v.d = load i32, ptr addrspace(1) %2, align 4
+  %v.u = extractelement <2 x float> %1, i64 0
+  %v.um = fmul fast float %v.u, 4.000000e+00
+  %v.i = tail call i32 @air.convert.u.i32.f.f32(float %v.um)
+  %v.i64 = zext i32 %v.i to i64
+  %v.p = getelementptr inbounds i32, ptr addrspace(1) %2, i64 %v.i64
+  %v.e = load i32, ptr addrspace(1) %v.p, align 4
+  %v.ef = uitofp i32 %v.e to float
+''' + calls + '''  %v.s = fadd fast float %v.r, %v.ef
+  %v.o0 = insertelement <4 x float> undef, float %v.s, i64 0
+  %v.o = shufflevector <4 x float> %v.o0, <4 x float> poison, <4 x i32> zeroinitializer
+  ret <4 x float> %v.o
+}
+declare i32 @air.convert.u.i32.f.f32(float) local_unnamed_addr #1
+'''
+    return ('define <4 x float> @fm(<4 x float> %0, <2 x float> %1, ptr addrspace(1) noundef readonly nocapture '
+            '"air-buffer-no-alias" %2, ptr addrspace(2) noundef readonly nocapture "air-buffer-no-alias" %3) '
+            'local_unnamed_addr #0 {\n' + number(4, body))
+
+
+def entry_loop(calls):
+    """A fragment function with a do-while loop of three blocks, the buffer indexed with its counter; `calls` in the
+    block between the header and the latch (%v.w: a float of this iteration; defines %v.r)."""
+    body = '''  %v.d = load i32, ptr addrspace(1) %2, align 4
+  br label %b.h
+b.h:
+  %v.i = phi i32 [ 0, %4 ], [ %v.i1, %b.l ]
+  %v.acc = phi float [ 0.000000e+00, %4 ], [ %v.a1, %b.l ]
+  %v.i64 = zext i32 %v.i to i64
+  %v.p = getelementptr inbounds i32, ptr addrspace(1) %2, i64 %v.i64
+  %v.e = load i32, ptr addrspace(1) %v.p, align 4
+  %v.w = uitofp i32 %v.e to float
+  br label %b.b
+b.b:
+''' + calls + '''  br label %b.l
+b.l:
+  %v.a1 = fadd fast float %v.acc, %v.r
+  %v.i1 = add nuw nsw i32 %v.i, 1
+  %v.x = icmp eq i32 %v.i1, 4
+  br i1 %v.x, label %b.out, label %b.h
+b.out:
+  %v.o0 = insertelement <4 x float> undef, float %v.a1, i64 0
+  %v.o = shufflevector <4 x float> %v.o0, <4 x float> poison, <4 x i32> zeroinitializer
+  ret <4 x float> %v.o
+}
+'''
+    return ('define <4 x float> @fm(<4 x float> %0, <2 x float> %1, ptr addrspace(1) noundef readonly nocapture '
+            '"air-buffer-no-alias" %2, ptr addrspace(2) noundef readonly nocapture "air-buffer-no-alias" %3) '
+            'local_unnamed_addr #0 {\n' + number(4, body))
+
+
+def mid(sel):
+    """A helper with a selection that calls the helper `big` in its last block (float %0, i32 %1)."""
+    body = '''  %v.c = fcmp fast ogt float %0, 2.000000e+00
+  br i1 %v.c, label %b.a, label %b.m
+b.a:
+  %v.h = fmul fast float %0, 5.000000e-01
+  br label %b.m
+b.m:
+  %v.x = phi float [ %v.h, %b.a ], [ %0, %2 ]
+  %v.r = tail call fastcc float @big(i32 ''' + sel + ''', float %v.x)
+  ret float %v.r
+}
+'''
+    return 'define internal fastcc float @mid(float %0, i32 %1) unnamed_addr #1 {\n' + number(2, body)
+
+
+case('flat', 'chain', entry_flat(call('i32 5, float %v.ef')), big(N), own=0)
+case('flat_var', 'refuse', entry_flat(call('i32 %v.d, float %v.ef')), big(N))
+case('flat_phi', 'chain', entry_flat(call('i32 5, float %v.ef, i32 %v.d')), big(N, params='i32 %0, float %1, i32 %2', pre=PRE, post=POST), own=0)
+case('loop_body', 'chain', entry_loop(call('i32 5, float %v.w')), big(N))
+case('loop_body_var', 'refuse', entry_loop(call('i32 %v.d, float %v.w')), big(N))
+MIDCALL = '  %v.r = tail call fastcc float @mid(float %v.ef, i32 5)\n'
+case('via_helper', 'chain', entry(MIDCALL), mid('7') + big(N), own=2)
+# the selector the middle helper's own parameter: a literal only once both are spliced, which the port does not read
+case('via_helper_param', 'refuse', entry(MIDCALL), mid('%1') + big(N))
+
+
 def rand_big(seed):
     """A random helper of forward branches only: blocks that end in a branch, in a selection on a value the call's
     literal decides (most of them) or on the call's data, or in a switch whose cases join at its default (a ladder);
@@ -392,11 +478,11 @@ def main():
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, 'cases.txt'), 'w') as cases:
-        for name, expect, text in CASES:
+        for name, expect, own, text in CASES:
             path = os.path.join(out, 'chain_%s.ll' % name)
             with open(path, 'w') as f:
                 f.write(text)
-            cases.write('%s\t%s\n' % (path, expect))
+            cases.write('%s\t%s\t%d\n' % (path, expect, own))
 
 
 if __name__ == '__main__':

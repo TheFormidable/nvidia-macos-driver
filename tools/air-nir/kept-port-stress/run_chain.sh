@@ -8,7 +8,8 @@
 # side of the claim:
 # - a KSELF line must end in SAME (the frontend's own answer is the translator's);
 # - where the port says chain, the translator's construction selected no function ("construct: selected=0", its
-#   METAL2VULKAN_RETRY_DEBUG line) and its module holds one conditional branch, the caller's own, and no OpSwitch.
+#   METAL2VULKAN_RETRY_DEBUG line) and its module holds only the conditional branches outside that helper (the count
+#   gen_chain.py gives per module: the caller's own, another helper's) and no OpSwitch.
 # LLVM defaults to the installed bundle's; on Linux give a libLLVM 18 (with LLVMGetICmpSameSign, or a shim of it).
 # Nothing runs on the GPU.
 set -uo pipefail
@@ -18,7 +19,7 @@ mkdir -p "$OUT" && cd "$OUT" || exit 2
 python3 -I "$HERE/gen_chain.py" "$PWD/ll" || exit 2
 : > result.txt
 bad=0
-while IFS=$'\t' read -r f expect; do
+while IFS=$'\t' read -r f expect own; do
   n=$(basename "$f" .ll); rm -rf "spv/$n"; mkdir -p "spv/$n"; echo "$f" > one.txt
   MESA_SHADER_CACHE_DISABLE=true NVMTL_AIR_NIR_DEBUG=1 AIRSWEEP_KEPT_ALL=1 METAL2VULKAN_RETRY_DEBUG=1 \
     AIRSWEEP_SPV_DIR="$PWD/spv/$n" "$SW" --reflect "$NVK" "$LLVM" "$X" one.txt > "spv/$n/log.txt" 2>&1
@@ -49,7 +50,7 @@ EOF
   ok=ok
   [ "$said" = "$expect" ] || { [ "$expect" = any ] && [ "$said" != none ]; } || ok=FAIL
   [ -z "$kself" ] || [ "$kself" = SAME ] || ok=FAIL
-  if [ "$said" = chain ]; then [ "$selected" = 0 ] && [ "$br" = 1/0 ] || ok=FAIL; fi
+  if [ "$said" = chain ]; then [ "$selected" = 0 ] && [ "$br" = "$own/0" ] || ok=FAIL; fi
   [ "$ok" = ok ] || bad=$((bad + 1))
   printf '%s\t%s\texpect %s\tsaid %s\tkself %s\tselected %s\tbranches %s\t%s\n' "$ok" "$n" "$expect" "$said" "${kself:--}" \
     "${selected:--}" "$br" "$why" >> result.txt
