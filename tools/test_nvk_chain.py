@@ -246,7 +246,9 @@ for p in later:
 # its hunks: on 2026-11-24 the whole 3.0 chain was applied to mesa-26.3.0-rc3 with each of the three left out in turn and
 # every patch applied without fuzz. A later patch that shares a file is named here only after such a rehearsal; a skip
 # that breaks it still stops the build at that patch ("does not apply"), it never builds something else.
-REHEARSED = {"nvk-nak-late-split": ["src/nouveau/compiler/nak_nir.c"]}
+# nvk-u2f-exact (3.0.45) changes nak_nir.c in nvk-macos's u2f pass: on 2026-11-30 the 3.0 chain with it was applied the
+# same way, whole and with each of the three left out, every patch with no fuzz and no offset.
+REHEARSED = {"nvk-nak-late-split": ["src/nouveau/compiler/nak_nir.c"], "nvk-u2f-exact": ["src/nouveau/compiler/nak_nir.c"]}
 clash = {p: hit for p, hit in clash.items() if REHEARSED.get(p) != hit}
 arm("no patch after the three touches a file they change (it would not apply with one of them left out), except one "
     "rehearsed with each of them left out", not clash, clash)

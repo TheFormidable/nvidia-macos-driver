@@ -55,6 +55,8 @@
 #        tools/nak-corpus/run.sh collects and tools/nak_stats_diff.py compares; unset, nothing is read or written),
 #        then nvk-zcull (3.0.17: the NVRM backend reports the ZCULL unit's geometry from RM, so NVK's hierarchical Z,
 #        already in 26.3, culls hidden fragments; off with NVK_ZCULL=0, in WindowServer and with NVRM_610_ZCULL=0),
+#        then nvk-u2f-exact (3.0.45: the 8- and 16-bit u2f32 that nvk-macos's NAK pass builds as fadd(0x4B000000 | x, -2^23)
+#        is built exact, so fast math no longer folds a constant added to it into -2^23 and loses its fraction),
 #        and last nvk-air-nir (after 3.0.20: builds nvk/air/nvk_air_to_nir.c, copied in after the chain, below: Metal AIR to
 #        NIR for compute kernels without SPIR-V, an export the plugin calls; NVK itself never runs it; docs/AIR-TO-NIR.md).
 #   2.9  nvk-macos, nvk-fixes-after-def16, nvk-620-kernel, nvk-recycle, nvk-slab, nvk-slabdef, nvk-hubfix,
@@ -108,7 +110,7 @@ FLOOR=${NVK_FLOOR:-15.0}
 
 case $REL in
   3.0) FIXES=$NVK/nvk-fixes-after-def16.patch
-       CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-metal-wsi nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-mesa-26.3.0 nvk-nak-fixes-main nvk-nak-sched-main nvk-evwait nvk-fence nvk-channel-recover nvk-stream-uncached nvk-boost-policy nvk-mesa-main-2 nvk-nvrm-fixes nvk-local-map-vram nvk-gpu-caps nvk-desc-alloc nvk-surface-keep nvk-nak-switch-key nvk-tex-uhandle-safe nvk-nak-stats nvk-zcull nvk-nak-late-split hwrt/ttu-rq-split nvk-air-nir" ;;
+       CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-metal-wsi nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-mesa-26.3.0 nvk-nak-fixes-main nvk-nak-sched-main nvk-evwait nvk-fence nvk-channel-recover nvk-stream-uncached nvk-boost-policy nvk-mesa-main-2 nvk-nvrm-fixes nvk-local-map-vram nvk-gpu-caps nvk-desc-alloc nvk-surface-keep nvk-nak-switch-key nvk-tex-uhandle-safe nvk-nak-stats nvk-zcull nvk-nak-late-split hwrt/ttu-rq-split nvk-u2f-exact nvk-air-nir" ;;
   2.9) FIXES=$NVK/nvk-fixes-after-def16.patch
        BASE=90a959eb   # the 2.9 package was built on this Mesa (mesa-26.3.0-rc3), whatever nvk/MESA_BASE names later
        CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-metal-wsi nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow" ;;

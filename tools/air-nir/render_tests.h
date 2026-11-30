@@ -648,6 +648,25 @@ rampmv_check(struct rrun *r)
    return true;
 }
 
+/* r_amp_frac (round 21): r_ampf's pipeline amplified into 2 views: every pixel of layer v (v + 0.125, v + 0.25,
+ * v / 2 + 0.375, 0.75 v - 0.0625), exactly: the fragment's adds of a constant with a fraction to the view index it reads
+ * and to the vertex stage's, interpolated and flat */
+static bool
+rampf_check(struct rrun *r)
+{
+   const float *f = (const float *)r->back[0].contents;
+   for (unsigned l = 0; l < 2; l++)
+      for (unsigned py = 0; py < RH; py++)
+         for (unsigned px = 0; px < RW; px++) {
+            const float *g = f + ((size_t)l * RW * RH + (size_t)py * RW + px) * 4;
+            const float want[4] = { l + 0.125f, l + 0.25f, l * 0.5f + 0.375f, l * 0.75f - 0.0625f };
+            if (memcmp(g, want, sizeof want))
+               return snprintf(r->why, sizeof r->why, "layer %u pixel (%u,%u): %g %g %g %g, want %g %g %g %g (exact)", l, px, py,
+                               g[0], g[1], g[2], g[3], want[0], want[1], want[2], want[3]), false;
+         }
+   return true;
+}
+
 /* ---- r_gluni (round 13) -------------------------------------------------------------------------------------------- */
 
 /* a GL program's uniform buffers: the vertex stage's at buffer(1) (scale and offset in word 0..3, the colour in 8..11),
@@ -3252,6 +3271,10 @@ static const struct rtest rtests[] = {
    { "r_amp_mv", "r_ampmv", "rampmv_vs", "rampmv_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      NULL, setup_quad, rampmv_check, "exact; amplified into 2 views of a 2-layer target (multiview, "
      "NVMTL_VERTEX_AMPLIFICATION=1): the view index in both stages, the count 2, on the road since round 19",
+     .road = true, .needs_env = "NVMTL_VERTEX_AMPLIFICATION", .views = 2 },
+   { "r_amp_frac", "r_ampf", "rampf_vs", "rampf_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
+     NULL, setup_quad, rampf_check, "exact; amplified into 2 views: a fragment's adds of a constant with a fraction to the "
+     "view index (its own and the vertex stage's, interpolated and flat) (round 21)",
      .road = true, .needs_env = "NVMTL_VERTEX_AMPLIFICATION", .views = 2 },
    { "r_nospace", "r_nospace", "rb_vs", "rb_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      NULL, rb_setup, rb_check, "exact; r_buffers without air.address_space in its metadata" },

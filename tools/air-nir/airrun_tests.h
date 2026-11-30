@@ -1882,6 +1882,40 @@ vft_tex_check(struct run *r)
    return ok;
 }
 
+/* --- u2f_frac (round 21): float(ushort) and float(uchar) plus constants with a fraction, exactly ------------------- */
+static uint16_t u2f_us[256];
+static uint8_t u2f_uc[256];
+static void
+u2f_frac_setup(struct run *r)
+{
+   const unsigned n = r->threads;
+   slot(r, 0, n * 16);
+   uint16_t *us = slot(r, 1, n * 2);
+   uint8_t *uc = slot(r, 2, n);
+   for (unsigned i = 0; i < n; i++) {
+      us[i] = u2f_us[i & 255] = (uint16_t)(i == 0 ? 0 : i == 1 ? 65535 : rnd());
+      uc[i] = u2f_uc[i & 255] = (uint8_t)(i == 2 ? 255 : rnd());
+   }
+}
+static bool
+u2f_frac_check(struct run *r)
+{
+   const unsigned n = r->threads;
+   if (n > 256) { snprintf(r->why, sizeof r->why, "%u threads, the check keeps 256", n); return false; }
+   float *want = calloc(n * 4, 4);
+   for (unsigned i = 0; i < n; i++) {
+      const float a = (float)u2f_us[i], b = (float)u2f_uc[i];
+      want[i * 4 + 0] = a + 0.125f;
+      want[i * 4 + 1] = b + 0.5f;
+      want[i * 4 + 2] = a - 0.0625f;
+      want[i * 4 + 3] = (b + 0.25f) * 2.0f;
+   }
+   static const float tol[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+   bool ok = check_f32(r, "out", S(r, 0), want, n * 4, 4, tol, tol);
+   free(want);
+   return ok;
+}
+
 /* vft_h: the same table through a helper (the table a parameter) and a function pointer of it through another */
 static bool
 vft_h_check(struct run *r)
@@ -4496,6 +4530,7 @@ static const struct test tests[] = {
      .linked_air = "vft_fx", .vft_fns = "vft_a,vft_b,vft_c", .vft_slots = "0121", .vft_buffer = 3 },
    { "vft_h", "vft_k", "vft_h", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, vft_k_setup, vft_h_check,
      .linked_air = "vft_fx", .vft_fns = "vft_a,vft_b,vft_c", .vft_slots = "0121", .vft_buffer = 3 },
+   { "u2f_frac", NULL, "u2f_frac", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, MUST_ROAD, NULL, u2f_frac_setup, u2f_frac_check },
    { "vft_tex", NULL, "vft_tex", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, vft_tex_setup, vft_tex_check,
      .linked_air = "vft_tex_fx", .vft_fns = "rbx_tint,rbx_read,rbx_mix", .vft_slots = "0121", .vft_buffer = 3 },
    { "sgmat_mac", "sgmat", "sgmat_mac", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, sgmat_setup, sgmat_check },
