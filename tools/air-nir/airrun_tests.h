@@ -1828,6 +1828,60 @@ vft_k_check(struct run *r)
    return ok;
 }
 
+/* --- vft_tex (round 21): a table of uber_fragment 867b's custom-effect signature (metal/vft_tex.metal, vft_tex_fx.metal):
+ * out[i] = t[sel[i]](t0, t1, t2, (i % 16, i / 16), colour(i), args, extra); slot 0 rbx_tint, 1 rbx_read, 2 rbx_mix, 3
+ * rbx_read. The textures are 16x16 rgba16f of k/16; every result is exact in half. */
+static uint16_t vtx_tex[3][16 * 16 * 4], vtx_extra[4 * 4];
+static uint32_t vtx_sel[256];
+static void
+vft_tex_setup(struct run *r)
+{
+   const unsigned n = r->threads;
+   slot(r, 0, n * 8);
+   uint32_t *sel = slot(r, 1, n * 4);
+   float *args = slot(r, 2, 32);
+   uint16_t *extra = slot(r, 4, 32);
+   args[0] = 0.5f; args[1] = 2.0f; args[2] = 1.0f; args[3] = 0.25f;
+   ((uint32_t *)args)[4] = 0;   /* mode 0: t2 */
+   for (unsigned k = 0; k < 16; k++)
+      extra[k] = vtx_extra[k] = f2h((float)(int)(rnd() % 32) / 16.0f - 1.0f);
+   for (unsigned t = 0; t < 3; t++) {
+      tex_image(r, t, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, 8, 16, 16, 1, 1, 1, false);
+      uint16_t *h = r->tex[t].stage.map;
+      for (unsigned k = 0; k < 16 * 16 * 4; k++)
+         h[k] = vtx_tex[t][k] = f2h((float)(int)(rnd() % 32) / 16.0f);
+   }
+   for (unsigned i = 0; i < n; i++)
+      sel[i] = vtx_sel[i & 255] = (i * 5u + (rnd() & 1u)) % 4u;
+}
+static bool
+vft_tex_check(struct run *r)
+{
+   const unsigned n = r->threads;
+   if (n > 256) { snprintf(r->why, sizeof r->why, "%u threads, the check keeps 256", n); return false; }
+   float *want = calloc(n * 4, 4);
+   const float tint[4] = { 0.5f, 2.0f, 1.0f, 0.25f };
+   for (unsigned i = 0; i < n; i++) {
+      const unsigned x = i % 16u, y = i / 16u, tx = (y * 16u + x) * 4u;
+      const float col[4] = { (float)(i & 7u) * 0.125f, 0.5f, 1.0f, 0.25f };
+      for (unsigned c = 0; c < 4; c++) {
+         float v;
+         if (vtx_sel[i] == 0) v = col[c] * tint[c];
+         else if (vtx_sel[i] == 2) v = h2f(vtx_tex[0][tx + c]) * col[c] + h2f(vtx_tex[1][tx + c]);
+         else v = h2f(vtx_tex[2][tx + c]) + h2f(vtx_extra[(x & 3u) * 4u + c]);
+         want[i * 4 + c] = v;
+      }
+   }
+   const uint16_t *got = S(r, 0);
+   bool ok = true;
+   for (unsigned k = 0; ok && k < n * 4; k++)
+      if (got[k] != f2h(want[k]))
+         ok = FAILF(r, "out[%u] (thread %u, slot %u, component %u) = 0x%04x, expected 0x%04x (%g)", k, k / 4, vtx_sel[k / 4], k % 4,
+                    got[k], f2h(want[k]), want[k]);
+   free(want);
+   return ok;
+}
+
 /* vft_h: the same table through a helper (the table a parameter) and a function pointer of it through another */
 static bool
 vft_h_check(struct run *r)
@@ -4442,6 +4496,8 @@ static const struct test tests[] = {
      .linked_air = "vft_fx", .vft_fns = "vft_a,vft_b,vft_c", .vft_slots = "0121", .vft_buffer = 3 },
    { "vft_h", "vft_k", "vft_h", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, vft_k_setup, vft_h_check,
      .linked_air = "vft_fx", .vft_fns = "vft_a,vft_b,vft_c", .vft_slots = "0121", .vft_buffer = 3 },
+   { "vft_tex", NULL, "vft_tex", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, vft_tex_setup, vft_tex_check,
+     .linked_air = "vft_tex_fx", .vft_fns = "rbx_tint,rbx_read,rbx_mix", .vft_slots = "0121", .vft_buffer = 3 },
    { "sgmat_mac", "sgmat", "sgmat_mac", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, sgmat_setup, sgmat_check },
    { "fc_kernel_a", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, 0, &fc_a, fc_kernel_setup, fc_kernel_check },
    { "fc_argindex", NULL, "fc_argindex", { 8, 8, 1 }, { 1, 1, 1 }, { 0 }, 0, &fc_argidx, fc_argindex_setup, fc_argindex_check },
