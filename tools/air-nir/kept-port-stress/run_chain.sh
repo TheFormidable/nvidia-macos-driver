@@ -16,7 +16,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); OUT=${1:?outdir}; NVK=${2:?nvk}; X=${3:?translator}; SW=${4:?airsweep}
 LLVM=${5:-/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/air-runtime/libLLVM.dylib}
 mkdir -p "$OUT" && cd "$OUT" || exit 2
-python3 -I "$HERE/gen_chain.py" "$PWD/ll" || exit 2
+python3 -I "$HERE/${GEN:-gen_chain.py}" "$PWD/ll" || exit 2
 : > result.txt
 bad=0
 while IFS=$'\t' read -r f expect own fc; do

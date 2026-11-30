@@ -625,6 +625,170 @@ def rand_big(seed):
             number(3, b).replace('%b.n0', '%3'), r.randrange(16))
 
 
+# Round 22 (piece 1): a switch whose default is a block of `unreachable` alone, as Apple's compiler writes one whose cases
+# cover every value of the selector (RenderBox's Gradient::fold_value, value, color, primitive_shape). The helper is
+# planned (part 6: selection_merges cuts the switch's edge to it, infer_switch_merges reads the live targets only, the
+# emitter keeps the default as an OpUnreachable); the port decides the buffer (other) where post_idom without the cut
+# gives every other block the same post-dominator, and refuses the rest.
+
+
+def dead(pre='', cases=3, case_extra=None, dead_text='  unreachable\n', extra_targets='', post='', between=''):
+    """a helper (i32 %0, float %1) whose switch on %0 has `cases` cases and the default b.dead; pre opens the function
+    (the switch's block b.sw where pre opens none); between: blocks written between the cases and b.dead"""
+    case_extra = case_extra or {}
+    b = pre + '  switch i32 %0, label %b.dead [\n'
+    for k in range(cases):
+        b += '    i32 %d, label %%b.k%d\n' % (k, k)
+    b += extra_targets + '  ]\n'
+    phis = []
+    for k in range(cases):
+        b += 'b.k%d:\n' % k
+        if k in case_extra:
+            text, src = case_extra[k]
+            b += text
+            phis += src
+        else:
+            b += '  %%v.m%d = fmul fast float %%1, %d.000000e+00\n  br label %%b.merge\n' % (k, k + 2)
+            phis.append(('%%v.m%d' % k, '%%b.k%d' % k))
+    b += between + 'b.dead:\n' + dead_text
+    b += 'b.merge:\n  %v.phi = phi float ' + ', '.join('[ %s, %s ]' % q for q in phis) + '\n'
+    b += post + '  ret float %v.phi\n}\n'
+    return 'define internal fastcc float @big(i32 %0, float %1) unnamed_addr #1 {\n' + \
+        number(2, b).replace('%b.sw', '%2')
+
+
+DCALL = entry(call('i32 %v.d, float %v.ef'))
+case('dead_default', 'other', DCALL, dead())
+case('dead_one_case', 'other', DCALL, dead(cases=1))
+case('dead_inner', 'other', DCALL, dead(case_extra={1: diamond(1, VARQ % 1)}))
+case('dead_after_selection', 'other', DCALL,
+     dead(pre='  %v.c0 = icmp ugt i32 %0, 7\n  br i1 %v.c0, label %b.pa, label %b.pb\nb.pa:\n  br label %b.j\n'
+              'b.pb:\n  br label %b.j\nb.j:\n'))
+# refused: a block reaching the switch and, around it, its merge (post_idom without the cut gives it none)
+case('dead_around', 'refuse', DCALL,
+     dead(pre='  %v.c0 = icmp ugt i32 %0, 7\n  br i1 %v.c0, label %b.s, label %b.merge\nb.s:\n',
+          case_extra={0: ('  %v.m0 = fmul fast float %1, 2.000000e+00\n  br label %b.merge\n',
+                          [('%v.m0', '%b.k0'), ('%1', '%2')])}))
+case('dead_insts', 'refuse', DCALL, dead(dead_text='  %v.z = fadd fast float %1, 1.000000e+00\n  unreachable\n'))
+case('dead_as_case', 'refuse', DCALL, dead(extra_targets='    i32 9, label %b.dead\n'))
+case('dead_by_branch', 'refuse', DCALL,
+     dead(case_extra={1: ('  %v.q1 = fcmp fast ogt float %1, 3.000000e+00\n  br i1 %v.q1, label %b.dead, label %b.x1\n'
+                          'b.x1:\n  %v.m1 = fmul fast float %1, 3.000000e+00\n  br label %b.merge\n',
+                          [('%v.m1', '%b.x1')])}))
+case('dead_after_loop', 'refuse', DCALL,
+     dead(pre='  br label %b.l\nb.l:\n  %v.li = phi i32 [ 0, %2 ], [ %v.ln, %b.l ]\n  %v.ln = add i32 %v.li, 1\n'
+              '  %v.lc = icmp ult i32 %v.ln, %0\n  br i1 %v.lc, label %b.l, label %b.s\nb.s:\n'))
+
+
+# Round 22 (piece 1, RenderBox's Gradient::value): a switch whose cases leave through a block they share (j) on the way to
+# the switch's merge, one case's selection branching to j or past it to the merge: privatize_switch_case_continuations
+# clones j for each case but the last before the plan (structured_plan's privatize_shared_continuations_for_ladder), the
+# selection's merge then the switch's (a merge nested selections share, synthesized); the port does the same.
+
+
+def helper(body):
+    return 'define internal fastcc float @big(i32 %0, float %1) unnamed_addr #1 {\n' + number(2, body)
+
+
+def bypass(dflt='dead', loop_in_j=False, ncases=3):
+    b = '  switch i32 %0, label %b.d [\n'
+    for k in range(ncases):
+        b += '    i32 %d, label %%b.k%d\n' % (k, k)
+    b += '  ]\n'
+    srcs = []
+    for k in range(ncases - 1):
+        b += 'b.k%d:\n  %%v.a%d = fmul fast float %%1, %d.000000e+00\n  br label %%b.j\n' % (k, k, k + 2)
+        srcs.append('[ %%v.a%d, %%b.k%d ]' % (k, k))
+    k = ncases - 1
+    b += ('b.k%d:\n  %%v.q = fcmp fast ogt float %%1, 3.000000e+00\n  %%v.a%d = fadd fast float %%1, 5.000000e+00\n'
+          '  br i1 %%v.q, label %%b.j, label %%b.m\n' % (k, k))
+    srcs.append('[ %%v.a%d, %%b.k%d ]' % (k, k))
+    if dflt == 'dead':
+        b += 'b.d:\n  unreachable\n'
+    else:
+        b += 'b.d:\n  %v.ad = fadd fast float %1, 1.000000e+00\n  br label %b.j\n'
+        srcs.append('[ %v.ad, %b.d ]')
+    b += 'b.j:\n  %v.pj = phi float ' + ', '.join(srcs) + '\n'
+    if loop_in_j:
+        b += '  br label %b.l\nb.l:\n  %v.li = phi i32 [ 0, %b.j ], [ %v.ln, %b.l ]\n  %v.ln = add i32 %v.li, 1\n' \
+             '  %v.lc = icmp ult i32 %v.ln, %0\n  br i1 %v.lc, label %b.l, label %b.m\n'
+        pred = '%b.l'
+    else:
+        b += '  br label %b.m\n'
+        pred = '%b.j'
+    b += 'b.m:\n  %%v.pm = phi float [ %%v.pj, %s ], [ 0.000000e+00, %%b.k%d ]\n  ret float %%v.pm\n}\n' % (pred, k)
+    return helper(b)
+
+
+case('case_bypass_dead', 'other', DCALL, bypass())
+case('case_bypass_default', 'other', DCALL, bypass(dflt='block'))
+case('case_bypass_two', 'other', DCALL, bypass(ncases=2))
+case('case_bypass_loop', 'refuse', DCALL, bypass(loop_in_j=True))
+# the translator's own unit case (clone_crossarm privatize_switch_case_continuations_clones_shared_case_tails): tails
+# shared across cases, the default the merge (the switches lowered: whatever the port says must hold)
+case('case_tails', 'any', DCALL, helper('''  switch i32 %0, label %b.m [
+    i32 4, label %b.four
+    i32 3, label %b.three
+    i32 2, label %b.two
+    i32 1, label %b.one
+  ]
+b.one:
+  %v.a1 = fmul fast float %1, 2.000000e+00
+  br label %b.t2
+b.two:
+  %v.a2 = fmul fast float %1, 3.000000e+00
+  br label %b.t1
+b.three:
+  %v.a3 = fmul fast float %1, 4.000000e+00
+  br label %b.t1
+b.four:
+  %v.a4 = fmul fast float %1, 5.000000e+00
+  br label %b.m
+b.t1:
+  %v.p1 = phi float [ %v.a2, %b.two ], [ %v.a3, %b.three ]
+  br label %b.t2
+b.t2:
+  %v.p2 = phi float [ %v.a1, %b.one ], [ %v.p1, %b.t1 ]
+  br label %b.m
+b.m:
+  %v.pm = phi float [ %v.p2, %b.t2 ], [ %v.a4, %b.four ], [ %1, %2 ]
+  ret float %v.pm
+}
+'''))
+# the same with a dead default (the switches kept: the case tails cloned)
+case('case_tails_dead', 'other', DCALL, helper('''  switch i32 %0, label %b.d [
+    i32 4, label %b.four
+    i32 3, label %b.three
+    i32 2, label %b.two
+    i32 1, label %b.one
+  ]
+b.one:
+  %v.a1 = fmul fast float %1, 2.000000e+00
+  br label %b.t2
+b.two:
+  %v.a2 = fmul fast float %1, 3.000000e+00
+  br label %b.t1
+b.three:
+  %v.a3 = fmul fast float %1, 4.000000e+00
+  br label %b.t1
+b.four:
+  %v.a4 = fmul fast float %1, 5.000000e+00
+  br label %b.m
+b.d:
+  unreachable
+b.t1:
+  %v.p1 = phi float [ %v.a2, %b.two ], [ %v.a3, %b.three ]
+  br label %b.t2
+b.t2:
+  %v.p2 = phi float [ %v.a1, %b.one ], [ %v.p1, %b.t1 ]
+  br label %b.m
+b.m:
+  %v.pm = phi float [ %v.p2, %b.t2 ], [ %v.a4, %b.four ]
+  ret float %v.pm
+}
+'''))
+
+
 for seed in range(96):
     helper, lit = rand_big(seed)
     case('rand%02d' % seed, 'any', entry(call('i32 %d, float %%v.ef, i32 %%v.d' % lit)), helper)

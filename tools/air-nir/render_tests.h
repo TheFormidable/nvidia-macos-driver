@@ -1924,6 +1924,64 @@ rk21c_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k22a (round 22, piece 1): a helper whose switch's default is a block of `unreachable` alone --------------- */
+static float rk22a_w[4][4];
+static void
+rk22a_setup(struct rrun *r)
+{
+   setup_quad(r);
+   for (unsigned i = 0; i < 4; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk22a_w[i][c] = (float)(int)(rnd() % 64) / 64.0f;
+   /* w[0].w's bits select the case: 0x3f000003 (just over 0.5), mode 3, `a * a` */
+   const uint32_t bits = 0x3f000003u;
+   memcpy(&rk22a_w[0][3], &bits, sizeof bits);
+   r->fbuf[0] = rbuf(rk22a_w, sizeof rk22a_w);
+}
+static bool
+rk22a_check(struct rrun *r)
+{
+   float v[4];
+   for (unsigned c = 0; c < 4; c++) {
+      const float a = ((rk22a_w[0][c] + rk22a_w[1][c]) + rk22a_w[2][c]) + rk22a_w[3][c];
+      v[c] = a * a;
+   }
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++)
+         if (!rwant(r, 0, px, py, v, 4, 1e-5f))
+            return false;
+   return true;
+}
+
+/* ---- r_k22b (round 22, piece 1): Gradient::value's shape, a case tail shared on the way to an early return ------- */
+static float rk22b_w[4][4];
+static void
+rk22b_setup(struct rrun *r)
+{
+   setup_quad(r);
+   for (unsigned i = 0; i < 4; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk22b_w[i][c] = (float)(int)(rnd() % 64) / 64.0f;
+   /* w[0].w's bits select the case: 0x3f000002, mode 2 (its early return not taken: the sums stay under 100) */
+   const uint32_t bits = 0x3f000002u;
+   memcpy(&rk22b_w[0][3], &bits, sizeof bits);
+   r->fbuf[0] = rbuf(rk22b_w, sizeof rk22b_w);
+}
+static bool
+rk22b_check(struct rrun *r)
+{
+   float v[4];
+   for (unsigned c = 0; c < 4; c++) {
+      const float a = ((rk22b_w[0][c] + rk22b_w[1][c]) + rk22b_w[2][c]) + rk22b_w[3][c];
+      v[c] = (a - 0.125f) * 2.0f;
+   }
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++)
+         if (!rwant(r, 0, px, py, v, 4, 1e-5f))
+            return false;
+   return true;
+}
+
 
 /* ---- r_k18c (round 18): a device buffer passed to a helper with branches, whose buffer part 2 of the port decides -- */
 
@@ -3509,6 +3567,17 @@ static const struct rtest rtests[] = {
      "helper, then the call its body brought), and a selection left after the switch on the buffer's values: with round "
      "21's part C1b on the Mac the road reads both and decides the entry's constant buffer (no SPIR-V made: "
      "PLUGIN_RUN_NO_SPIRV=1)", .road = true },
+   { "r_k22a", "r_k22a", "rk22a_vs", "rk22a_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL,
+     rk22a_setup, rk22a_check, "1e-5 (sums and a product); a helper whose switch covers every value of its selector, so "
+     "Apple's compiler makes its default a block of `unreachable` alone (as RenderBox's gradient helpers): the translator "
+     "plans it as any switch, its merge past the dead default, and with round 22's piece 1 the road reads that plan and "
+     "decides the constant buffer (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", .road = true },
+   { "r_k22b", "r_k22b", "rk22b_vs", "rk22b_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL,
+     rk22b_setup, rk22b_check, "1e-5 (sums, a difference and a product); RenderBox's Gradient::value shape: a switch "
+     "whose default is dead, its cases leaving through a block they share on the way to the return, one case returning "
+     "early past it; the translator's plan clones the shared block for each case but the last "
+     "(privatize_switch_case_continuations) and with round 22's piece 1 the road does the same and decides the constant "
+     "buffer (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", .road = true },
    { "r_k18c", "r_k18c", "rk18c_vs", "rk18c_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk18c_setup,
      rk18c_check, "1e-6 (exact sums); a device buffer passed, as the entry's argument itself, to a helper with branches "
      "and a loop (not inlined by Apple's compiler) that reads it at the loop's counter and a constant: the emitter passes "

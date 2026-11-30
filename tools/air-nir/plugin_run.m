@@ -619,6 +619,22 @@ no_spirv_all(void)
    return e && !strcmp(e, "1");
 }
 
+/* round 22: a mesh pipeline's mesh or object function as newFunctionWithName: gives it (NVMTLObjects.m: deferred to the
+ * mesh pipeline, no SPIR-V of its own and none ever made: the plugin lowers its AIR into the kernel and the generated
+ * vertex function m2v_mesh_vs, whose own SPIR-V the driver's log names) is not one the translator ran for */
+static const char *
+spirv_made_stage(id fn, bool mesh)
+{
+   const char *m = spirv_made(fn);
+   if (!m || !mesh || !fn)
+      return m;
+   Ivar sp = class_getInstanceVariable(object_getClass(fn), "_spirv");
+   Ivar st = class_getInstanceVariable(object_getClass(fn), "_stage");
+   NSData *own = sp ? object_getIvar(fn, sp) : nil;
+   NSString *stage = st ? object_getIvar(fn, st) : nil;
+   return sp && st && !own.length && ([stage isEqualToString:@"mesh"] || [stage isEqualToString:@"object"]) ? NULL : m;
+}
+
 static enum outcome
 run_test(const struct test *t)
 { @autoreleasepool {
@@ -1220,6 +1236,9 @@ run_render_test(const struct rtest *t)
 { @autoreleasepool {
    char path[2048], why[256] = "";
    const char *name = t->name;
+   /* round 22: the driver's log as it stands before this test (a mesh test reads only its own lines after it) */
+   snprintf(path, sizeof path, "%s/driver.log", out_dir);
+   const long log0 = t->mesh ? count_lines(path) : 0;
    snprintf(path, sizeof path, "%s/%s.metallib", air_dir, t->air);
    if (t->needs_env && !(getenv(t->needs_env) && !strcmp(getenv(t->needs_env), "1"))) {   /* an opt-in of the plugin's (r_tile) */
       printf("%-16s SKIPPED  needs %s=1\n", name, t->needs_env);
@@ -1327,9 +1346,10 @@ run_render_test(const struct rtest *t)
    /* a stage that calls visible functions is the pipeline's linked function (its _linkedVert, _linkedFrag), the
     * descriptor's own one deferred to the link and never translated (_needsLink, no SPIR-V) */
    id cvf = ps ? stage_made(ps, vf, "_linkedVert") : vf, cff = ps ? stage_made(ps, ff, "_linkedFrag") : ff;
-   if (ps && road == 1 && no_spirv_all() && (spirv_made(cvf) || spirv_made(cff))) {
-      printf("%-16s FAIL     on the road, but %s (%s; PLUGIN_RUN_NO_SPIRV=1, not drawn)\n", name, spirv_made(cvf) ? spirv_made(cvf) : spirv_made(cff),
-             spirv_made(cvf) ? "its vertex function" : "its fragment function");
+   const char *made_v = spirv_made_stage(cvf, t->mesh != NULL), *made_f = spirv_made(cff);
+   if (ps && road == 1 && no_spirv_all() && (made_v || made_f)) {
+      printf("%-16s FAIL     on the road, but %s (%s; PLUGIN_RUN_NO_SPIRV=1, not drawn)\n", name, made_v ? made_v : made_f,
+             made_v ? "its vertex function" : "its fragment function");
       fprintf(rtsv, "%s\tnir\tFAIL\t%.3f\t%.3f\t\t\t0\tthe translator ran\t%s\n", name, fn_ms, ps_ms, t->tolerance);
       [ps release]; [vf release]; [ff release]; [lib release];
       return FAIL;
@@ -1457,9 +1477,18 @@ run_render_test(const struct rtest *t)
       snprintf(km, sizeof km, "mesh pipeline: \"%s\" mode ", t->vfn);
       snprintf(want, sizeof want, "lowered by the plugin (kernel on the road, vertex on the road)");
       unsigned seen = 0;
+      long at = 0;
       FILE *lf = fopen(lp, "r");
       while (lf && ok && fgets(line, sizeof line, lf)) {
-         if (strstr(line, k1) || strstr(line, k2)) {
+         /* round 22: with PLUGIN_RUN_NO_SPIRV=1, the generated vertex function's SPIR-V made for this test's
+          * pipelines (its kept-buffer answer asked of the translator) */
+         if (at++ >= log0 && no_spirv_all() &&
+             (strstr(line, "SPIR-V road in plugin_run: vertex m2v_mesh_vs:") ||
+              strstr(line, "vertex m2v_mesh_vs translated to SPIR-V now"))) {
+            ok = false;
+            snprintf(why, sizeof why, "the driver's log has \"%.200s\" (the lowered vertex function's SPIR-V was made; "
+                     "PLUGIN_RUN_NO_SPIRV=1)", strstr(line, "m2v_mesh_vs"));
+         } else if (strstr(line, k1) || strstr(line, k2)) {
             ok = false;
             snprintf(why, sizeof why, "the driver's log has \"%.200s\" (a lowered kernel took the SPIR-V road)", strstr(line, "SPIR-V road"));
          } else if (strstr(line, km)) {
