@@ -1413,6 +1413,54 @@ uint64_t nvmtl_function_air_key(id f)
     objc_setAssociatedObject(fn, &kKey, @(v), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return v;
 }
+// Round 20 (NVMTL_AIR_NIR_LEVEL_VIEWS, the translator's capability bit 6): Metal writes texture.write(v, coord, lod) and
+// an imageblock slice to the level lod; a storage view writes its first level only. A mipmapped texture written as
+// storage gets, once, a storage view of each of its levels after the first (2D, 2D array, 3D; a cube's levels as 2D
+// arrays of its faces, as both roads declare a written cube), in a run of heap slots; the word the per-draw table's
+// entry of the texture carries in its high 32 bits is the run's first slot | its length << 24 (level 0 is the storage
+// descriptor the texture's own slot already holds). 0: no level views (one level, not a storage texture, a 1D or
+// multisampled one, no storage heap, or the views or the run could not be made: such writes are then dropped).
+static uint32_t nvmtl_tex_view_vkfmt(NVMTLTexture *t)
+{
+    nvk_image *im = [t nvi];
+    if (!t->_ownView) return im->fmt;
+    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
+    uint32_t vkf = 0, bpp = 0; int a8 = 0;
+    if (nvmtl_pixfmt_public(t->_fmt, &vkf, &bpp, &a8) || a8) return 0;
+    NVMTLTexture *root = t->_parent ? t->_parent : t;
+    if (root->_rbSwap) { if (vkf == 58u) vkf = 64u; else if (vkf == 64u) vkf = 58u; }
+    return vkf;
+}
+uint32_t nvmtl_tex_level_word(NVMTLTexture *t)
+{
+    if (!t || !t->_stex || !nvmtl_level_views_on()) return 0;
+    const uint32_t levels = t->_parent ? t->_mips : (uint32_t)t.mipmapLevelCount;
+    if (levels <= 1) return 0;
+    @synchronized (t) {
+        if (!t->_lvTried) {
+            t->_lvTried = YES;
+            nvk_image *im = [t nvi];
+            const uint32_t type = t->_parent ? t->_viewType : (uint32_t)t.textureType;
+            const uint32_t vtype = (type == 5 || type == 6) ? 3u : type;
+            const uint32_t base = t->_parent ? t->_baseLevel : 0, slice = t->_parent ? t->_baseSlice : 0;
+            const uint32_t slices = type == 7 ? 1u : t->_parent ? t->_viewSlices : (im->layers ? im->layers : 1u);
+            const uint32_t vkf = nvmtl_tex_view_vkfmt(t), n = levels - 1;
+            int ok = im && im->img && vkf && n <= 15 && (vtype == 2 || vtype == 3 || vtype == 7);
+            uint32_t made = 0;
+            for (; ok && made < n; made++)
+                if (nvmtl_vk_image_view_create_range(im, vkf, 0, base + 1 + made, 1, slice, slices, vtype, &t->_lvViews[made])) ok = 0;
+            if (ok) t->_lvSlot = nvmtl_vk_bindless_put_storage_run(t->_lvViews, n);
+            if (!ok || !t->_lvSlot) {
+                for (uint32_t k = 0; k < made && k < 15; k++) if (t->_lvViews[k]) { nvmtl_vk_image_view_destroy(t->_lvViews[k]); t->_lvViews[k] = NULL; }
+                static int said; if (said++ < 4) nvlog("level views: texture type %u, %u levels, VkFormat %u - none made; its writes at levels after the first are DROPPED", type, levels, vkf);
+            } else {
+                t->_lvN = n;
+                static int said; if (said++ < 4) nvlog("level views: texture type %u, %u levels, VkFormat %u - levels 1..%u at heap slots %u..%u", type, levels, vkf, n, t->_lvSlot, t->_lvSlot + n - 1);
+            }
+        }
+        return t->_lvSlot ? (t->_lvSlot | t->_lvN << 24) : 0;
+    }
+}
 static void nvmtl_heap_register(NVMTLHeap *heap, id resource);
 static void nvmtl_use_heap(NVMTLCommandBuffer *cb, id<MTLHeap> heap);
 // `writes`: the shader declares a storage binding there. A texture made with MTLTextureUsageUnknown (0) may be used
@@ -1791,6 +1839,9 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (_sampledDepthView) nvmtl_vk_image_view_destroy(_sampledDepthView);
     nvmtl_tex_objs_gone++;
     if (_tbView || _tbAlias) { nvmtl_vk_texel_view_destroy(_tbAlias, _tbView); _tbView = _tbAlias = NULL; }
+    // round 20: the level views' slots go back (after the submits in flight, as every slot) before their views die
+    for (uint32_t k = 0; _lvSlot && k < _lvN; k++) nvmtl_vk_bindless_drop(_lvSlot + k);
+    for (uint32_t k = 0; k < 15; k++) if (_lvViews[k]) nvmtl_vk_image_view_destroy(_lvViews[k]);
     if (_ownView) nvmtl_vk_image_view_destroy(_ownView);
     if (_swzView) nvmtl_vk_image_view_destroy(_swzView);
     if (!_parent && _parkable && _subHeap && _i.img) nvmtl_heap_park(_subHeap, &_i, _pkey, _heapOffset, _pkLen);
@@ -5097,6 +5148,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     else {
     if (nvmtl_hz_bind_texture(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, [nt nvsampleview])) nvlog("setVertexTexture: bind FAILED");
     nvmtl_hz_bind_storage(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, nt->_stex ? [nt nvview] : NULL);
+    if (nt->_stex) { const uint32_t lw = nvmtl_tex_level_word(nt); if (lw) nvmtl_vk_bind_storage_levels(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, lw); }
     }
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
@@ -5133,6 +5185,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     else {
     if (nvmtl_hz_bind_texture(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_FRAGMENT, (uint32_t)i, [nt nvsampleview])) nvlog("setFragmentTexture: bind FAILED");
     nvmtl_hz_bind_storage(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_stex ? [nt nvview] : NULL);
+    if (nt->_stex) { const uint32_t lw = nvmtl_tex_level_word(nt); if (lw) nvmtl_vk_bind_storage_levels(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, lw); }
     // A texture's storage view, usage, format and type are fixed when it is made, so after its first bind the census
     // below can only answer "already said" for it: each texture is looked at once. Two encoders binding it at the same
     // time may both look, as before.
@@ -7389,6 +7442,7 @@ static void nvmtl_zprobe_drain(void) {
     if (nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [nt nvi], nt->_stex)) { nvlog("compute setTexture: image layout preparation refused"); return; }
     if (nvmtl_hz_bind_texture(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, [nt nvsampleview])) nvlog("compute setTexture: bind FAILED");
     nvmtl_hz_bind_storage(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, nvmtl_storage_view_for(_cb, nt, nt->_stex || nvmtl_function_writes_texture(_ps ? _ps->_function : nil, i)));
+    if (nt->_stex) { const uint32_t lw = nvmtl_tex_level_word(nt); if (lw) nvmtl_vk_bind_storage_levels(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, lw); }
     }
 }
 - (void)nvmtlE78Barrier:(BOOL)indirect {

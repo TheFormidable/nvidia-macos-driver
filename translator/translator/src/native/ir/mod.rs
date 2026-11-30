@@ -680,6 +680,22 @@ impl TileCoordinates<'_, '_> {
                 };
                 operand_scale(lhs)?.checked_add(operand_scale(rhs)?)
             }
+            // Round 20: a lane inserted into a vector, or taken out of one, spans what its lanes span: the inserted
+            // element's scale or the vector's, whichever is larger (CoreAnimation's variable blur builds its cell
+            // coordinates (2 * tid.x, 2 * tid.y) lane by lane and ORs a lane out of them; the arm below combines
+            // only scales 0 and 1, which refused those kernels).
+            TirOpcode::InsertElement => {
+                let [vector, element, _index] = inst.operands.as_slice() else {
+                    return None;
+                };
+                Some(operand_scale(vector)?.max(operand_scale(element)?))
+            }
+            TirOpcode::ExtractElement => {
+                let [vector, _index] = inst.operands.as_slice() else {
+                    return None;
+                };
+                operand_scale(vector)
+            }
             _ => {
                 let mut scale = Some(0);
                 inst.visit_uses(|use_name| {

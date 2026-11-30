@@ -4295,6 +4295,53 @@ void nvmtl_vk_bindless_put_storage(uint32_t slot, void *view)
     nvmtl_slots_write(slot, 2, v);
     { static int said; if (view && !said++) nvlog("vk: BINDLESS storage heap - first storage texture at slot %u", slot); }
 }
+// Round 20 (NVMTL_AIR_NIR_LEVEL_VIEWS, the translator's capability bit 6): a run of n contiguous heap slots whose
+// storage descriptors (binding 2) are views[0..n) - the levels after the first of a texture's storage view, which a
+// write at a level other than 0 reaches through the per-draw table's entry of the texture (its high word); their
+// sampled descriptors stay the dummy image. Taken from the heap's never-used end only (a recycled slot comes back
+// alone); 0: no run (no storage heap, or no room).
+uint32_t nvmtl_vk_bindless_put_storage_run(void *const *views, uint32_t n)
+{
+    if (!views || !n || ensure_descriptors() || !g_heapSet || !g_heap_storage_binding) return 0;
+    uint32_t first = 0;
+    pthread_mutex_lock(&g_heap_lock);
+    if (g_heap_next + n <= NVMTL_BINDLESS_SLOTS) { first = g_heap_next; g_heap_next += n; }
+    for (uint32_t k = 0; first && k < n; k++) {
+        const uint32_t slot = first + k;
+        nvmtl_slots_alloc(slot);
+        nvmtl_heap_write_locked(slot, g_dummyImg.view);
+        VkDescriptorImageInfo ii = { VK_NULL_HANDLE, (VkImageView)views[k], VK_IMAGE_LAYOUT_GENERAL };
+        VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_heapSet, 2, slot, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii, NULL, NULL };
+        pvkUpdateDescriptorSets(g_dev, 1, &w, 0, NULL); nvmtl_heap_write_fence();
+        nvmtl_slots_write(slot, 2, views[k]);
+        g_heap_live++;
+    }
+    pthread_mutex_unlock(&g_heap_lock);
+    if (!first) { static int said; if (!said++) nvlog("vk: BINDLESS heap has no run of %u free slots for a texture's level views - its writes at levels after the first are DROPPED (said once)", n); }
+    else { static int said; if (!said++) nvlog("vk: level views - a texture's levels after the first at heap slots %u..%u (writes at a level chosen at run time)", first, first + n - 1); }
+    return first;
+}
+// Whether the per-draw table's texture entries carry the level views (NVMTL_AIR_NIR_LEVEL_VIEWS, the translator's
+// capability bit 6): the heap's storage binding, the translator's bindless-all mode (off with NVMTL_NO_BINDLESS_ALL,
+// as the translator reads it), and not NVMTL_NO_LEVEL_VIEWS=1 (both roads then write the bound view at every level,
+// the translator, or refuse, the frontend, as before)
+// nvmtl_level_views_wanted reads the switches only (the translator's capability bit 6 and the cache tag are set while
+// the translator loads, before the heap exists); nvmtl_level_views_on also needs the heap made with its storage binding.
+int nvmtl_vk_bindless_heap_bindings(void);
+int nvmtl_level_views_wanted(void)
+{
+    static int env = -1;
+    if (env < 0) {
+        const char *e = getenv("NVMTL_NO_LEVEL_VIEWS"), *b = getenv("NVMTL_NO_BINDLESS_ALL");
+        const char *nas = getenv("NVMTL_NO_ARGBUF_SAMPLERS"), *nhs = getenv("NVMTL_NO_HEAP_STORAGE");
+        env = !(e && e[0] == '1') && !(b && b[0] && strcmp(b, "0")) && !(nas && nas[0] == '1') && !(nhs && nhs[0] == '1');
+    }
+    return env;
+}
+int nvmtl_level_views_on(void)
+{
+    return nvmtl_level_views_wanted() && nvmtl_vk_bindless_heap_bindings() == 5;
+}
 // A texture buffer's heap slot: its VkBufferView at binding 3 (uniform texel, reads) and, when the view can be written,
 // binding 4 (storage texel, writes). The translator reads a texture-buffer handle from memory as that slot. 0 = no slot.
 uint32_t nvmtl_vk_bindless_put_texel(void *bufview, int storage)
@@ -4858,6 +4905,9 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
     for (unsigned i = 0; i < NVMTL_NTEX; ++i) {
         const nvmtl_slot *s = t ? &t->s[which][NVMTL_NBUF + i] : NULL;
         addresses[2 * NVMTL_NBUF + i] = (s && (s->kind == NVMTL_SLOT_TEX || s->kind == NVMTL_SLOT_TEXBUF) && s->h) ? (uint64_t)s->size : 0;
+        /* round 20: the level views of the storage texture bound at i, in the high word (nvmtl_vk_bind_storage_levels) */
+        const nvmtl_slot *st = t && i < NVMTL_NSTEX ? &t->s[which][NVMTL_STEX_BASE + i] : NULL;
+        if (st && st->kind == NVMTL_SLOT_TEX && st->h && st->off) addresses[2 * NVMTL_NBUF + i] |= (uint64_t)(uint32_t)st->off << 32;
     }
     memcpy((uint8_t *)page->buffer.map + slot * NVMTL_TABLE_BYTES, addresses, sizeof addresses);
     *out = (VkDescriptorBufferInfo){ page->buffer.buf, slot * NVMTL_TABLE_BYTES, NVMTL_TABLE_BYTES };
@@ -11837,6 +11887,24 @@ int nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void
         if (tx->kind == NVMTL_SLOT_TEX && tx->size) nvmtl_bl_storage((uint32_t)tx->size, view);
     }
     return r;
+}
+
+// Round 20: the level views of the storage texture bound at index n (nvmtl_vk_bindless_put_storage_run's first slot
+// and how many, word = first | count << 24) go to the high word of the table's entry of texture n
+// (nvmtl_address_snapshot); held in the storage slot's offset, which a new storage view at n resets to 0
+int nvmtl_vk_bind_storage_levels(nvk_cmdbuf *c, uint32_t set, uint32_t index, uint32_t word)
+{
+    if (index >= NVMTL_NSTEX || set > 1 || !c->table) return -1;
+    nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
+    const uint32_t binding = NVMTL_STEX_BASE + index;
+    nvmtl_slot *sl = &t->s[set][binding];
+    if (sl->kind != NVMTL_SLOT_TEX || !sl->h) return -1;
+    if (sl->off != word) {
+        t->dirty[set] = 1;
+        t->chg[set][binding >> 6] |= 1ull << (binding & 63);
+        sl->off = word;
+    }
+    return 0;
 }
 
 int nvmtl_vk_have_polygon_mode(void) { return g_dyn3; }

@@ -9139,3 +9139,235 @@ fn native_null_resource_id_reads_the_typed_dummy_slot_only_when_the_plugin_reser
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Round 20: the image a write at a level other than 0 writes, as the disassembly names it: its OpImageWrite's first
+/// operand, and the line that defines it.
+fn level_write_images(asm: &str) -> Vec<String> {
+    let defining = |id: &str| {
+        asm.lines()
+            .find(|line| line.trim_start().starts_with(&format!("{id} = ")))
+            .unwrap_or_else(|| panic!("no definition of {id} in {asm}"))
+            .trim()
+            .to_string()
+    };
+    asm.lines()
+        .filter(|line| line.trim_start().starts_with("OpImageWrite "))
+        .map(|line| {
+            let image = line.split_whitespace().nth(1).expect("image operand").to_string();
+            let load = defining(&image);
+            let pointer = load.split_whitespace().nth(4).expect("loaded pointer").to_string();
+            format!("{load} <- {}", defining(&pointer))
+        })
+        .collect()
+}
+
+const LEVEL_WRITE_LL: &str = r#"
+target triple = "spirv-unknown-vulkan1.2"
+
+define void @k(ptr addrspace(1) %dst, ptr addrspace(2) %lod, <2 x i16> %gid) {
+entry:
+  %l = load i16, ptr addrspace(2) %lod, align 2
+  tail call void @air.write_texture_2d.i16.v4f16(ptr addrspace(1) %dst, <2 x i16> %gid, <4 x half> splat (half 0xH3C00), i16 %l, i32 2)
+  tail call void @air.write_texture_2d.i16.v4f16(ptr addrspace(1) %dst, <2 x i16> %gid, <4 x half> splat (half 0xH4000), i16 0, i32 2)
+  ret void
+}
+
+declare void @air.write_texture_2d.i16.v4f16(ptr addrspace(1), <2 x i16>, <4 x half>, i16, i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 3, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<half, write>", !"air.arg_name", !"dst"}
+!4 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 2, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"ushort", !"air.arg_name", !"lod"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"gid"}
+"#;
+
+#[test]
+fn native_kernel_write_at_a_runtime_level_writes_that_levels_view() {
+    // Metal writes texture.write(v, coord, lod) to level lod. Every write wrote the bound view's first level (the
+    // translator dropped the level). With the plugin's level views (storage_level_views) a write at a level other than
+    // the constant 0 writes the storage heap's element the per-draw table's entry 64 + 3 names for that level; the
+    // write at the constant level 0 keeps the texture's own binding (480 + 3), which stays declared.
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_kernel_level_write_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let with = passes::TransformOptions { storage_level_views: true, ..passes::TransformOptions::default() };
+    let spv = crate::translate_sanitized_native_with_options(LEVEL_WRITE_LL, Stage::Kernel, &tmp, with).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    let images = level_write_images(&asm);
+    assert_eq!(images.len(), 2, "{asm}");
+    assert!(images[0].contains("OpAccessChain"), "the level write's image is the heap's element: {images:?}\n{asm}");
+    assert!(!images[1].contains("OpAccessChain") && images[1].contains("OpVariable"), "level 0: the binding: {images:?}");
+    let heap = images[0].split(" <- ").nth(1).unwrap().split_whitespace().nth(4).unwrap().to_string();
+    assert!(asm.contains(&format!("OpDecorate {heap} DescriptorSet 2")) && asm.contains(&format!("OpDecorate {heap} Binding 2")), "{heap}\n{asm}");
+    assert!(asm.contains("Binding 483"), "the storage binding stays declared: {asm}");
+    assert!(asm.contains("OpShiftRightLogical") && asm.matches("OpSelect").count() >= 2, "{asm}");
+    // the table's entry 67 (64 + [[texture(3)]])
+    assert!(asm.contains("%uint_67") || asm.contains("67"), "{asm}");
+    // without the level views (an older plugin) both writes are to the binding, as before
+    let spv = crate::translate_sanitized_native_with_options(LEVEL_WRITE_LL, Stage::Kernel, &tmp, passes::TransformOptions::default())
+        .expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    let images = level_write_images(&asm);
+    assert!(images.iter().all(|i| !i.contains("OpAccessChain") && i.contains("OpVariable")), "{images:?}\n{asm}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn native_kernel_imageblock_slice_write_at_a_runtime_level_writes_and_gates_that_levels_view() {
+    // CoreAnimation's variable blur writes its imageblock to the mip level a uniform names: the slice write's level
+    // (its third operand from the end). The slice is written to that level's view and the region is gated by that
+    // view's size, not by the bound view's first level.
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%"struct.metal::_imageblock_base" = type { ptr addrspace(4) }
+
+define void @k(%"struct.metal::_imageblock_base" %img_blk, ptr addrspace(1) %dst, ptr addrspace(2) %lod, <2 x i16> %tid, <2 x i16> %tgid, <2 x i16> %tptg) {
+entry:
+  %ptr = tail call ptr addrspace(4) @air.imageblock_data(<2 x i16> %tid, i32 0, i16 0)
+  store <4 x half> zeroinitializer, ptr addrspace(4) %ptr, align 8
+  tail call void @air.wg.barrier(i32 8, i32 1)
+  %x = extractelement <2 x i16> %tid, i64 0
+  %y = extractelement <2 x i16> %tid, i64 1
+  %xy = or i16 %x, %y
+  %first = icmp eq i16 %xy, 0
+  br i1 %first, label %write, label %done
+
+write:
+  %origin = tail call ptr addrspace(4) @air.imageblock_data(<2 x i16> zeroinitializer, i32 0, i16 0)
+  %l = load i16, ptr addrspace(2) %lod, align 2
+  tail call void @air.write_imageblock_slice_to_texture_2d.i16.v4f16(ptr addrspace(1) %dst, ptr addrspace(4) %origin, i1 true, <2 x i16> zeroinitializer, <2 x i16> %tptg, <2 x i16> %tgid, i16 %l, i1 false, i32 2)
+  br label %done
+
+done:
+  ret void
+}
+
+declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16)
+declare void @air.wg.barrier(i32, i32)
+declare void @air.write_imageblock_slice_to_texture_2d.i16.v4f16(ptr addrspace(1), ptr addrspace(4), i1, <2 x i16>, <2 x i16>, <2 x i16>, i16, i1, i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !5, !6, !7, !8, !9}
+!3 = !{i32 0, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 8, !"air.struct_type_info", !4, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"imageblock<Cell, layout_explicit>", !"air.arg_name", !"ib"}
+!4 = !{i32 0, i32 8, i32 0, !"half4", !"c"}
+!5 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<half, write>", !"air.arg_name", !"dst"}
+!6 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 2, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"ushort", !"air.arg_name", !"lod"}
+!7 = !{i32 3, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"tid"}
+!8 = !{i32 4, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"tgid"}
+!9 = !{i32 5, !"air.threads_per_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"tptg"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_kernel_level_slice_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let with = passes::TransformOptions { storage_level_views: true, ..passes::TransformOptions::default() };
+    let spv = crate::translate_sanitized_native_with_options(ll, Stage::Kernel, &tmp, with).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    let images = level_write_images(&asm);
+    assert!(!images.is_empty() && images.iter().all(|i| i.contains("OpAccessChain")), "{images:?}\n{asm}");
+    // the region gate's size query reads the same level's image
+    let query = asm
+        .lines()
+        .find(|line| line.contains("OpImageQuerySize"))
+        .unwrap_or_else(|| panic!("no size query in {asm}"))
+        .to_string();
+    let queried = query.split_whitespace().last().unwrap().to_string();
+    let load = asm
+        .lines()
+        .find(|line| line.trim_start().starts_with(&format!("{queried} = ")))
+        .unwrap()
+        .to_string();
+    let pointer = load.split_whitespace().nth(4).unwrap().to_string();
+    let chain = asm.lines().find(|line| line.trim_start().starts_with(&format!("{pointer} = "))).unwrap();
+    assert!(chain.contains("OpAccessChain"), "the gate's size is the level view's: {query} / {load} / {chain}\n{asm}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn native_kernel_imageblock_cell_coordinates_built_lane_by_lane_scale_the_tile() {
+    // CoreAnimation's variable_blur_copy_base_mip_compute: each thread fills the 2x2 cells at (2 * tid.x - 4 | 0/1,
+    // 2 * tid.y - 4 | 0/1), the coordinate built by inserting each shifted lane, and the lanes ORed one at a time out
+    // of it. Its cells span two threads per axis (a tile of 2048 half4 cells for 1024 threads); the analysis refused
+    // it ("not a linear function of a thread position") because the insert of a lane of scale 2 was not followed.
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%"struct.metal::_imageblock_base" = type { ptr addrspace(4) }
+
+define void @k(%"struct.metal::_imageblock_base" %img_blk, <2 x i16> %tid, <2 x i16> %tgid, ptr addrspace(1) %dst) {
+entry:
+  %x = extractelement <2 x i16> %tid, i64 0
+  %x2 = shl i16 %x, 1
+  %v0 = insertelement <2 x i16> undef, i16 %x2, i64 0
+  %y = extractelement <2 x i16> %tid, i64 1
+  %y2 = shl i16 %y, 1
+  %v1 = insertelement <2 x i16> %v0, i16 %y2, i64 1
+  %c = add <2 x i16> %v1, splat (i16 -4)
+  %c0 = tail call ptr addrspace(4) @air.imageblock_data(<2 x i16> %c, i32 0, i16 0)
+  store <4 x half> zeroinitializer, ptr addrspace(4) %c0, align 8
+  %cx = extractelement <2 x i16> %c, i64 0
+  %ox = or i16 %cx, 1
+  %r = insertelement <2 x i16> %c, i16 %ox, i64 0
+  %c1 = tail call ptr addrspace(4) @air.imageblock_data(<2 x i16> %r, i32 0, i16 0)
+  store <4 x half> zeroinitializer, ptr addrspace(4) %c1, align 8
+  %cy = extractelement <2 x i16> %c, i64 1
+  %oy = or i16 %cy, 1
+  %d = insertelement <2 x i16> %c, i16 %oy, i64 1
+  %c2 = tail call ptr addrspace(4) @air.imageblock_data(<2 x i16> %d, i32 0, i16 0)
+  store <4 x half> zeroinitializer, ptr addrspace(4) %c2, align 8
+  tail call void @air.wg.barrier(i32 8, i32 1)
+  %xy = or i16 %x, %y
+  %first = icmp eq i16 %xy, 0
+  br i1 %first, label %write, label %done
+
+write:
+  %origin = tail call ptr addrspace(4) @air.imageblock_data(<2 x i16> zeroinitializer, i32 0, i16 0)
+  %at = shl <2 x i16> %tgid, splat (i16 5)
+  tail call void @air.write_imageblock_slice_to_texture_2d.i16.v4f16(ptr addrspace(1) %dst, ptr addrspace(4) %origin, i1 true, <2 x i16> zeroinitializer, <2 x i16> splat (i16 32), <2 x i16> %at, i16 0, i1 false, i32 2)
+  br label %done
+
+done:
+  ret void
+}
+
+declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16)
+declare void @air.wg.barrier(i32, i32)
+declare void @air.write_imageblock_slice_to_texture_2d.i16.v4f16(ptr addrspace(1), ptr addrspace(4), i1, <2 x i16>, <2 x i16>, <2 x i16>, i16, i1, i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !5, !6, !7}
+!3 = !{i32 0, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 8, !"air.struct_type_info", !4, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"imageblock<VarBlurTextureData, layout_explicit>", !"air.arg_name", !"block"}
+!4 = !{i32 0, i32 8, i32 0, !"half4", !"data"}
+!5 = !{i32 1, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"tid"}
+!6 = !{i32 2, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"tgPos"}
+!7 = !{i32 3, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<half, write>", !"air.arg_name", !"textureOut"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_kernel_imageblock_lanes_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native_with_options(
+        ll,
+        Stage::Kernel,
+        &tmp,
+        passes::TransformOptions { kernel_local_size: [16, 16, 1], ..passes::TransformOptions::default() },
+    )
+    .expect("cell coordinates built lane by lane have a tile");
+    let asm = disassemble(&spv).expect("disassemble");
+    let module = load_bytes(&spv).expect("load spv");
+    let constants = module
+        .types_global_values
+        .iter()
+        .filter_map(|inst| match (inst.class.opcode, inst.operands.first()) {
+            (Op::Constant, Some(Operand::LiteralBit32(value))) => Some((inst.result_id?, *value)),
+            _ => None,
+        })
+        .collect::<crate::fxhash::HashMap<_, _>>();
+    let cells = module
+        .types_global_values
+        .iter()
+        .find(|inst| inst.class.opcode == Op::TypeArray)
+        .and_then(|inst| constants.get(&id_ref_operand(inst.operands.get(1)?)?).copied());
+    assert_eq!(cells, Some(2048), "{asm}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

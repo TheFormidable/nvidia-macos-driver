@@ -398,6 +398,9 @@ BOOL nvmtl_air_grid_only(NVMTLFunction *fn);
 typedef struct { nvk_image img; uint32_t key[12]; NSUInteger off, len; } nvmtl_park_t;
 @interface NVMTLTexture () { @public BOOL _subPlaced, _parkable; uint32_t _pkey[12]; NSUInteger _pkLen; } @end
 @interface NVMTLTexture () { @public BOOL _clientWritten; } @end
+/* round 20: the storage views of this texture's levels after the first and their run of heap slots (nvmtl_tex_level_word) */
+@interface NVMTLTexture () { @public void *_lvViews[15]; uint32_t _lvSlot, _lvN; BOOL _lvTried; } @end
+uint32_t nvmtl_tex_level_word(NVMTLTexture *t);
 // NVMTL_SURFIN_ZERO (NVMTLObjects.m): _zeroLost is set (atomically, from the completion thread) when a zero fill this
 // root was owed did not run; _zeroTried once its pages were scanned, so a later re-sync uploads without a scan.
 @interface NVMTLTexture () { @public int _zeroLost; BOOL _zeroTried; } @end

@@ -258,6 +258,16 @@
                                                  * or [[viewport_array_index]] is refused, as the plugin refuses such a
                                                  * variant (nvmtl_mv_vertex_refusal). An older NVK ignores it and reads 0
                                                  * and 1 (the plugin then gives it no amplified pipeline). */
+/* Round 20 (still version 13: an NVK that does not know it ignores it and refuses such writes, as before): */
+#define NVMTL_AIR_NIR_LEVEL_VIEWS   (1u << 26)  /* the table's entry NVMTL_AIR_NIR_TABLE_TEXTURE0 + n carries the storage
+                                                 * levels of the texture bound at [[texture(n)]] in its high 32 bits: the
+                                                 * heap slot of level 1 of its storage view (bits 0-16; levels 2 on in the
+                                                 * slots after it, binding NVMTL_AIR_NIR_HEAP_STORAGE) and how many levels
+                                                 * after the first it has views of (bits 24-31); level 0 is the storage
+                                                 * descriptor of the slot in its low word. A write at a level other than
+                                                 * 0 to a storage texture argument writes that level's view there, as the
+                                                 * translator's images::storage_level_image with its capability bit 6
+                                                 * (the plugin's nvmtl_level_views). Without it such a write is refused. */
 
 /* request.descriptor_elem_bits[n]: elements of more than one scalar width, typed member by member (round 11) */
 #define NVMTL_AIR_NIR_ELEM_MIXED     1u

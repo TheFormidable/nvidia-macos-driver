@@ -221,8 +221,9 @@ main(int argc, char **argv)
       xlower = x ? (lower_fn)dlsym(x, "nvmtl_lower_buffer_addresses") : NULL;
       void (*caps)(uint32_t) = x ? (void (*)(uint32_t))dlsym(x, "nvmtl_translate_set_caps") : NULL;
       if (caps)
-         caps(3u | 4u | 8u | 16u);   /* as the plugin sets them (NVMTLLibraryLoad.m), typed dummies on, the device's
-                                       * minimum-LOD clamp (this machine's has it) */
+         caps(3u | 4u | 8u | 16u | 64u);   /* as the plugin sets them (NVMTLLibraryLoad.m), typed dummies on, the
+                                             * device's minimum-LOD clamp (this machine's has it), the level views
+                                             * (round 20) */
       if (!xrefl || !xrefl_fc) {
          fprintf(stderr, "airsweep: %s has no nvmtl_reflect\n", argv[4]);
          return 2;
@@ -496,6 +497,9 @@ main(int argc, char **argv)
                                                     /* round 14: a sampled cube read by texel through the heap's read
                                                      * sampler, as the plugin asks with a version-12 NVK */
                                                     NVMTL_AIR_NIR_CUBE_READ |
+                                                    /* round 20: writes at a level other than 0 through the level views,
+                                                     * as the plugin asks with a version-13 NVK */
+                                                    NVMTL_AIR_NIR_LEVEL_VIEWS |
                                                     /* round 19, AIRSWEEP_PLUGIN_FC=1: a line with only a path as the
                                                      * plugin asks a function made without constants (the request
                                                      * says it gives every constant: none), the translator's reflection

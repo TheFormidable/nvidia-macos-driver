@@ -324,6 +324,7 @@ static uint32_t nvmtl_air_nir_flags(uint32_t extra, BOOL render)
     extern int nvmtl_vk_bindless_heap_bindings(void);
     extern int nvmtl_vk_min_lod(void);
     extern int nvmtl_vk_read_sampler_wanted(void);
+    extern int nvmtl_level_views_on(void);
     return NVMTL_AIR_NIR_TEXT_IR | NVMTL_AIR_NIR_FC_VALUES | NVMTL_AIR_NIR_TG_DEFAULT
          | (nvmtl_table_ubo() ? 0 : NVMTL_AIR_NIR_TABLE_SSBO) | (g_compute_unchecked && !render ? NVMTL_AIR_NIR_UNCHECKED : 0)
          | (render ? NVMTL_AIR_NIR_VARYINGS : 0) | (render && nvmtl_air_nir_fetch_ok() ? NVMTL_AIR_NIR_COLOR_INPUTS : 0)
@@ -343,6 +344,9 @@ static uint32_t nvmtl_air_nir_flags(uint32_t extra, BOOL render)
          // version 12 (round 14): a sampled cube read by texel through the heap's read sampler, as the translator reads it
          // with its capability bit 5 (nvmtl_vk_read_sampler_wanted)
          | (g_air_nir_v12 && nvmtl_vk_read_sampler_wanted() && nvmtl_vk_bindless_heap_bindings() >= 2 ? NVMTL_AIR_NIR_CUBE_READ : 0)
+         // round 20: a write at a level other than 0 through the level views the table carries, as the translator writes
+         // it with its capability bit 6 (an NVK of version 13 that knows the flag; an older one refuses such a write)
+         | (g_air_nir_v13 && nvmtl_level_views_on() ? NVMTL_AIR_NIR_LEVEL_VIEWS : 0)
          // version 11 (round 13): a fragment's [[stencil]] export emulated as the SPIR-V road does (nvmtl_vk.c NVMTL_SEMU_DRAW)
          | (render && g_air_nir_v11 ? NVMTL_AIR_NIR_STENCIL_EMU : 0) | extra;
 }

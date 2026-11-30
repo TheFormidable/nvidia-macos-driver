@@ -632,6 +632,11 @@ run_test(const struct test *t)
       return SKIPPED;
    }
    snprintf(path, sizeof path, "%s/%s.metallib", air_dir, t->air ? t->air : t->name);
+   if (t->air && !strcmp(t->air, "ca_vblur") && access(path, R_OK) != 0) {   /* CoreAnimation's: PLUGIN_RUN_EXTRA_AIR */
+      printf("%-16s SKIPPED  no %s.metallib (PLUGIN_RUN_EXTRA_AIR)\n", name, t->air);
+      fprintf(tsv, "%s\tnone\tSKIPPED\t\t\t\t\t\t0\tno library\n", name);
+      return SKIPPED;
+   }
    NSError *e = nil;
    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&e];

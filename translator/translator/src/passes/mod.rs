@@ -120,6 +120,11 @@ pub struct TransformOptions {
     /// sampler: a sampled cube read by texel is sampled at the texel's centre at the read's level through it. Without
     /// it such a read samples level 0 through the default read sampler (as before).
     pub cube_read_sampler: bool,
+    /// The per-draw table's texture entries carry the storage levels of the texture bound there (the plugin's level
+    /// views, the wrapper's capability bit 6): a write at a level chosen at run time (or a constant one but 0) to a
+    /// storage texture argument goes through the storage heap at that level's view
+    /// (images::storage_level_image). Without it such a write writes the bound view's first level (as before).
+    pub storage_level_views: bool,
     pub runtime_sampler_states: [Option<RuntimeSamplerState>; SAMPLER_ARGUMENT_COUNT_USIZE],
     pub runtime_storage_image_states:
         [Option<RuntimeStorageImageState>; TEXTURE_ARGUMENT_COUNT_USIZE],
@@ -144,6 +149,7 @@ impl Default for TransformOptions {
             typed_dummy_slots: false,
             min_lod_clamp: false,
             cube_read_sampler: false,
+            storage_level_views: false,
             vertex_amplification_count: 1,
             kernel_stage_in: KernelStageIn::default(),
             runtime_sampler_states: [None; SAMPLER_ARGUMENT_COUNT_USIZE],
@@ -431,6 +437,9 @@ struct Ctx {
     typed_dummy_slots: bool,
     min_lod_clamp: bool,
     cube_read_sampler: bool,
+    storage_level_views: bool,
+    /// a storage texture argument's entry load -> its Metal texture index and image type (images::storage_level_image)
+    storage_image_index: HashMap<Word, (u32, Word)>,
     vertex_amplification_count: u32,
     kernel_stage_in: KernelStageIn,
     runtime_sampler_states: [Option<RuntimeSamplerState>; SAMPLER_ARGUMENT_COUNT_USIZE],
@@ -529,6 +538,8 @@ impl Ctx {
             typed_dummy_slots: options.typed_dummy_slots,
             min_lod_clamp: options.min_lod_clamp,
             cube_read_sampler: options.cube_read_sampler,
+            storage_level_views: options.storage_level_views,
+            storage_image_index: HashMap::default(),
             vertex_amplification_count: options.vertex_amplification_count,
             kernel_stage_in: options.kernel_stage_in,
             runtime_sampler_states: options.runtime_sampler_states,

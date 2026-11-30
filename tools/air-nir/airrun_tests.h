@@ -4043,6 +4043,203 @@ ib_uint_check(struct run *r)
    return true;
 }
 
+/* ---- round 20: writes at a level chosen at run time (metal/lv_write.metal) -------------------------------------------
+ * A mipmapped storage texture, every level filled first; Metal writes level lod, every other texel of every level keeps
+ * what the setup put there. PLUGIN_ONLY: the level views are the plugin's (the per-draw table's texture entries). */
+static void
+lv_setup(struct run *r, VkImageViewType vt, VkFormat fmt, uint32_t texel, uint32_t size, uint32_t layers, uint32_t mips,
+         uint32_t value)
+{
+   tex_image(r, 0, vt, fmt, texel, size, size, 1, layers, mips, true);
+   const size_t texels = tex_level_offset(&r->tex[0], mips) / texel;
+   for (size_t k = 0; k < texels; k++) {
+      uint8_t *at = (uint8_t *)r->tex[0].stage.map + k * texel;
+      if (fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
+         memcpy(at, ib_fill, sizeof ib_fill);
+      } else {
+         const float f[4] = { -1, -2, -3, -4 };
+         memcpy(at, f, sizeof f);
+      }
+   }
+   uint32_t *v = slot(r, 0, 16);
+   v[0] = value;   /* a ushort reads the low half (little-endian) */
+}
+static void lv_loop_setup(struct run *r) { lv_setup(r, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, 8, 16, 1, 5, 5); }
+static void lv_one_setup(struct run *r) { lv_setup(r, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, 8, 16, 1, 5, 2); }
+static void lv_array_setup(struct run *r) { lv_setup(r, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R32G32B32A32_SFLOAT, 16, 16, 2, 5, 1); }
+static void lv_slice_setup(struct run *r) { lv_setup(r, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, 8, 16, 1, 5, 1); }
+static void lv_lanes_setup(struct run *r) { lv_setup(r, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, 8, 32, 1, 6, 1); }
+
+/* every texel of every level and layer: want(r, m, x, y, layer, out) gives a written texel's value (true) or false for
+ * one the kernel does not write (the setup's value) */
+typedef bool (*lv_want_fn)(uint32_t m, uint32_t x, uint32_t y, uint32_t layer, float out[4]);
+static bool
+lv_check(struct run *r, lv_want_fn want)
+{
+   const struct timg *t = &r->tex[0];
+   const bool half = t->fmt == VK_FORMAT_R16G16B16A16_SFLOAT;
+   for (uint32_t m = 0; m < t->mips; m++)
+      for (uint32_t l = 0; l < t->layers; l++)
+         for (uint32_t y = 0; y < mip_size(t->h, m); y++)
+            for (uint32_t x = 0; x < mip_size(t->w, m); x++) {
+               float v[4] = { -1, -2, -3, -4 };
+               const bool written = want(m, x, y, l, v);
+               const uint8_t *got = tex_at(r, 0, m, x, y, l);
+               if (half) {
+                  uint16_t w[4];
+                  for (unsigned c = 0; c < 4; c++)
+                     w[c] = f2h(v[c]);
+                  const uint16_t *g = (const uint16_t *)got;
+                  if (memcmp(g, w, sizeof w))
+                     return FAILF(r, "level %u layer %u texel (%u,%u) = %04x %04x %04x %04x, expected %04x %04x %04x %04x "
+                                  "(%s)", m, l, x, y, g[0], g[1], g[2], g[3], w[0], w[1], w[2], w[3],
+                                  written ? "written" : "kept");
+               } else {
+                  const float *g = (const float *)got;
+                  if (memcmp(g, v, sizeof v))
+                     return FAILF(r, "level %u layer %u texel (%u,%u) = %g %g %g %g, expected %g %g %g %g (%s)", m, l, x, y,
+                                  g[0], g[1], g[2], g[3], v[0], v[1], v[2], v[3], written ? "written" : "kept");
+               }
+            }
+   return true;
+}
+static bool
+lv_loop_want(uint32_t m, uint32_t x, uint32_t y, uint32_t layer, float o[4])
+{
+   (void)layer;
+   o[0] = (float)x; o[1] = (float)y; o[2] = (float)m; o[3] = 7;
+   return true;
+}
+static bool
+lv_one_want(uint32_t m, uint32_t x, uint32_t y, uint32_t layer, float o[4])
+{
+   (void)layer;
+   if (m != 2)
+      return false;
+   o[0] = (float)x; o[1] = (float)y; o[2] = 2; o[3] = 5;
+   return true;
+}
+static bool
+lv_array_want(uint32_t m, uint32_t x, uint32_t y, uint32_t layer, float o[4])
+{
+   if (m != 1 || layer != 1)
+      return false;
+   o[0] = (float)x; o[1] = (float)y; o[2] = 1; o[3] = 1;
+   return true;
+}
+/* level 1 (8x8): the 4x4 block of the threadgroup (x / 4, y / 4), cell (x % 4, y % 4) */
+static bool
+lv_slice_want(uint32_t m, uint32_t x, uint32_t y, uint32_t layer, float o[4])
+{
+   (void)layer;
+   if (m != 1)
+      return false;
+   o[0] = (float)(x % 4); o[1] = (float)(y % 4); o[2] = (float)(x / 4); o[3] = (float)(y / 4);
+   return true;
+}
+/* level 1 (16x16): the cells (x, y) below 12 hold (x, y, 1, 2), the rest the -1 every cell started from */
+static bool
+lv_lanes_want(uint32_t m, uint32_t x, uint32_t y, uint32_t layer, float o[4])
+{
+   (void)layer;
+   if (m != 1)
+      return false;
+   if (x < 12 && y < 12) {
+      o[0] = (float)x; o[1] = (float)y; o[2] = 1; o[3] = 2;
+   } else {
+      o[0] = o[1] = o[2] = o[3] = -1;
+   }
+   return true;
+}
+static bool lv_loop_check(struct run *r) { return lv_check(r, lv_loop_want); }
+static bool lv_one_check(struct run *r) { return lv_check(r, lv_one_want); }
+static bool lv_array_check(struct run *r) { return lv_check(r, lv_array_want); }
+static bool lv_slice_check(struct run *r) { return lv_check(r, lv_slice_want); }
+static bool lv_lanes_check(struct run *r) { return lv_check(r, lv_lanes_want); }
+
+/* CoreAnimation's own variable-blur kernels (PLUGIN_RUN_EXTRA_AIR's ca_vblur.metallib, made from the AIR cache: not
+ * in the tree), dispatched with random input: the levels they must not write keep the setup's value, the ones they write
+ * hold no setup value, and the written bytes' FNV-1a is printed so the two roads' runs can be compared byte for byte (no
+ * CPU reference: they sample with a linear filter in half precision) */
+static void
+ca_in_setup(struct run *r)
+{
+   tex_image(r, 0, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, 8, 64, 64, 1, 1, 1, false);
+   uint16_t *h = r->tex[0].stage.map;
+   for (unsigned k = 0; k < 64 * 64 * 4; k++)
+      h[k] = f2h(rndf(0, 1));
+   r->tex[1] = (struct timg){ 0 };
+}
+static void
+ca_out_setup(struct run *r, uint32_t size, uint32_t mips)
+{
+   struct timg in = r->tex[0];
+   lv_setup(r, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, 8, size, 1, mips, 0);
+   r->tex[1] = r->tex[0];
+   r->tex[0] = in;
+}
+static void
+ca_down_setup(struct run *r)
+{
+   ca_in_setup(r);
+   ca_out_setup(r, 32, 6);
+   uint8_t *u = slot(r, 0, 16);
+   const uint16_t s[4] = { 0, 2, 8, 8 };   /* src_level, dst_level, dst_w, dst_h */
+   const float d[2] = { 1.0f / 8, 1.0f / 8 };   /* dst_dx, dst_dy */
+   memcpy(u, s, sizeof s);
+   memcpy(u + 8, d, sizeof d);
+}
+static void
+ca_copy_setup(struct run *r)
+{
+   ca_in_setup(r);
+   ca_out_setup(r, 64, 7);
+   uint8_t *u = slot(r, 0, 32);
+   const int16_t base[2] = { 0, 0 }, clamp[4] = { 0, 0, 63, 63 };
+   const uint16_t s0[2] = { 32, 32 }, s1[2] = { 16, 16 }, l1 = 2;
+   memcpy(u, base, sizeof base);
+   memcpy(u + 8, clamp, sizeof clamp);
+   memcpy(u + 16, s0, sizeof s0);
+   memcpy(u + 20, s1, sizeof s1);
+   memcpy(u + 24, &l1, sizeof l1);
+   u[26] = 0;   /* no_base_mip */
+}
+/* written: level m's texels below (w, h) of the levels in mask; everything else keeps the setup's value */
+static bool
+ca_check(struct run *r, const char *what, uint32_t mask, const uint32_t wh[][2])
+{
+   const struct timg *t = &r->tex[1];
+   uint64_t fnv = 0xcbf29ce484222325ull;
+   for (uint32_t m = 0; m < t->mips; m++)
+      for (uint32_t y = 0; y < mip_size(t->h, m); y++)
+         for (uint32_t x = 0; x < mip_size(t->w, m); x++) {
+            const uint16_t *g = tex_at(r, 1, m, x, y, 0);
+            const bool written = (mask >> m & 1) && x < wh[m][0] && y < wh[m][1];
+            const bool kept = !memcmp(g, ib_fill, sizeof ib_fill);
+            if (written == kept)
+               return FAILF(r, "level %u texel (%u,%u) = %04x %04x %04x %04x: %s", m, x, y, g[0], g[1], g[2], g[3],
+                            written ? "not written" : "written, which the kernel must not");
+            for (unsigned b = 0; written && b < 8; b++) {
+               fnv ^= ((const uint8_t *)g)[b];
+               fnv *= 0x100000001b3ull;
+            }
+         }
+   printf("%s: written bytes FNV-1a %016llx\n", what, (unsigned long long)fnv);
+   return true;
+}
+static bool
+ca_down_check(struct run *r)
+{
+   static const uint32_t wh[6][2] = { { 0, 0 }, { 0, 0 }, { 8, 8 } };
+   return ca_check(r, "variable_blur_downsample_compute", 1u << 2, wh);
+}
+static bool
+ca_copy_check(struct run *r)
+{
+   static const uint32_t wh[7][2] = { { 0, 0 }, { 32, 32 }, { 16, 16 } };
+   return ca_check(r, "variable_blur_copy_base_mip_compute", 1u << 1 | 1u << 2, wh);
+}
+
 static void ib_out_setup(struct run *r) { slot(r, 0, 256 * 16); }
 
 static bool
@@ -4163,6 +4360,13 @@ static const struct test tests[] = {
    { "ib_uint", "ib_slice", "ib_uint", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_uint_setup, ib_uint_check },
    { "ib_cross", "ib_slice", "ib_cross", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_out_setup, ib_cross_check },
    { "ib_own", "ib_slice", "ib_own", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_out_setup, ib_own_check },
+   { "lv_loop", "lv_write", "lv_loop", { 16, 16, 1 }, { 1, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, lv_loop_setup, lv_loop_check },
+   { "lv_one", "lv_write", "lv_one", { 4, 4, 1 }, { 1, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, lv_one_setup, lv_one_check },
+   { "lv_array", "lv_write", "lv_array", { 8, 8, 1 }, { 1, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, lv_array_setup, lv_array_check },
+   { "lv_slice", "lv_write", "lv_slice", { 4, 4, 1 }, { 2, 2, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, lv_slice_setup, lv_slice_check },
+   { "lv_lanes", "lv_write", "lv_lanes", { 8, 8, 1 }, { 1, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, lv_lanes_setup, lv_lanes_check },
+   { "ca_vblur_down", "ca_vblur", "variable_blur_downsample_compute", { 8, 8, 1 }, { 1, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, ca_down_setup, ca_down_check },
+   { "ca_vblur_copy", "ca_vblur", "variable_blur_copy_base_mip_compute", { 16, 16, 1 }, { 1, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, ca_copy_setup, ca_copy_check },
    { "sgmat_mac", "sgmat", "sgmat_mac", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, sgmat_setup, sgmat_check },
    { "fc_kernel_a", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, 0, &fc_a, fc_kernel_setup, fc_kernel_check },
    { "fc_argindex", NULL, "fc_argindex", { 8, 8, 1 }, { 1, 1, 1 }, { 0 }, 0, &fc_argidx, fc_argindex_setup, fc_argindex_check },

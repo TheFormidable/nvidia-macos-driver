@@ -213,6 +213,8 @@ pub(in crate::passes) enum ParamBinding {
         dim: (Dim, bool),
         comp: ImageComp,
         runtime_specialization: Option<(u32, crate::reflect::RuntimeStorageImageState)>,
+        /// its [[texture(n)]]: a write at a level other than 0 reads its level view from the per-draw table's entry
+        metal_index: u32,
     },
     InputAttachment {
         var: Word,
@@ -848,6 +850,7 @@ pub(super) fn build_stage_input(
                     dim: (dim, arrayed),
                     comp,
                     runtime_specialization: runtime_state.map(|state| (metal_index, state)),
+                    metal_index,
                 },
             ));
         } else if role_is("texture") {

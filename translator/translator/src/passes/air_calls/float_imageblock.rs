@@ -1532,13 +1532,20 @@ pub(in crate::passes) fn lower_imageblock_slice_write_texel(
         None
     };
     let coord32 = build_fetch_coord(ctx, dim, arrayed, args[5], layer, &mut out)?;
-    let region_gate =
-        gate_imageblock_region_in_bounds(ctx, args, img, dim, arrayed, coord32, &mut out)?;
     let comp = ctx
         .image_comp
         .get(&img)
         .copied()
         .unwrap_or(ImageComp::Float);
+    // the level, the third operand from the end (before the i1 and the access): the slice is written to that level's
+    // view, and the region is gated by its size
+    if args.len() >= 9 {
+        if let Some(level_img) = storage_level_image(ctx, img, args[args.len() - 3], &mut out)? {
+            img = level_img;
+        }
+    }
+    let region_gate =
+        gate_imageblock_region_in_bounds(ctx, args, img, dim, arrayed, coord32, &mut out)?;
     let (elem, lanes) = vector_type_shape(ctx, texel_ty).unwrap_or((texel_ty, 1));
     let texel32 = if comp != ImageComp::Float {
         build_int_write_texel(ctx, comp, texel, elem, lanes, &mut out)?

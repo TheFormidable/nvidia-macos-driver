@@ -1979,6 +1979,7 @@ struct air_texture;
 struct air_sampler;
 struct air_texarray;
 static struct air_texture *air_bind_texture(struct air_tr *t, const struct air_arg *a, unsigned i);
+static void air_texture_mark_arg(void *x);
 static bool air_texarray_type(struct air_tr *t, const char *name, char **elem, unsigned *count);
 static struct air_texarray *air_bind_texarray(struct air_tr *t, const struct air_arg *a, unsigned i, const char *elem,
                                               unsigned count);
@@ -5422,6 +5423,7 @@ air_bind_arguments(struct air_tr *t, LLVMValueRef args_node)
          }
          struct air_val *v = air_set(t, a->param, NULL, AIR_TEXTURE, 1);
          v->res = air_bind_texture(t, a, i);
+         air_texture_mark_arg(v->res);
       } else if (!strcmp(a->kind, "air.sampler")) {
          struct air_val *v = air_set(t, a->param, NULL, AIR_SAMPLER, 1);
          v->res = air_bind_sampler(t, a, i);
@@ -6439,6 +6441,8 @@ struct air_texture {
    enum glsl_sampler_dim dim;
    bool array, storage, depth, absent;
    bool null;                    /* the translator's placeholder of a null texture (version 9) */
+   bool arg;                     /* a [[texture(n)]] argument itself, not an array's element nor an argument buffer's
+                                  * (a write at a level other than 0 reads that level's view: air_level_texture) */
    enum glsl_base_type base;     /* float, int or uint: what a read gives before narrowing */
    enum gl_access_qualifier access;
    nir_variable *var;
@@ -6944,6 +6948,66 @@ air_heap_index(struct air_tr *t, nir_def *slot, enum glsl_sampler_dim dim, bool 
    default: return slot;
    }
    return nir_bcsel(&t->b, nir_ieq_imm(&t->b, slot, 0), nir_imm_int(&t->b, (int)dummy), slot);
+}
+
+/* Round 20 (NVMTL_AIR_NIR_LEVEL_VIEWS): a write at a level other than 0 (neither the constant 0 nor undefined, which is
+ * Metal's default level) to a storage texture argument [[texture(n)]] writes the storage heap's element (set 2,
+ * binding NVMTL_AIR_NIR_HEAP_STORAGE, of the texture's image type) that the per-draw table's entry
+ * NVMTL_AIR_NIR_TABLE_TEXTURE0 + n names for that level, as the translator's images::storage_level_image: lo and hi
+ * the entry's low and high 32 bits, level 0 at lo & (slots - 1) (that slot's storage descriptor is the bound storage
+ * view, as a written texture array's element reads it), level L >= 1 at (hi & (slots - 1)) + L - 1 while L - 1 <
+ * hi >> 24 (the levels after the first the plugin made views of), any other at 0 (the typed dummy: the write is
+ * dropped), the level zero-extended to 32 bits, read non-uniform as every heap access here. NULL for a write at level
+ * 0. Refused without the flag, and for another texture (an array's element, an argument buffer's), which the
+ * translator writes at the bound view's first level whatever the level. */
+static bool air_is_zero(LLVMValueRef v);
+static nir_def *air_int32(struct air_tr *t, LLVMValueRef v);
+
+/* a [[texture(n)]] argument's own texture (air_texture.arg) */
+static void
+air_texture_mark_arg(void *x)
+{
+   ((struct air_texture *)x)->arg = true;
+}
+
+static struct air_texture *
+air_level_texture(struct air_tr *t, struct air_texture *x, LLVMValueRef lodv)
+{
+   if (!lodv || air_is_zero(lodv) || L.LLVMIsAUndefValue(lodv))
+      return NULL;
+   const uint32_t need = NVMTL_AIR_NIR_LEVEL_VIEWS | NVMTL_AIR_NIR_HEAP | NVMTL_AIR_NIR_ARGBUF;
+   if ((t->req->flags & need) != need)
+      unsupported(t, "a write to a level other than 0 of a storage texture (without the plugin's level views, "
+                     "NVMTL_AIR_NIR_LEVEL_VIEWS)");
+   if (!x->arg || x->heap_slot || x->absent || x->null || x->index >= 128)
+      unsupported(t, "a write to a level other than 0 of a storage texture that is not a [[texture(n)]] argument (the "
+                     "translator writes the bound view's first level)");
+   nir_builder *b = &t->b;
+   nir_def *level = air_int32(t, lodv);
+   if (level->num_components != 1)
+      unsupported(t, "a texture write whose level has %u components", level->num_components);
+   air_table_desc(t);
+   nir_deref_instr *d = nir_build_deref_cast(b, t->table, t->table_mode,
+                                             glsl_array_type(glsl_uint64_t_type(), NVMTL_AIR_NIR_TABLE_ENTRIES, 8), 0);
+   d->cast.align_mul = 16;
+   d->cast.align_offset = 0;
+   nir_def *word = nir_load_deref_with_access(b, nir_build_deref_array_imm(b, d, NVMTL_AIR_NIR_TABLE_TEXTURE0 + x->index),
+                                              ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   nir_def *lo = nir_u2u32(b, word), *hi = nir_u2u32(b, nir_ushr_imm(b, word, 32));
+   nir_def *first = nir_iand_imm(b, lo, NVMTL_AIR_NIR_HEAP_SLOTS - 1);
+   nir_def *after = nir_iand_imm(b, hi, NVMTL_AIR_NIR_HEAP_SLOTS - 1);
+   nir_def *count = nir_ushr_imm(b, hi, 24);
+   nir_def *above = nir_iadd_imm(b, level, -1);
+   nir_def *later = nir_bcsel(b, nir_ult(b, above, count), nir_iadd(b, after, above), nir_imm_int(b, 0));
+   nir_def *slot = nir_bcsel(b, nir_ieq_imm(b, level, 0), first, later);
+   struct air_texture *e = rzalloc(t->mem, struct air_texture);
+   *e = *x;
+   e->var = air_heap_var(t, NVMTL_AIR_NIR_HEAP_STORAGE, x->dim, x->array, x->base, false);
+   e->var->data.access = x->access;
+   e->heap_slot = air_heap_index(t, slot, x->dim, x->array);
+   /* the texture's own binding stays declared, as the translator's module keeps it */
+   air_mask_set(t->storage_mask, x->index);
+   return e;
 }
 
 /* the access operand (the last) of an air.read_texture_* / air.write_texture_* call: 2 write, 3 read_write */
@@ -7854,8 +7918,14 @@ air_texture_call(struct air_tr *t, const char *name, LLVMValueRef call, unsigned
       }
       if (!coord || !texel)
          unsupported(t, "%s with %u operands", name, nargs);
-      if (lodv && !air_is_zero(lodv))
-         unsupported(t, "a write to a level other than 0 of a storage texture");
+      if (x->dim == GLSL_SAMPLER_DIM_MS) {
+         if (lodv && !air_is_zero(lodv))
+            unsupported(t, "a write to a level other than 0 of a storage texture");
+      } else {
+         struct air_texture *lx = air_level_texture(t, x, lodv);
+         if (lx)
+            x = lx;
+      }
       nir_def *c = cube_layer ? air_append(b, nir_trim_vector(b, air_int32(t, coord), 2), cube_layer)
                               : nir_trim_vector(b, air_int32(t, coord), air_spatial(x));
       if (x->array && !cube_layer)
@@ -8610,6 +8680,24 @@ air_ib_scale(struct air_ibx *x, LLVMValueRef v, unsigned depth)
          return -1;
       return a + c;
    }
+   /* round 20, as the translator's: an inserted lane, or one taken out, spans what its lanes span (the larger of the
+    * inserted element's scale and the vector's; the vector's) */
+   if (op == OP_INSERTELEMENT) {
+      if (L.LLVMGetNumOperands(v) != 3)
+         return -1;
+      const int64_t a = air_ib_operand_scale(x, L.LLVMGetOperand(v, 0), depth);
+      if (a < 0)
+         return -1;
+      const int64_t e = air_ib_operand_scale(x, L.LLVMGetOperand(v, 1), depth);
+      if (e < 0)
+         return -1;
+      return a > e ? a : e;
+   }
+   if (op == OP_EXTRACTELEMENT) {
+      if (L.LLVMGetNumOperands(v) != 2)
+         return -1;
+      return air_ib_operand_scale(x, L.LLVMGetOperand(v, 0), depth);
+   }
    LLVMValueRef uses[64];
    const unsigned n = air_ib_uses(x, v, uses, ARRAY_SIZE(uses));
    int64_t scale = 0;
@@ -9161,8 +9249,10 @@ air_ib_slice_write(struct air_tr *t, const char *name, LLVMValueRef call, unsign
       unsupported(t, "air.write_imageblock_slice_to_texture on a texture that is not access::write or read_write");
    if (x->dim != GLSL_SAMPLER_DIM_2D || x->array != array)
       unsupported(t, "%s on a texture of another shape", name);
-   if (!air_is_zero(lod))
-      unsupported(t, "a write to a level other than 0 of a storage texture");
+   /* round 20: the slice to that level's view, its region gated by that view's size */
+   struct air_texture *lx = air_level_texture(t, x, lod);
+   if (lx)
+      x = lx;
    if (!L.LLVMIsAConstantInt(flag))
       unsupported(t, "an imageblock slice whose size is given or not at run time");
    if (!_mesa_set_search(ib->cells, cell))
