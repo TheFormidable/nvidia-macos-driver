@@ -1889,6 +1889,41 @@ rk21b_check(struct rrun *r)
       }
    return true;
 }
+/* ---- r_k21c (round 21, part C1b on the Mac): the helper called through a helper with branches, a selection left ---- */
+static float rk21c_w[4][4];
+/* rk21c_word = 37 << 25 | 5: mode 37 (`r = c * c + 38 / 64`), flags 1 (the selection after the switch taken: its
+ * condition c.w < 100 is the buffer's, which the fold does not know) */
+static const struct fcset fc_k21c = { 1, { { 0, 4, { 0x05, 0x00, 0x00, 0x4a } } } };
+static void
+rk21c_setup(struct rrun *r)
+{
+   setup_quad(r);
+   for (unsigned i = 0; i < 4; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk21c_w[i][c] = (float)(int)(rnd() % 16) / 64.0f;   /* sums below 1: the middle helper's branch not taken */
+   r->fbuf[0] = rbuf(rk21c_w, sizeof rk21c_w);
+}
+static bool
+rk21c_check(struct rrun *r)
+{
+   float a[4], q[4], v[4];
+   for (unsigned c = 0; c < 4; c++)
+      a[c] = rk21c_w[0][c] + rk21c_w[1][c] + rk21c_w[2][c] + rk21c_w[3][c];
+   static const float bias[4] = { 0.0625f, 0.125f, 0.1875f, 0.25f };
+   static const unsigned swz[4] = { 1, 0, 3, 2 }, rot[4] = { 2, 3, 0, 1 };
+   for (unsigned c = 0; c < 4; c++) {
+      q[c] = a[c] * a[c] + 38.0f / 64.0f;
+      q[c] = fabsf(q[c] * q[c] - a[swz[c]] * 0.125f) + bias[c];
+   }
+   for (unsigned c = 0; c < 4; c++)
+      v[c] = q[c] * q[c] * 0.5f + a[rot[c]] * 0.03125f;
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++)
+         if (!rwant(r, 0, px, py, v, 4, 1e-5f))
+            return false;
+   return true;
+}
+
 
 /* ---- r_k18c (round 18): a device buffer passed to a helper with branches, whose buffer part 2 of the port decides -- */
 
@@ -3468,6 +3503,12 @@ static const struct rtest rtests[] = {
      "ladder: nothing of it is planned): the translator splices it and its fold leaves the one case, and with round 21's "
      "part C1b the road reads that fold itself and decides the entry's constant buffer (no SPIR-V made: "
      "PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
+   { "r_k21c", "r_k21c", "rk21c_vs", "rk21c_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_k21c, NULL,
+     rk21c_setup, rk21c_check, "1e-5 (sums and products); the helper past the plan's budget called through a helper with "
+     "a selection, the switch's field passed on through that helper's parameter (the translator splices the middle "
+     "helper, then the call its body brought), and a selection left after the switch on the buffer's values: with round "
+     "21's part C1b on the Mac the road reads both and decides the entry's constant buffer (no SPIR-V made: "
+     "PLUGIN_RUN_NO_SPIRV=1)", .road = true },
    { "r_k18c", "r_k18c", "rk18c_vs", "rk18c_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk18c_setup,
      rk18c_check, "1e-6 (exact sums); a device buffer passed, as the entry's argument itself, to a helper with branches "
      "and a loop (not inlined by Apple's compiler) that reads it at the loop's counter and a constant: the emitter passes "

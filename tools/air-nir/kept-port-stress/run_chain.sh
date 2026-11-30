@@ -25,7 +25,7 @@ while IFS=$'\t' read -r f expect own fc; do
   MESA_SHADER_CACHE_DISABLE=true NVMTL_AIR_NIR_DEBUG=1 AIRSWEEP_KEPT_ALL=1 METAL2VULKAN_RETRY_DEBUG=1 \
     AIRSWEEP_SPV_DIR="$PWD/spv/$n" "$SW" --reflect "$NVK" "$LLVM" "$X" one.txt > "spv/$n/log.txt" 2>&1
   line=$(grep -m1 'kept buffers:' "spv/$n/log.txt")
-  part7=$(sed -n 's/.*part 7 \(0x[0-9a-f]*\|0\).*/\1/p' <<< "$line")
+  part7=$(sed -En 's/.*part 7 (0x[0-9a-f]+|0)[,)].*/\1/p' <<< "$line")  # ERE: BSD sed has no \| in a basic one
   why=$(sed -n 's/.*not ported: \(.*\))$/\1/p' <<< "$line")
   kself=$(grep -m1 '^KSELF' "spv/$n/log.txt" | awk -F'\t' '{print $NF}')
   if [ -n "$part7" ] && [ "$part7" != 0 ]; then said=chain

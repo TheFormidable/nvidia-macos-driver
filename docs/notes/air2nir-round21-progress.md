@@ -207,3 +207,33 @@ for BC1 endpoints (R in bits 15..11). They disagree, so the unpack stays refused
 evidence settles it on the Mac: compile `unpack_unorm565_to_float((ushort)0xF800)` with `metal -O2` and read the folded
 constant in the AIR, or find the definition of `air.unpack.unorm.rgb565` in the GPU compiler's runtime bitcode. If x is
 the high bits, the existing PACK is wrong on both roads too (tell Isaac before touching it).
+
+## On the Mac again (2026-11-30 17:32Z on, session 4)
+Validated and extended on the Mac, everything with the translator's own module as the oracle (KSELF, the construction's
+retry-debug line, the branch count of its module):
+- `run_chain.sh` needed one fix to run under BSD sed (`\|` is GNU only: "part 7" never matched). Then 156/0, as on Linux.
+- The desktop's real `mask_color` (6 records): `composite_color` is called by `composite`, a helper with branches, and
+  its `ShaderState` reaches it through `composite`'s parameters. `inline_selected_helpers` splices the entry's calls
+  only, so `composite` first, then the call its body brought, whose arguments are then the entry's values (its
+  parameters remapped, its elided extracts their objects). Ported: `air_k21_folds_up` reads the fold at every chain of
+  calls up to the entry, `air_k21_arg`/`air_k21_resolve` resolve a parameter or an extract of a spliced caller the same
+  way. 3 of 6 decided. The other 3 (`floating_point_color` on) keep `composite_color`'s last branch (opacity == 1 on a
+  runtime half): a triangle with its inferred merge. Ported: `air_k21_selection` (a triangle or a diamond of its own on
+  the helper's unfolded graph: `infer_branch_merges`' first arms give it its merge, no external entry, no other header
+  can take that merge) is left as an owned header. 6 of 6 decided, the same as the translator, construction 0.
+- gen_chain.py: the splice through a caller (via_helper_param, _twice, _struct, _field, _rebuilt, and their refusals)
+  and selections left (phi_hi now decided, left_triangle, left_triangle_false, left_two; left_shared and left_in_case
+  refused): 168 modules, failed 0, chain 94, refuse 72.
+- `r_k21b` compiled: Apple's compiler flattens the structure (the helper takes the mode as `i32`). Road with no SPIR-V,
+  SPIR-V road, the same bytes; the round's C1a NVK asks. New `r_k21c` (mask_color's shape): the same, and the cloud's
+  C1b-1 NVK asks.
+- B4: Apple's own AIR runtimes of macOS 10.14 (AMD's `runtime.amdil.bc`, Intel's `runtime.igc64.split`, from the 10.14.6
+  installer already on this Mac) define `air.unpack.unorm.rgb565` with x in bits 0..4: the translator's pack is right.
+  The unpack is now in the translator (`lower_unpack_rgb565`) and on the road (`air_pack`), card `unpack565` exact for
+  all 65536 values on both roads.
+- Looked at, not done: CoreAnimation's `fixed_frag_lpf_cpf` (WindowServer's one retry) stops at its `has_dest_2` gate (a
+  phi in the static initializer: the translator does not know it either); past it (a throwaway build) at `point_coord`,
+  then at "more than 128 blocks": the translator's construction of a large entry. The gradients (31 + 4 + 1 desktop
+  records) and `primitive_image` need the planner-rejected `primitive_distance` (the construction again), helpers with
+  `unreachable` and pointer parameters, the pointer phis of `sample_stops_binary`. The mesh pipeline's `m2v_mesh_vs`
+  stops at buffer 30's byte-addressed loads ("a buffer used, or indexed, in a way not ported").

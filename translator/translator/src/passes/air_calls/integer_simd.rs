@@ -1693,6 +1693,9 @@ pub(in crate::passes) fn lower_one(
     if name.starts_with("air.unpack.unorm.rgb9e5") {
         return lower_unpack_rgb9e5(ctx, res, rty, args);
     }
+    if name.starts_with("air.unpack.unorm.rgb565") {
+        return lower_unpack_rgb565(ctx, name, res, rty, args);
+    }
     if name.starts_with("air.unpack.") {
         return lower_unpack(ctx, name, res, rty, args);
     }

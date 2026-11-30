@@ -2991,6 +2991,44 @@ pack565_check(struct run *r)
    return true;
 }
 
+/* unpack565 (round 21): air.unpack.unorm.rgb565 to float3 and to half3 of every 16-bit value, as the translator
+ * unpacks it: x = (w & 31) / 31, y = (w >> 5 & 63) / 63, z = (w >> 11 & 31) / 31 (the layout of Apple's own AIR
+ * runtimes of macOS 10.14), the half form those floats narrowed (rounded to even) */
+static void
+unpack565_setup(struct run *r)
+{
+   slot(r, 0, 65536 * 16);
+   slot(r, 1, 65536 * 8);
+}
+/* each field times its maximum's rounded reciprocal: Apple's AMD runtime of 10.14 (runtime.amdil.bc) multiplies by
+ * 1/31 and 1/63 as floats, and a division by a constant compiles to that product here on both roads (the exact
+ * quotient differs from it in the last bit for 34 of the 96 fields: 17, 21, 25, 29 of 31, ...) */
+static void
+u565(uint32_t w, float *f)
+{
+   const volatile float r31 = 1.0f / 31.0f, r63 = 1.0f / 63.0f;   /* 0x3d042108, 0x3c820821 */
+   f[0] = (float)(w & 31u) * r31;
+   f[1] = (float)(w >> 5 & 63u) * r63;
+   f[2] = (float)(w >> 11 & 31u) * r31;
+}
+static bool
+unpack565_check(struct run *r)
+{
+   const float *out = S(r, 0);
+   const uint16_t *out_h = S(r, 1);
+   for (uint32_t w = 0; w < 65536; w++) {
+      float want[4] = { 0 };
+      u565(w, want);
+      const uint16_t want_h[4] = { f2h(want[0]), f2h(want[1]), f2h(want[2]), 0 };
+      if (memcmp(out + w * 4, want, sizeof want) || memcmp(out_h + w * 4, want_h, sizeof want_h))
+         return FAILF(r, "value 0x%04x: float (%.9g %.9g %.9g %g) half (%04x %04x %04x %04x), expected (%.9g %.9g %.9g) "
+                      "(%04x %04x %04x)", w, out[w * 4], out[w * 4 + 1], out[w * 4 + 2], out[w * 4 + 3], out_h[w * 4],
+                      out_h[w * 4 + 1], out_h[w * 4 + 2], out_h[w * 4 + 3], want[0], want[1], want[2], want_h[0],
+                      want_h[1], want_h[2]);
+   }
+   return true;
+}
+
 /* sample_bias_k (after 3.0.28): a kernel's sample with a bias, which the translator takes at level 0 (the bias
  * dropped), and with min_lod_clamp(1) too, the level then raised to 1 (FMax), on a 4x4 R32Float texture of three levels
  * whose texels all differ */
@@ -4576,6 +4614,7 @@ static const struct test tests[] = {
    { "tex_cube_write", NULL, "tex_cube_write", { 8, 8, 1 }, { 1, 1, 6 }, { 0 }, MUST_ROAD, NULL, tex_cubew_setup,
      tex_cubew_check },
    { "pack565", "pack565_bias", "pack565", { 64, 1, 1 }, { 1, 1, 1 }, { 0 }, MUST_ROAD, NULL, pack565_setup, pack565_check },
+   { "unpack565", "unpack565", "unpack565", { 64, 1, 1 }, { 1024, 1, 1 }, { 0 }, MUST_ROAD, NULL, unpack565_setup, unpack565_check },
    { "sample_bias_k", "pack565_bias", "sample_bias_k", { 16, 1, 1 }, { 1, 1, 1 }, { 0 }, MUST_ROAD, NULL, sbias_setup,
      sbias_check },
    { "tex_fence", NULL, "tex_fence", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, 0, NULL, tex_fence_setup, tex_fence_check },

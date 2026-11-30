@@ -302,8 +302,57 @@ b.end:
   %v.out = phi float [ %v.o1, %b.e1 ], [ %v.o2, %b.e2 ]
 '''
 case('phi_lo', 'chain', entry(call('i32 5, float %v.ef, i32 %v.d')), big(N, params='i32 %0, float %1, i32 %2', pre=PRE, post=POST))
-# the selector 40: the phi of the count is the call's value, the last branch stays
-case('phi_hi', 'refuse', entry(call('i32 40, float %v.ef, i32 %v.d')), big(N, params='i32 %0, float %1, i32 %2', pre=PRE, post=POST))
+# the selector 40: the phi of the count is the call's value, the last branch stays: a diamond of its own, which keeps
+# its inferred merge (round 21 on the Mac: decided, the translator's module holds that branch)
+case('phi_hi', 'chain', entry(call('i32 40, float %v.ef, i32 %v.d')), big(N, params='i32 %0, float %1, i32 %2', pre=PRE, post=POST),
+     own=2)
+# selections left on a value the fold does not know (composite_color's last one: floating_point_color and the
+# opacity): a triangle either way round, two in a row, a diamond; and shapes that are not a selection of their own
+TRI = '''  %v.t = fcmp fast ogt float %v.phi, 1.000000e+00
+  br i1 %v.t, label {a}, label {b}
+b.e1:
+  %v.o1 = fmul fast float %v.phi, 3.000000e+00
+  br label %b.end
+b.end:
+  %v.out = phi float [ %v.o1, %b.e1 ], [ %v.phi, %b.merge ]
+'''
+case('left_triangle', 'chain', entry(call('i32 5, float %v.ef')), big(N, post=TRI.format(a='%b.e1', b='%b.end')), own=2)
+case('left_triangle_false', 'chain', entry(call('i32 5, float %v.ef')), big(N, post=TRI.format(a='%b.end', b='%b.e1')),
+     own=2)
+TRI2 = TRI.format(a='%b.e1', b='%b.end').replace('%v.out =', '%v.out1 =') + '''  %v.t2 = fcmp fast olt float %v.out1, 5.000000e-01
+  br i1 %v.t2, label %b.f1, label %b.f2
+b.f1:
+  %v.p1 = fadd fast float %v.out1, 1.000000e+00
+  br label %b.end2
+b.f2:
+  %v.p2 = fmul fast float %v.out1, 5.000000e-01
+  br label %b.end2
+b.end2:
+  %v.out = phi float [ %v.p1, %b.f1 ], [ %v.p2, %b.f2 ]
+'''
+case('left_two', 'chain', entry(call('i32 5, float %v.ef')), big(N, post=TRI2), own=3)
+# a branch into a case block (no selection of its own) on a select of booleans: folded where the select's condition is
+# a constant (forward_eval's OpSelect: the arm, here false), refused where the arm it picks is the buffer's
+SELB = ('  %v.k = icmp eq i32 %0, {k}\n  %v.rt = fcmp fast ogt float %1, 2.000000e+00\n'
+        '  %v.s = select i1 %v.k, i1 %v.rt, i1 false\n  br i1 %v.s, label %b.k3, label %b.sw\nb.sw:\n')
+case('select_bool', 'chain', entry(call('i32 5, float %v.ef')), big(N, pre=SELB.format(k='999')))
+case('select_bool_live', 'refuse', entry(call('i32 5, float %v.ef')), big(N, pre=SELB.format(k='5')))
+# one target entered from another block left too: no selection of its own (its merge is not known here)
+SHARED = '''  %v.t = fcmp fast ogt float %v.phi, 1.000000e+00
+  br i1 %v.t, label %b.e1, label %b.e2
+b.e2:
+  %v.t2 = fcmp fast olt float %v.phi, 5.000000e-01
+  br i1 %v.t2, label %b.e1, label %b.end
+b.e1:
+  %v.o1 = fmul fast float %v.phi, 3.000000e+00
+  br label %b.end
+b.end:
+  %v.out = phi float [ %v.o1, %b.e1 ], [ %v.phi, %b.e2 ]
+'''
+case('left_shared', 'refuse', entry(call('i32 5, float %v.ef')), big(N, post=SHARED))
+# a diamond in the case the constant picks, whose arms go to the switch's merge (entered by every case): refused
+case('left_in_case', 'refuse', entry(call('i32 37, float %v.ef')),
+     big(N, case_extra={37: diamond(37, '  %v.q37 = fcmp fast ogt float %1, 2.000000e+00\n')}))
 # two calls; one of them with a value read from memory
 case('two_calls', 'chain', entry(call('i32 5, float %v.ef', 'r0') + call('i32 44, float %v.r0')), big(N))
 case('two_calls_var', 'refuse', entry(call('i32 5, float %v.ef', 'r0') + call('i32 %v.d, float %v.r0')), big(N))
@@ -378,8 +427,9 @@ b.out:
             'local_unnamed_addr #0 {\n' + number(4, body))
 
 
-def mid(sel):
-    """A helper with a selection that calls the helper `big` in its last block (float %0, i32 %1)."""
+def mid(sel, ty='i32', pre='', arg=None):
+    """A helper with a selection that calls the helper `big` in its last block (float %0, `ty` %1); `arg`: big's first
+    argument (`ty` sel by default), `pre`: text at the start of the last block."""
     body = '''  %v.c = fcmp fast ogt float %0, 2.000000e+00
   br i1 %v.c, label %b.a, label %b.m
 b.a:
@@ -387,11 +437,11 @@ b.a:
   br label %b.m
 b.m:
   %v.x = phi float [ %v.h, %b.a ], [ %0, %2 ]
-  %v.r = tail call fastcc float @big(i32 ''' + sel + ''', float %v.x)
+''' + pre + '''  %v.r = tail call fastcc float @big(''' + (arg or ty + ' ' + sel) + ''', float %v.x)
   ret float %v.r
 }
 '''
-    return 'define internal fastcc float @mid(float %0, i32 %1) unnamed_addr #1 {\n' + number(2, body)
+    return 'define internal fastcc float @mid(float %0, ' + ty + ' %1) unnamed_addr #1 {\n' + number(2, body)
 
 
 case('flat', 'chain', entry_flat(call('i32 5, float %v.ef')), big(N), own=0)
@@ -401,8 +451,28 @@ case('loop_body', 'chain', entry_loop(call('i32 5, float %v.w')), big(N))
 case('loop_body_var', 'refuse', entry_loop(call('i32 %v.d, float %v.w')), big(N))
 MIDCALL = '  %v.r = tail call fastcc float @mid(float %v.ef, i32 5)\n'
 case('via_helper', 'chain', entry(MIDCALL), mid('7') + big(N), own=2)
-# the selector the middle helper's own parameter: a literal only once both are spliced, which the port does not read
-case('via_helper_param', 'refuse', entry(MIDCALL), mid('%1') + big(N))
+# the selector the middle helper's own parameter: a literal once both are spliced (the middle one first: the entry's
+# calls are spliced, then the calls its body brought), read through the middle helper's call (round 21, on the Mac)
+case('via_helper_param', 'chain', entry(MIDCALL), mid('%1') + big(N), own=2)
+case('via_helper_param_var', 'refuse', entry('  %v.r = tail call fastcc float @mid(float %v.ef, i32 %v.d)\n'),
+     mid('%1') + big(N))
+# the middle helper called twice: each of its calls a splice of its own, each must fold
+MID2 = ('  %v.r1 = tail call fastcc float @mid(float %v.ef, i32 5)\n'
+        '  %v.r2 = tail call fastcc float @mid(float %v.r1, i32 {two})\n  %v.r = fadd fast float %v.r1, %v.r2\n')
+case('via_helper_param_twice', 'chain', entry(MID2.format(two='900')), mid('%1') + big(N), own=3)
+case('via_helper_param_twice_var', 'refuse', entry(MID2.format(two='%v.d')), mid('%1') + big(N))
+# a structure passed on unchanged (composite_color's ShaderState, from composite): the extract in the helper past the
+# budget elided through the middle helper's parameter to the entry's insertvalue
+MIDS = '  %v.r = tail call fastcc float @mid(float %v.ef, %S %v.s2)\n'
+BIGS = dict(params='%S %0, float %1', pre='  %v.f = extractvalue %S %0, 0\n', sel='%v.f')
+case('via_helper_struct', 'chain', entry(ST.format(sel='9') + MIDS), mid('%1', ty='%S') + big(N, **BIGS), own=2)
+case('via_helper_struct_var', 'refuse', entry(ST.format(sel='%v.d') + MIDS), mid('%1', ty='%S') + big(N, **BIGS))
+# the middle helper extracts the field itself (its splice elides that extract) and passes the integer on
+case('via_helper_struct_field', 'chain', entry(ST.format(sel='9') + MIDS),
+     mid('%1', ty='%S', pre='  %v.g = extractvalue %S %1, 0\n', arg='i32 %v.g') + big(N), own=2)
+# the middle helper rebuilds the structure from its parameter's field: an insert chain through a spliced parameter
+case('via_helper_struct_rebuilt', 'chain', entry(ST.format(sel='9') + MIDS),
+     mid('%1', ty='%S', pre='  %v.t1 = insertvalue %S %1, float %0, 1\n', arg='%S %v.t1') + big(N, **BIGS), own=2)
 
 
 # ---- function constants: the selector out of the request's constants, read through the folding view (air_k18_*)

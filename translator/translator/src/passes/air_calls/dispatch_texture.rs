@@ -1131,6 +1131,92 @@ pub(in crate::passes) fn lower_unpack_rgb10a2(
     Ok(out)
 }
 
+/// air.unpack.unorm.rgb565.v3f32/v3f16: x in bits 0..4, y in 5..10, z in 11..15, as lower_pack_rgb565 packs them
+/// (the layout Apple's own AIR runtimes of macOS 10.14 give the intrinsic: AMDShared.bundle runtime.amdil.bc and
+/// AppleIntelGraphicsShared.bundle runtime.igc64.split), each field over its maximum (31, 63, 31) as
+/// lower_unpack_rgb10a2 divides; the 16-bit operand widened to 32 bits first, a half result narrowed after.
+pub(in crate::passes) fn lower_unpack_rgb565(
+    ctx: &mut Ctx,
+    name: &str,
+    res: Word,
+    rty: Word,
+    args: &[Word],
+) -> Result<Vec<Instruction>, String> {
+    if args.len() != 1 {
+        return Err(format!("{name} expects 1 operand"));
+    }
+    let arg_ty = value_result_type(ctx, args[0])
+        .ok_or_else(|| format!("{name} operand has no result type"))?;
+    let width = int_scalar_width(ctx, arg_ty);
+    if width != Some(16) && width != Some(32) {
+        return Err(format!("{name} operand is not a 16-bit integer"));
+    }
+    let uint_ty = ctx.ty_uint();
+    let float_ty = ctx.ty_float();
+    let v_float = ctx.ty_vecf(3);
+    let mut out = Vec::new();
+    let mut word = args[0];
+    if width == Some(16) {
+        let widened = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::UConvert,
+            Some(uint_ty),
+            Some(widened),
+            vec![Operand::IdRef(word)],
+        ));
+        word = widened;
+    }
+    let c31 = ctx.const_float(31.0);
+    let c63 = ctx.const_float(63.0);
+    let mut comps = Vec::with_capacity(3);
+    for (shift, mask, div) in [(0u32, 0x1Fu32, c31), (5, 0x3F, c63), (11, 0x1F, c31)] {
+        let mut val = word;
+        if shift != 0 {
+            let sh = ctx.const_uint(shift);
+            let shifted = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::ShiftRightLogical,
+                Some(uint_ty),
+                Some(shifted),
+                vec![Operand::IdRef(val), Operand::IdRef(sh)],
+            ));
+            val = shifted;
+        }
+        let maskc = ctx.const_uint(mask);
+        let masked = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::BitwiseAnd,
+            Some(uint_ty),
+            Some(masked),
+            vec![Operand::IdRef(val), Operand::IdRef(maskc)],
+        ));
+        let asf = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::ConvertUToF,
+            Some(float_ty),
+            Some(asf),
+            vec![Operand::IdRef(masked)],
+        ));
+        let comp = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::FDiv,
+            Some(float_ty),
+            Some(comp),
+            vec![Operand::IdRef(asf), Operand::IdRef(div)],
+        ));
+        comps.push(comp);
+    }
+    let (vec_res, narrow) = narrowed_unpack_result(ctx, res, rty);
+    out.push(Instruction::new(
+        Op::CompositeConstruct,
+        Some(v_float),
+        Some(vec_res),
+        comps.iter().map(|c| Operand::IdRef(*c)).collect(),
+    ));
+    out.extend(narrow);
+    Ok(out)
+}
+
 pub(in crate::passes) fn lower_unpack_rg11b10f(
     ctx: &mut Ctx,
     res: Word,

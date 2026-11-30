@@ -5,7 +5,7 @@
 # translator module (an AIRSWEEP_SPV_DIR file), the number of ids its indices reach as kept_facts.py data_dependent
 # walks them (no budget) and the first data sources found (loads by storage class, image ops, calls)
 import sys, struct
-sys.path.insert(0, '/Users/ike/nullmoth-claude/air2nir/src/tools/air-nir')
+import os; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kept_facts as K
 ops, kinds = K.load_grammar(sys.argv[1])
 b = open(sys.argv[2], 'rb').read()

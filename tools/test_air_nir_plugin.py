@@ -532,8 +532,9 @@ with tempfile.TemporaryDirectory() as d:
 
 # round 20: the plugin's mesh lowering against the translator's (tools/test_mesh_lower.c), with NVMTL_TEST_TRANSLATOR and
 # NVMTL_TEST_MESH_CASES ("mesh.ll<TAB>entry<TAB>mode<TAB>cap[<TAB>object.ll<TAB>object entry]" lines)
-arm("nvmtlMeshVariant lowers with nvmtl_mesh_lower_text on the road, the translator where it declines, its stages made lazily",
-    'nvmtl_mesh_lower_text(of ? of->_air.UTF8String' in src["plugin/NVMTLDevice.m"] and
+arm("nvmtlMeshVariant lowers with nvmtl_mesh_lower_text_fc (round 21: with the pipeline's constants) on the road, the "
+    "translator where it declines, its stages made lazily",
+    'nvmtl_mesh_lower_text_fc(of ? of->_air.UTF8String' in src["plugin/NVMTLDevice.m"] and
     'f->_meshText = YES;' in src["plugin/NVMTLDevice.m"] and
     'if (nvmtl_air_nir_on() && nvmtl_air_nir_lazy(f)) return f;' in src["plugin/NVMTLDevice.m"] and
     '} else if (f->_meshText) {' in src["plugin/NVMTLAirNir.m"])
