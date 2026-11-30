@@ -728,8 +728,9 @@ run_test(const struct test *t)
       id cfn = ps ? stage_made(ps, fn, "_function") : fn;
       Ivar lazy = cfn ? class_getInstanceVariable(object_getClass(cfn), "_spirvLazy") : NULL;
       const bool none = lazy && *((const BOOL *)(__bridge void *)cfn + ivar_getOffset(lazy));
-      if (!ps || !none) {
-         printf("%-16s FAIL     %s (not dispatched)\n", name, !ps ? "no pipeline" :
+      const char *made = none ? spirv_made(cfn) : NULL;   /* round 20: with PLUGIN_RUN_NO_LINK_XL=1, the link's maker too */
+      if (!ps || !none || made) {
+         printf("%-16s FAIL     %s (not dispatched)\n", name, !ps ? "no pipeline" : made ? made :
                 lazy ? "its SPIR-V was made: the translator ran for it" : "the plugin's function has no _spirvLazy");
          fprintf(tsv, "%s\t%s\tFAIL\t%.3f\t%.3f\t%.3f\t\t\t0\tthe translator ran\n", name, road_name, lib_ms, fn_ms, ps_ms);
          [ps release]; [fn release]; [lib release];
