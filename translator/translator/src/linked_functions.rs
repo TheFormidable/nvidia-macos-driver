@@ -1384,7 +1384,12 @@ pub(crate) fn disambiguate_named_types(output: &str, module: &str) -> String {
         };
         let mut k = 0usize;
         let fresh = loop {
-            let candidate = format!("{name}.linked{k}");
+            // round 20: a quoted name keeps the suffix inside its quotes (`%"a::b".linked0` is no LLVM name, and the
+            // AIR-to-NIR frontend parses the linked text with LLVM)
+            let candidate = match name.strip_prefix("%\"").and_then(|inner| inner.strip_suffix('"')) {
+                Some(inner) if !inner.is_empty() => format!("%\"{inner}.linked{k}\""),
+                _ => format!("{name}.linked{k}"),
+            };
             if !taken(&candidate) {
                 break candidate;
             }
@@ -2729,6 +2734,18 @@ fn split_top_level(text: &str, delimiter: char) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clashing_quoted_type_name_is_renamed_inside_its_quotes() {
+        // RenderBox's custom effects each define %"struct.RB::Layer" with their own fields: the renamed type must stay
+        // an LLVM name, %"struct.RB::Layer.linked0", not %"struct.RB::Layer".linked0
+        let output = "%\"struct.RB::Layer\" = type { i32 }\ndefine void @main() {\n  ret void\n}\n";
+        let module = "%\"struct.RB::Layer\" = type { float, float }\ndefine void @fx(ptr %p) {\n  %v = load %\"struct.RB::Layer\", ptr %p\n  ret void\n}\n";
+        let renamed = disambiguate_named_types(output, module);
+        assert!(renamed.contains("%\"struct.RB::Layer.linked0\" = type { float, float }"), "{renamed}");
+        assert!(renamed.contains("load %\"struct.RB::Layer.linked0\", ptr %p"), "{renamed}");
+        assert!(!renamed.contains("\".linked"), "{renamed}");
+    }
 
     #[test]
     fn a_runtime_table_lookup_indexes_the_table_through_its_pointer_type_alone() {

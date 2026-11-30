@@ -405,7 +405,12 @@ static char *nvlr_disambiguate_types(const char *output, const char *module)
             if (!clashes || renamed) continue;
             for (size_t k = 0;; k++) {
                 char cand[1024];
-                if ((size_t)snprintf(cand, sizeof cand, "%s.linked%zu", mn.v[i], k) >= sizeof cand) { k = (size_t)-1; break; }
+                /* round 20: a quoted name keeps its suffix inside the quotes (%"a::b".linked0 is no LLVM name) */
+                const size_t ml = strlen(mn.v[i]);
+                const int quoted = ml >= 3 && mn.v[i][0] == '%' && mn.v[i][1] == '"' && mn.v[i][ml - 1] == '"';
+                const int w = quoted ? snprintf(cand, sizeof cand, "%.*s.linked%zu\"", (int)(ml - 1), mn.v[i], k)
+                                     : snprintf(cand, sizeof cand, "%s.linked%zu", mn.v[i], k);
+                if ((size_t)w >= sizeof cand) { k = (size_t)-1; break; }
                 int taken = strstr(output, cand) || strstr(module, cand);
                 for (size_t j = 0; !taken && j < hn.n; j++) taken = !strcmp(hn.v[j], cand);
                 for (size_t j = 0; !taken && j < mn.n; j++) taken = !strcmp(mn.v[j], cand);
