@@ -4075,6 +4075,46 @@ ib_own_check(struct run *r)
    return true;
 }
 
+
+/* ---- round 20: simdgroup_matrix_8x8 (metal/sgmat.metal) ------------------------------------------------------------
+ * Four SIMD groups (two per threadgroup), each with its own A and B: D = A * B^T(loaded transposed) + 0.5, stored as
+ * is, and E = A * diag(2) + 0, stored transposed. Every element is the CPU's chain of fused multiply-adds in k order,
+ * compared bit for bit. */
+static void
+sgmat_setup(struct run *r)
+{
+   float *a = slot(r, 0, 4 * 64 * 4), *bm = slot(r, 1, 4 * 64 * 4);
+   for (unsigned i = 0; i < 4 * 64; i++) {
+      a[i] = rndf(-2.0f, 2.0f);
+      bm[i] = rndf(-2.0f, 2.0f);
+   }
+   slot(r, 2, 4 * 128 * 4);
+}
+
+static bool
+sgmat_check(struct run *r)
+{
+   const float *a = S(r, 0), *bm = S(r, 1), *out = S(r, 2);
+   for (unsigned m = 0; m < 4; m++) {
+      const float *A = a + m * 64, *Bt = bm + m * 64;
+      for (unsigned row = 0; row < 8; row++)
+         for (unsigned col = 0; col < 8; col++) {
+            float d = 0.5f, e = 0.0f;
+            for (unsigned k = 0; k < 8; k++) {
+               d = fmaf(A[row * 8 + k], Bt[col * 8 + k], d);   /* B[k][col], loaded transposed: bm[col * 8 + k] */
+               e = fmaf(A[row * 8 + k], k == col ? 2.0f : 0.0f, e);
+            }
+            const float gd = out[m * 128 + row * 8 + col], ge = out[m * 128 + 64 + col * 8 + row];
+            if (memcmp(&gd, &d, 4))
+               return FAILF(r, "matrix %u D[%u][%u] = %.9g (0x%08x), expected %.9g (0x%08x)", m, row, col, gd,
+                            *(const uint32_t *)&gd, d, *(const uint32_t *)&d);
+            if (memcmp(&ge, &e, 4))
+               return FAILF(r, "matrix %u E^T[%u][%u] = %.9g, expected %.9g", m, col, row, ge, e);
+         }
+   }
+   return true;
+}
+
 static const struct test tests[] = {
    { "fmath", NULL, "fmath", { 64, 1, 1 }, { 64, 1, 1 }, { 0 }, 0, NULL, fmath_setup, fmath_check },
    { "fmath_precise", NULL, "fmath_precise", { 64, 1, 1 }, { 64, 1, 1 }, { 0 }, 0, NULL, fmath_setup, fmath_check },
@@ -4123,6 +4163,7 @@ static const struct test tests[] = {
    { "ib_uint", "ib_slice", "ib_uint", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_uint_setup, ib_uint_check },
    { "ib_cross", "ib_slice", "ib_cross", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_out_setup, ib_cross_check },
    { "ib_own", "ib_slice", "ib_own", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_out_setup, ib_own_check },
+   { "sgmat_mac", "sgmat", "sgmat_mac", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, sgmat_setup, sgmat_check },
    { "fc_kernel_a", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, 0, &fc_a, fc_kernel_setup, fc_kernel_check },
    { "fc_argindex", NULL, "fc_argindex", { 8, 8, 1 }, { 1, 1, 1 }, { 0 }, 0, &fc_argidx, fc_argindex_setup, fc_argindex_check },
    { "fc_kernel_b", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, 0, &fc_b, fc_kernel_setup, fc_kernel_check },

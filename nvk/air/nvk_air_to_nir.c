@@ -637,6 +637,7 @@ struct air_type {
    unsigned bits;          /* of one component in NIR; 1 for a bool */
    unsigned width;         /* of the LLVM integer: an i24 is 24 bits held zero-extended in 32 */
    unsigned components;
+   bool mat8;              /* round 20: a <64 x T> simdgroup_matrix_8x8, held as its lane's two elements (air_mat8_call) */
    bool is_float;
    bool is_pointer;
    unsigned address_space;
@@ -649,6 +650,10 @@ air_type_of(struct air_tr *t, LLVMTypeRef ty)
    if (L.LLVMGetTypeKind(ty) == TY_VECTOR) {
       r.components = L.LLVMGetVectorSize(ty);
       ty = L.LLVMGetElementType(ty);
+      if (r.components == 64 && (L.LLVMGetTypeKind(ty) == TY_HALF || L.LLVMGetTypeKind(ty) == TY_FLOAT)) {
+         r.components = 2;   /* round 20: a simdgroup_matrix_8x8, its lane's two elements (air_mat8_call) */
+         r.mat8 = true;
+      }
       if (r.components < 1 || (r.components > 4 && r.components != 8 && r.components != 16))
          unsupported(t, "a vector of %u components", r.components);
    }
@@ -1467,6 +1472,8 @@ static struct air_val *air_texarray_load(struct air_tr *t, struct air_val *ptr);
 static struct air_val *
 air_load_val(struct air_tr *t, struct air_val *ptr, LLVMTypeRef lty, uint32_t align)
 {
+   if (L.LLVMGetTypeKind(lty) == TY_VECTOR && L.LLVMGetVectorSize(lty) == 64)
+      unsupported(t, "a simdgroup matrix held in memory (round 20: the lane's two elements are its value here)");
    nir_builder *b = &t->b;
    if (ptr->kind == AIR_TEXARRAY) {
       if (L.LLVMGetTypeKind(lty) != TY_POINTER)
@@ -1519,6 +1526,8 @@ air_load(struct air_tr *t, LLVMValueRef inst, struct air_val *ptr, LLVMTypeRef l
 static void
 air_store_val(struct air_tr *t, struct air_val *ptr, struct air_val *val, LLVMTypeRef lty, uint32_t align)
 {
+   if (L.LLVMGetTypeKind(lty) == TY_VECTOR && L.LLVMGetVectorSize(lty) == 64)
+      unsupported(t, "a simdgroup matrix held in memory (round 20: the lane's two elements are its value here)");
    nir_builder *b = &t->b;
    if (air_is_aggregate(lty)) {
       unsigned n = air_num_elems(t, lty);
@@ -9245,6 +9254,236 @@ air_ib_slice_write(struct air_tr *t, const char *name, LLVMValueRef call, unsign
    b->cursor = nir_after_block(done);
 }
 
+/* ---- simdgroup_matrix_8x8 (round 20) ----------------------------------------------------------------------------
+ * As the translator lowers it without its cooperative-matrix path (passes/air_calls/matrix.rs: _load, _store,
+ * _init_diag, _init_filled and lower_simdgroup_matrix_8x8_mac's shuffles): a <64 x T> value holds the lane's own two
+ * elements in its lanes 0 and 1 (the rest undef), here a 2-component value (air_type_of's mat8). The lane l of its
+ * 32-wide SIMD group owns row ((l >> 1) & 3) | ((l >> 2) & 4) and columns col0 = ((l & 1) << 1) | ((l >> 1) & 4) and
+ * col0 | 1. A multiply-accumulate whose A and B are half is the translator's cooperative-matrix path (mat8_mma_eligible,
+ * unless NVMTL_MATRIX8_SHUFFLE is set): refused. */
+struct air_mat8_lane { nir_def *sl, *base, *row, *col0; };
+
+static struct air_mat8_lane
+air_mat8_lane(nir_builder *b)
+{
+   struct air_mat8_lane l;
+   nir_def *sg = nir_load_subgroup_invocation(b);
+   l.sl = nir_iand_imm(b, sg, 31);
+   l.base = nir_isub(b, sg, l.sl);
+   l.row = nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, l.sl, 1), 3), nir_iand_imm(b, nir_ushr_imm(b, l.sl, 2), 4));
+   l.col0 = nir_ior(b, nir_ishl_imm(b, nir_iand_imm(b, l.sl, 1), 1), nir_iand_imm(b, nir_ushr_imm(b, l.sl, 1), 4));
+   return l;
+}
+
+/* the element type of a <64 x T> operand (16 or 32-bit float) */
+static unsigned
+air_mat8_bits(struct air_tr *t, LLVMTypeRef ty, const char *what)
+{
+   if (L.LLVMGetTypeKind(ty) != TY_VECTOR || L.LLVMGetVectorSize(ty) != 64)
+      unsupported(t, "air.simdgroup_matrix %s is not a 64-lane composite", what);
+   const unsigned k = L.LLVMGetTypeKind(L.LLVMGetElementType(ty));
+   if (k != TY_HALF && k != TY_FLOAT)
+      unsupported(t, "air.simdgroup_matrix %s of an element other than half or float", what);
+   return k == TY_HALF ? 16 : 32;
+}
+
+/* a block's addressing (MatrixBlockAddress): the element (row, col) is (row + row origin) * row stride + (col + col
+ * origin) * col stride elements past the pointer, in the index type ib */
+struct air_mat8_addr { nir_def *col_stride, *row_stride, *col_origin, *row_origin; unsigned ib; };
+
+/* simdgroup_matrix_address_for_call: the descriptor ABI (dims, <2 x iN> strides, [<2 x iN> origin]) or the classic
+ * one (iN elements_per_row, <2 x iN> origin, i1 transpose) */
+static struct air_mat8_addr
+air_mat8_address(struct air_tr *t, LLVMValueRef call, unsigned first, const char *what)
+{
+   nir_builder *b = &t->b;
+   const unsigned nargs = L.LLVMGetNumArgOperands(call);
+   struct air_mat8_addr a;
+   if (nargs < first + 1)
+      unsupported(t, "air.simdgroup_matrix_8x8_%s has no descriptor operands", what);
+   LLVMValueRef d0 = L.LLVMGetOperand(call, first);
+   if (L.LLVMGetTypeKind(L.LLVMTypeOf(d0)) == TY_VECTOR) {
+      if (nargs < first + 2)
+         unsupported(t, "air.simdgroup_matrix_8x8_%s descriptor ABI needs a stride vector", what);
+      LLVMValueRef st = L.LLVMGetOperand(call, first + 1);
+      LLVMTypeRef sty = L.LLVMTypeOf(st);
+      if (L.LLVMGetTypeKind(sty) != TY_VECTOR || L.LLVMGetVectorSize(sty) < 2 || L.LLVMGetTypeKind(L.LLVMGetElementType(sty)) != TY_INTEGER)
+         unsupported(t, "simdgroup_matrix stride descriptor is not two-component");
+      a.ib = L.LLVMGetIntTypeWidth(L.LLVMGetElementType(sty));
+      nir_def *sv = air_def(t, st);
+      a.col_stride = nir_channel(b, sv, 0);
+      a.row_stride = nir_channel(b, sv, 1);
+      if (nargs >= first + 3) {
+         LLVMValueRef org = L.LLVMGetOperand(call, first + 2);
+         if (L.LLVMTypeOf(org) != sty)
+            unsupported(t, "simdgroup_matrix origin is not the strides' type");
+         nir_def *ov = air_def(t, org);
+         a.col_origin = nir_channel(b, ov, 0);
+         a.row_origin = nir_channel(b, ov, 1);
+      } else {
+         a.col_origin = a.row_origin = nir_imm_intN_t(b, 0, a.ib);
+      }
+   } else {
+      if (nargs < first + 3)
+         unsupported(t, "air.simdgroup_matrix_8x8_%s classic ABI expects (i64 elements_per_row, <2 x i64> origin, i1 transpose)", what);
+      LLVMValueRef epr = d0, origin = L.LLVMGetOperand(call, first + 1), transpose = L.LLVMGetOperand(call, first + 2);
+      LLVMTypeRef oty = L.LLVMTypeOf(origin);
+      if (L.LLVMGetTypeKind(oty) != TY_VECTOR || L.LLVMGetVectorSize(oty) < 2 || L.LLVMGetTypeKind(L.LLVMGetElementType(oty)) != TY_INTEGER)
+         unsupported(t, "simdgroup_matrix origin is not two-component");
+      if (L.LLVMTypeOf(epr) != L.LLVMGetElementType(oty))
+         unsupported(t, "simdgroup_matrix elements_per_row is not the origin's integer type");
+      a.ib = L.LLVMGetIntTypeWidth(L.LLVMGetElementType(oty));
+      nir_def *o = air_def(t, origin);
+      a.col_origin = nir_channel(b, o, 0);
+      a.row_origin = nir_channel(b, o, 1);
+      a.row_stride = air_def(t, epr);
+      a.col_stride = nir_imm_intN_t(b, 1, a.ib);
+      if (!L.LLVMIsAConstantInt(transpose)) {
+         nir_def *tr = air_def(t, transpose);
+         nir_def *cs = nir_bcsel(b, tr, a.row_stride, a.col_stride), *rs = nir_bcsel(b, tr, a.col_stride, a.row_stride);
+         nir_def *co = nir_bcsel(b, tr, a.row_origin, a.col_origin), *ro = nir_bcsel(b, tr, a.col_origin, a.row_origin);
+         a.col_stride = cs; a.row_stride = rs; a.col_origin = co; a.row_origin = ro;
+      } else if (L.LLVMConstIntGetZExtValue(transpose)) {
+         nir_def *x = a.col_stride; a.col_stride = a.row_stride; a.row_stride = x;
+         x = a.col_origin; a.col_origin = a.row_origin; a.row_origin = x;
+      }
+   }
+   if (a.ib != 32 && a.ib != 64)
+      unsupported(t, "a simdgroup_matrix index of %u bits", a.ib);
+   return a;
+}
+
+/* simdgroup_matrix_elem_ptr: the element (row, col) (MatrixBlockAddress::axis: the coordinate widened, sign-extended to
+ * 64 bits, the origin added, times the stride) */
+static struct air_val *
+air_mat8_elem(struct air_tr *t, LLVMValueRef ptrv, const struct air_mat8_addr *a, unsigned bits, nir_def *row, nir_def *col)
+{
+   nir_builder *b = &t->b;
+   struct air_val *ptr = air_get(t, ptrv);
+   if (ptr->kind != AIR_GLOBAL && ptr->kind != AIR_SHARED && ptr->kind != AIR_SSBO)
+      unsupported(t, "an air.simdgroup_matrix block that is not in device, constant or threadgroup memory");
+   nir_def *r = a->ib == 32 ? row : nir_i2i64(b, row), *c = a->ib == 32 ? col : nir_i2i64(b, col);
+   nir_def *index = nir_iadd(b, nir_imul(b, nir_iadd(b, r, a->row_origin), a->row_stride),
+                             nir_imul(b, nir_iadd(b, c, a->col_origin), a->col_stride));
+   const unsigned pb = ptr->kind == AIR_SSBO ? ptr->def->bit_size : air_vdef(t, ptr)->bit_size;
+   nir_def *off = nir_imul_imm(b, air_resize(b, index, pb, true), bits / 8);
+   return air_derive(air_make(t, nir_iadd(b, ptr->def, off), ptr->kind, bits / 8), ptr, off);
+}
+
+static bool
+air_mat8_call(struct air_tr *t, const char *name, LLVMValueRef call)
+{
+   if (!air_starts(name, "air.simdgroup_matrix_8x8_"))
+      return false;
+   nir_builder *b = &t->b;
+   const unsigned nargs = L.LLVMGetNumArgOperands(call);
+   if (air_starts(name, "air.simdgroup_matrix_8x8_load.")) {
+      const unsigned bits = air_mat8_bits(t, L.LLVMTypeOf(call), "load result");
+      const struct air_mat8_addr ad = air_mat8_address(t, call, 1, "load");
+      struct air_mat8_lane l = air_mat8_lane(b);
+      nir_def *v[2];
+      for (unsigned slot = 0; slot < 2; slot++) {
+         nir_def *col = slot ? nir_ior_imm(b, l.col0, 1) : l.col0;
+         v[slot] = air_load_mem(t, air_mat8_elem(t, L.LLVMGetOperand(call, 0), &ad, bits, l.row, col), 1, bits, bits / 8);
+      }
+      air_set(t, call, nir_vec2(b, v[0], v[1]), AIR_VALUE, 0);
+      return true;
+   }
+   if (air_starts(name, "air.simdgroup_matrix_8x8_store.")) {
+      if (nargs < 4)
+         unsupported(t, "air.simdgroup_matrix_8x8_store expects >=4 operands, got %u", nargs);
+      LLVMValueRef m = L.LLVMGetOperand(call, 0);
+      const unsigned bits = air_mat8_bits(t, L.LLVMTypeOf(m), "store value");
+      const struct air_mat8_addr ad = air_mat8_address(t, call, 2, "store");
+      nir_def *mv = air_def(t, m);
+      struct air_mat8_lane l = air_mat8_lane(b);
+      for (unsigned slot = 0; slot < 2; slot++) {
+         nir_def *col = slot ? nir_ior_imm(b, l.col0, 1) : l.col0;
+         air_store_mem(t, air_mat8_elem(t, L.LLVMGetOperand(call, 1), &ad, bits, l.row, col), nir_channel(b, mv, slot), bits / 8);
+      }
+      return true;
+   }
+   if (air_starts(name, "air.simdgroup_matrix_8x8_init_diag.") || air_starts(name, "air.simdgroup_matrix_8x8_init_filled.")) {
+      if (nargs != 1)
+         unsupported(t, "%s expects 1 operand, got %u", name, nargs);
+      const unsigned bits = air_mat8_bits(t, L.LLVMTypeOf(call), "init result");
+      nir_def *x = air_def(t, L.LLVMGetOperand(call, 0));
+      if (x->bit_size != bits)
+         unsupported(t, "%s of another element type", name);
+      nir_def *v[2] = { x, x };
+      if (air_starts(name, "air.simdgroup_matrix_8x8_init_diag.")) {
+         struct air_mat8_lane l = air_mat8_lane(b);
+         for (unsigned slot = 0; slot < 2; slot++) {
+            nir_def *col = slot ? nir_ior_imm(b, l.col0, 1) : l.col0;
+            v[slot] = nir_bcsel(b, nir_ieq(b, l.row, col), x, nir_imm_zero(b, 1, bits));
+         }
+      }
+      air_set(t, call, nir_vec2(b, v[0], v[1]), AIR_VALUE, 0);
+      return true;
+   }
+   if (air_starts(name, "air.simdgroup_matrix_8x8_multiply_accumulate.")) {
+      /* air_intrinsics::matrix8_intrinsic: air.simdgroup_matrix_8x8_multiply_accumulate.<result>.<lhs>.<rhs>.<acc> */
+      char f[6][48] = { { 0 } };
+      unsigned nf = 0;
+      for (const char *p = name; nf < 6;) {
+         const char *dot = strchr(p, '.');
+         const size_t k = dot ? (size_t)(dot - p) : strlen(p);
+         if (k >= sizeof f[0])
+            unsupported(t, "%s", name);
+         memcpy(f[nf++], p, k);
+         if (!dot)
+            break;
+         p = dot + 1;
+      }
+      unsigned kind[4];   /* result, lhs, rhs, acc: 16 or 32 */
+      for (unsigned i = 0; i < 4; i++) {
+         if (nf != 6 || (strcmp(f[2 + i], "v64f32") && strcmp(f[2 + i], "v64f16")))
+            unsupported(t, "%s (a matrix of bfloat or 8-bit floats)", name);
+         kind[i] = strcmp(f[2 + i], "v64f16") ? 32 : 16;
+      }
+      if (kind[1] == 16 && kind[2] == 16 && !getenv("NVMTL_MATRIX8_SHUFFLE"))
+         unsupported(t, "an 8x8 multiply of half matrices (the translator's cooperative-matrix path is not ported)");
+      if (nargs != 3)
+         unsupported(t, "air.simdgroup_matrix_8x8_multiply_accumulate expects 3 operands, got %u", nargs);
+      if (air_mat8_bits(t, L.LLVMTypeOf(call), "result") != kind[0])
+         unsupported(t, "air.simdgroup_matrix result is not v64f16 or v64f32");
+      nir_def *op[3];
+      for (unsigned i = 0; i < 3; i++) {
+         LLVMValueRef a = L.LLVMGetOperand(call, i);
+         if (air_mat8_bits(t, L.LLVMTypeOf(a), "operand") != kind[1 + i])
+            unsupported(t, "%s operand %u does not match its ABI element type", name, i);
+         op[i] = air_def(t, a);
+      }
+      const bool all16 = kind[0] == 16 && kind[1] == 16 && kind[2] == 16 && kind[3] == 16;
+      const unsigned ab = all16 ? 16 : 32;   /* arithmetic_elem */
+      struct air_mat8_lane l = air_mat8_lane(b);
+      nir_def *a_key = nir_iand_imm(b, l.sl, 0x16), *b_key = nir_iand_imm(b, l.sl, 0x09);
+      nir_def *own[3][2];
+      for (unsigned i = 0; i < 3; i++)
+         for (unsigned slot = 0; slot < 2; slot++) {
+            nir_def *raw = nir_channel(b, op[i], slot);
+            own[i][slot] = raw->bit_size == ab ? raw : ab == 32 ? nir_f2f32(b, raw) : nir_f2f16(b, raw);
+         }
+      nir_def *acc[2] = { own[2][0], own[2][1] };
+      for (unsigned k = 0; k < 8; k++) {
+         const unsigned abits = ((k & 4) << 1) | ((k >> 1) & 1), bbits = ((k & 3) << 1) | ((k & 4) << 2);
+         nir_def *a_owner = nir_iadd(b, l.base, nir_ior_imm(b, a_key, abits));
+         nir_def *b_owner = nir_iadd(b, l.base, nir_ior_imm(b, b_key, bbits));
+         nir_def *av = nir_shuffle(b, own[0][k & 1], a_owner);
+         for (unsigned slot = 0; slot < 2; slot++) {
+            nir_def *bv = nir_shuffle(b, own[1][slot], b_owner);
+            acc[slot] = nir_ffma(b, av, bv, acc[slot]);
+         }
+      }
+      for (unsigned slot = 0; slot < 2; slot++)
+         if (acc[slot]->bit_size != kind[0])
+            acc[slot] = kind[0] == 16 ? nir_f2f16(b, acc[slot]) : nir_f2f32(b, acc[slot]);
+      air_set(t, call, nir_vec2(b, acc[0], acc[1]), AIR_VALUE, 0);
+      return true;
+   }
+   unsupported(t, "%s", name);
+}
+
 static void
 air_call(struct air_tr *t, LLVMValueRef call)
 {
@@ -9317,6 +9556,10 @@ air_call(struct air_tr *t, LLVMValueRef call)
       air_set(t, call, nir_bcsel(b, within, v, nir_imm_zero(b, 2, 32)), AIR_VALUE, 0);
       return;
    }
+
+   /* round 20: simdgroup_matrix_8x8 (air_mat8_call) */
+   if (air_mat8_call(t, name, call))
+      return;
 
    /* round 20: a kernel's explicit imageblock (air_ib_data, air_ib_slice_write); its extent as the translator gives it
     * (dispatch_texture.rs lower_get_imageblock_extent: the local size's specialization constant, at the result's width) */
@@ -9779,6 +10022,9 @@ air_instruction(struct air_tr *t, LLVMValueRef inst)
       nir_def *v = air_def(t, L.LLVMGetOperand(inst, 0));
       LLVMValueRef index = L.LLVMGetOperand(inst, 1);
       nir_def *r;
+      if (air_type_of(t, L.LLVMTypeOf(L.LLVMGetOperand(inst, 0))).mat8 &&
+          (!L.LLVMIsAConstantInt(index) || L.LLVMConstIntGetZExtValue(index) > 1))
+         unsupported(t, "a simdgroup_matrix element other than the lane's own two");
       if (L.LLVMIsAConstantInt(index)) {
          uint64_t i = L.LLVMConstIntGetZExtValue(index);
          r = i < v->num_components ? nir_channel(b, v, (unsigned)i) : nir_undef(b, 1, v->bit_size);
@@ -9792,6 +10038,8 @@ air_instruction(struct air_tr *t, LLVMValueRef inst)
       nir_def *v = air_def(t, L.LLVMGetOperand(inst, 0)), *e = air_def(t, L.LLVMGetOperand(inst, 1));
       LLVMValueRef index = L.LLVMGetOperand(inst, 2);
       nir_def *r;
+      if (air_type_of(t, L.LLVMTypeOf(inst)).mat8 && (!L.LLVMIsAConstantInt(index) || L.LLVMConstIntGetZExtValue(index) > 1))
+         unsupported(t, "a simdgroup_matrix element other than the lane's own two");
       if (L.LLVMIsAConstantInt(index)) {
          uint64_t i = L.LLVMConstIntGetZExtValue(index);
          r = i < v->num_components ? nir_vector_insert_imm(b, v, e, (unsigned)i) : v;
@@ -9804,6 +10052,25 @@ air_instruction(struct air_tr *t, LLVMValueRef inst)
    case OP_SHUFFLEVECTOR: {
       nir_def *x = air_def(t, L.LLVMGetOperand(inst, 0)), *y = air_def(t, L.LLVMGetOperand(inst, 1));
       unsigned n = L.LLVMGetNumMaskElements(inst);
+      const bool m8in = air_type_of(t, L.LLVMTypeOf(L.LLVMGetOperand(inst, 0))).mat8;
+      if (m8in || air_type_of(t, L.LLVMTypeOf(inst)).mat8) {
+         /* round 20: a shuffle of simdgroup matrices: the result's lanes 0 and 1, each one of an input's lanes 0 and 1
+          * (the translator's OpVectorShuffle over the 64 lanes, whose others are undef) */
+         if (!m8in || n != 64)
+            unsupported(t, "a shuffle between a simdgroup matrix and another vector");
+         nir_def *c2[2];
+         for (unsigned i = 0; i < 2; i++) {
+            const int m = L.LLVMGetMaskValue(inst, i);
+            if (m >= 0 && m < 2)
+               c2[i] = nir_channel(b, x, m);
+            else if (m >= 64 && m < 66)
+               c2[i] = nir_channel(b, y, m - 64);
+            else
+               unsupported(t, "a shuffle of a simdgroup matrix's lanes past the lane's own two");
+         }
+         air_set(t, inst, nir_vec(b, c2, 2), AIR_VALUE, 0);
+         return;
+      }
       if (n < 1 || (n > 4 && n != 8 && n != 16))
          unsupported(t, "a shuffle into %u components", n);
       nir_def *c[NIR_MAX_VEC_COMPONENTS];
