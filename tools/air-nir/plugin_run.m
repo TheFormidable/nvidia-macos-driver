@@ -83,6 +83,7 @@ struct run {
     * (useResource:usage:) and not bound (ab_addr, ab_tex, ab_samp); enc is the argument encoder ab_enc_begin made */
    uint32_t ab_slots, ab_texs, ab_samps;
    id<MTLArgumentEncoder> enc;
+   id<MTLVisibleFunctionTable> vft;   /* round 20: the test's visible function table (vft_fns) */
 };
 
 static struct buf
@@ -500,6 +501,8 @@ encode(id<MTLCommandBuffer> cb, const struct test *t, struct run *r, id<MTLCompu
    for (unsigned i = 0; i < 2; i++)
       if (t->tg_len[i])
          [ce setThreadgroupMemoryLength:t->tg_len[i] atIndex:i];
+   if (r->vft)
+      [ce setVisibleFunctionTable:r->vft atBufferIndex:t->vft_buffer];
    MTLSize tg = MTLSizeMake(t->tg[0], t->tg[1], t->tg[2]);
    if (ind)
       [ce dispatchThreadgroupsWithIndirectBuffer:ind indirectBufferOffset:0 threadsPerThreadgroup:tg];
@@ -658,6 +661,7 @@ run_test(const struct test *t)
       fn = [lib newFunctionWithName:@(t->entry)];
    const double fn_ms = ms_since(t0);
    id<MTLComputePipelineState> ps = nil;
+   id<MTLVisibleFunctionTable> vft_made = nil;   /* round 20: vft_fns' table (released with the run) */
    double ps_ms = 0;
    if (fn && t->stage_in == 1) {
       /* round 13: stage_in_k's stage-input layout (airrun_tests.h stage_in_setup) */
@@ -681,6 +685,38 @@ run_test(const struct test *t)
       ps = [dev newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:NULL error:&e];
       [cd release];
       ps_ms = ms_since(t0);
+   } else if (fn && t->linked_air && t->vft_fns) {
+      /* round 20: the table's functions linked to the pipeline (the table itself is made after it, below) */
+      snprintf(path, sizeof path, "%s/%s.metallib", air_dir, t->linked_air);
+      id<MTLLibrary> llib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&e];
+      NSMutableArray *fns = [NSMutableArray array];
+      for (NSString *fname in [@(t->vft_fns) componentsSeparatedByString:@","]) {
+         id<MTLFunction> f = [llib newFunctionWithName:fname];
+         if (f) { [fns addObject:f]; [f release]; }
+      }
+      if (fns.count == [@(t->vft_fns) componentsSeparatedByString:@","].count) {
+         t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+         MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+         cd.computeFunction = fn;
+         MTLLinkedFunctions *lf = [MTLLinkedFunctions linkedFunctions];
+         lf.functions = fns;
+         cd.linkedFunctions = lf;
+         ps = [dev newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:NULL error:&e];
+         [cd release];
+         ps_ms = ms_since(t0);
+         if (ps) {
+            MTLVisibleFunctionTableDescriptor *vd = [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
+            vd.functionCount = strlen(t->vft_slots);
+            vft_made = [ps newVisibleFunctionTableWithDescriptor:vd];
+            for (size_t k = 0; vft_made && k < strlen(t->vft_slots); k++) {
+               id<MTLFunctionHandle> h = [ps functionHandleWithFunction:fns[(NSUInteger)(t->vft_slots[k] - '0')]];
+               if (!h) { printf("%-16s note     no function handle for slot %zu\n", name, k); continue; }
+               [vft_made setFunction:h atIndex:k];
+            }
+         }
+      } else
+         printf("%-16s note     not every function of %s is in %s\n", name, t->vft_fns, path);
+      [llib release];
    } else if (fn && t->linked_air) {
       /* round 13: vis_k's linked visible function (the compute descriptor's linkedFunctions) */
       snprintf(path, sizeof path, "%s/%s.metallib", air_dir, t->linked_air);
@@ -752,6 +788,7 @@ run_test(const struct test *t)
    struct run r;
    memset(&r, 0, sizeof r);
    r.t = t;
+   r.vft = vft_made;
    r.threads = t->tg[0] * t->tg[1] * t->tg[2] * t->groups[0] * t->groups[1] * t->groups[2];
    rng_state = 0x9e3779b9u ^ (uint32_t)strlen(t->name) * 2654435761u;
    cur_fn = fn;
@@ -866,6 +903,7 @@ run_test(const struct test *t)
    for (unsigned i = 0; i < 32; i++)
       [r.samp[i] release];
    [ind release];
+   [r.vft release];
    [ps release];
    [fn release];
    [lib release];

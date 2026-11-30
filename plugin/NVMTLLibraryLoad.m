@@ -66,7 +66,7 @@ static nvmtl_translate_fn xlate;
 #include "nvmtl_switch_defaults.h"
 #include "nvmtl_cache_file.h"
 #include "nvmtl_fc_refusal.h"
-#include "nvmtl_link_refs.h"
+#include "nvmtl_link_tables.h"   /* and nvmtl_link_refs.h */
 #include "nvmtl_argbuf_elems.h"
 int nvmtl_vk_lost(void);
 // The cache tag: the translator build (sha256-<64 hex>, 71 characters) plus every mode suffix. This buffer was 80 bytes,
@@ -3422,7 +3422,6 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
             }
             [tc addObject:c];
         }
-        if (!xlate_link_rt) { free(syms); free(mls); if (err) *err = nvmtl_link_err(@"this translator has no nvmtl_link_runtime - rebuild with patch_xl_vft_ffi.py"); return nil; }
         size_t nr = 0; for (NSString *s in refs) if (mods[s]) nr++;
         const char **rs = calloc(nr ? nr : 1, sizeof *rs), **rm = calloc(nr ? nr : 1, sizeof *rm);
         const char **cs = calloc(tc.count ? tc.count : 1, sizeof *cs), **cm = calloc(tc.count ? tc.count : 1, sizeof *cm);
@@ -3432,8 +3431,19 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
             [keep addObject:cn ?: @""]; [keep addObject:ca ?: @""];
             cs[i] = [keep[2 * i] UTF8String]; cm[i] = [keep[2 * i + 1] UTF8String]; }
         nvlog("link: \"%s\" reads a visible function table - %lu table candidate(s), %zu direct reference(s)", fn->_fname.UTF8String, (unsigned long)tc.count, nr);
-        viaTranslator = YES;
-        rc = xlate_link_rt(fn->_air.UTF8String, fn->_stage.UTF8String, rs, rm, nr, cs, cm, tc.count, &out, &len, e, sizeof e);
+        // round 20: the table linked in C, the translator's text byte for byte (tools/test_link_tables.c); the translator
+        // links what the port declines (an error of its own among them, which it then reports)
+        if (nvmtl_link_tables_text(fn->_air.UTF8String, fn->_stage.UTF8String, rs, rm, nr, cs, cm, tc.count, &ownOut) == NVMTL_LINK_TABLES_OK) {
+            rc = 0;
+        } else if (!nvmtl_xlate_ready() || !xlate_link_rt) {
+            free(rs); free(rm); free(cs); free(cm); free(syms); free(mls);
+            if (err) *err = nvmtl_link_err(@"this translator has no nvmtl_link_runtime - rebuild with patch_xl_vft_ffi.py");
+            return nil;
+        } else {
+            nvlog("link: \"%s\": the C link declines this table; the translator links it", fn->_fname.UTF8String);
+            viaTranslator = YES;
+            rc = xlate_link_rt(fn->_air.UTF8String, fn->_stage.UTF8String, rs, rm, nr, cs, cm, tc.count, &out, &len, e, sizeof e);
+        }
         free(rs); free(rm); free(cs); free(cm);
     } else {
         // round 20: the references linked in C, the translator's text byte for byte (tools/test_link_refs.c); the

@@ -502,5 +502,23 @@ with tempfile.TemporaryDirectory() as d:
             (r.stdout.strip().splitlines() or ['?'])[-1], r.returncode == 0)
         if r.returncode: print(r.stdout[-1500:])
 
+# round 20: the plugin's link of a visible function table against the translator's (tools/test_link_tables.c), with
+# NVMTL_TEST_TRANSLATOR and NVMTL_TEST_TABLE_ENTRIES ("path<TAB>stage<TAB>candidate-list" lines)
+arm("nvmtl_link_stage links a table with nvmtl_link_tables_text, the translator only where it declines",
+    'nvmtl_link_tables_text(fn->_air.UTF8String' in src["plugin/NVMTLLibraryLoad.m"] and
+    'the C link declines this table; the translator links it' in src["plugin/NVMTLLibraryLoad.m"])
+with tempfile.TemporaryDirectory() as d:
+    exe = pathlib.Path(d) / 'lt'
+    b = subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', str(root / 'plugin'),
+                        str(root / 'tools/test_link_tables.c'), '-o', str(exe)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    arm('tools/test_link_tables.c builds without a warning', b.returncode == 0)
+    if b.returncode: print(b.stdout[-1500:])
+    elif os.environ.get('NVMTL_TEST_TRANSLATOR') and os.environ.get('NVMTL_TEST_TABLE_ENTRIES'):
+        r = subprocess.run([str(exe), os.environ['NVMTL_TEST_TRANSLATOR'], '@' + os.environ['NVMTL_TEST_TABLE_ENTRIES']],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        arm('the plugin\'s link of a visible function table is the translator\'s byte for byte: ' +
+            (r.stdout.strip().splitlines() or ['?'])[-1], r.returncode == 0)
+        if r.returncode: print(r.stdout[-1500:])
+
 print('FAILED %d' % fails if fails else 'ok')
 sys.exit(1 if fails else 0)

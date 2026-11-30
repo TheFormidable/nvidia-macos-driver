@@ -2362,6 +2362,7 @@ fn append_pointer_slot_call_arguments(
         return Ok(None);
     }
     let mut additions = Vec::new();
+    let mut traced = Vec::new();
     for ordinal in ordinals {
         let argument = arguments.get(ordinal).ok_or_else(|| {
             format!("call from {caller} to {callee} omits linked pointer parameter {ordinal}")
@@ -2373,15 +2374,33 @@ fn append_pointer_slot_call_arguments(
             )
         })?;
         additions.push(pointer.index.clone());
+        let start = value.as_ptr() as usize - line.as_ptr() as usize;
+        traced.push((start, start + value.len()));
     }
     let separator = if line[open + 1..close].trim().is_empty() {
         ""
     } else {
         ", "
     };
+    // Round 20: the traced pointer argument itself becomes null. The callee reads its slot parameter in its place, and
+    // the lookup the pointer came from has no use left, so drop_dead_table_lookups removes it; passed on, it kept the
+    // lookup live through every specialization round, and a kernel that hands a table's function pointer to a helper
+    // (RenderBox's custom effects) was refused ("a visible function-table lookup is still live").
+    traced.sort_unstable();
+    let mut head = String::with_capacity(close + 16);
+    let mut from = 0;
+    for (start, end) in traced {
+        if start < from {
+            continue;
+        }
+        head.push_str(&line[from..start]);
+        head.push_str("null");
+        from = end;
+    }
+    head.push_str(&line[from..close]);
     Ok(Some(format!(
         "{}{}{}{}",
-        &line[..close],
+        head,
         separator,
         additions.join(", "),
         &line[close..]
@@ -2710,6 +2729,32 @@ fn split_top_level(text: &str, delimiter: char) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_runtime_table_lookup_indexes_the_table_through_its_pointer_type_alone() {
+        // The lookup's table operand carries the call's parameter attributes; the GEP that reads the slot's handle
+        // takes the pointer type and the value only, which LLVM parses (it refuses "readonly captures(none)" there).
+        let entry = "define void @k(ptr addrspace(1) noundef %out, ptr addrspace(1) %t, i32 %i) {\n\
+                     \x20 %f = tail call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) readonly captures(none) %t, i32 %i)\n\
+                     \x20 tail call void %f(ptr addrspace(1) noundef %out)\n\
+                     \x20 ret void\n\
+                     }\n\
+                     !air.kernel = !{!0}\n\
+                     !0 = !{ptr @k, !1, !2}\n\
+                     !1 = !{}\n\
+                     !2 = !{!3}\n\
+                     !3 = !{i32 1, !\"air.visible_function_table\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.arg_type_name\", !\"visible_function_table\", !\"air.arg_name\", !\"t\"}\n";
+        let out = rewrite_runtime_table_lookups(entry, "k", &[1], false).expect("rewrite");
+        assert!(
+            out.contains("%m2v.vft.p0 = getelementptr inbounds i64, ptr addrspace(1) %t, i32 %i\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("@air.get_function_pointer_visible_function_table(ptr addrspace(1) readonly captures(none) %t, i32 %m2v.vft.s0)"),
+            "{out}"
+        );
+        assert!(out.contains("!\"air.buffer\""), "{out}");
+    }
 
     #[test]
     fn a_dependency_defining_the_same_global_with_the_same_line_does_not_define_it_twice() {
@@ -3353,7 +3398,10 @@ entry:
             crate::fxhash::set_from(["%table".to_string()])
         );
         let specialized = specialize_visible_function_tables(entry, "main", &linked).unwrap();
-        assert!(specialized.contains("call i32 @invoke(ptr %typed, i32 41, i32 %slot)"));
+        // round 20: the pointer itself is passed as null, so the lookup and its cast are dead and gone
+        assert!(specialized.contains("call i32 @invoke(ptr null, i32 41, i32 %slot)"), "{specialized}");
+        assert!(!specialized.contains("@air.get_function_pointer_visible_function_table("), "{specialized}");
+        assert!(!specialized.contains("%typed = bitcast"), "{specialized}");
         assert!(specialized.contains(
             "define internal i32 @invoke(ptr %callback, i32 %value, i32 %metal2vulkan.table.param0.slot)"
         ));
@@ -3607,12 +3655,22 @@ pub fn rewrite_runtime_table_lookups(
                         "runtime table operand is not an opaque pointer ({table_ty}): {trimmed}"
                     ));
                 }
+                // the GEP's base is the table's pointer type and value alone: the call's parameter attributes
+                // (readonly captures(none), ...) are no part of an instruction's operand, and LLVM, which the
+                // AIR-to-NIR frontend parses the linked text with, refuses them there (round 20)
+                let pointer_ty = match table_ty.strip_prefix("ptr addrspace(") {
+                    Some(rest) => match rest.find(')') {
+                        Some(close) => &table_ty[..14 + close + 1],
+                        None => "ptr",
+                    },
+                    None => "ptr",
+                };
                 let slot = arguments[1].trim();
                 let k = counter;
                 counter += 1;
                 let indent = &line[..line.len() - trimmed.len()];
                 output.push_str(&format!(
-                    "{indent}%m2v.vft.p{k} = getelementptr inbounds i64, {table_arg}, {slot}\n\
+                    "{indent}%m2v.vft.p{k} = getelementptr inbounds i64, {pointer_ty} {table_value}, {slot}\n\
                      {indent}%m2v.vft.id{k} = load i64, ptr addrspace(1) %m2v.vft.p{k}, align 8\n\
                      {indent}%m2v.vft.s{k} = trunc i64 %m2v.vft.id{k} to i32\n"
                 ));

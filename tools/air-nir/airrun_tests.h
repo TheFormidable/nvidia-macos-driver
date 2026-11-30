@@ -54,6 +54,11 @@ struct test {
    /* round 13: the compute descriptor's linked function: function linked_fn of AIRDIR/<linked_air>.metallib
     * (plugin_run.m; PLUGIN_ONLY) */
    const char *linked_air, *linked_fn;
+   /* round 20: a visible function table: the functions vft_fns (comma-separated, of linked_air) linked to the pipeline,
+    * a table of strlen(vft_slots) slots, slot k holding function vft_slots[k] - '0', bound at buffer vft_buffer
+    * (plugin_run.m; PLUGIN_ONLY) */
+   const char *vft_fns, *vft_slots;
+   unsigned vft_buffer;
 };
 
 static uint32_t rng_state;
@@ -1774,6 +1779,64 @@ vis_k_check(struct run *r)
    for (unsigned i = 0; i < n; i++)
       want[i] = (in[i] * 3.0f + (float)(i & 7u) - 0.5f) + 0.25f;
    static const float tol[1] = { 1e-5f };
+   bool ok = check_f32(r, "out", S(r, 0), want, n, 1, tol, tol);
+   free(want);
+   return ok;
+}
+
+/* --- vft_k (round 20): a visible function table, three linked functions in four slots ---------------------------
+ * out[i] = t[sel[i]](in[i], i) + t[1](in[i], 0): slot 0 vft_a, 1 vft_b, 2 vft_c, 3 vft_b (metal/vft_k.metal, vft_fx.metal) */
+static void
+vft_k_setup(struct run *r)
+{
+   unsigned n = r->threads;
+   slot(r, 0, n * 4);
+   float *in = slot(r, 1, n * 4);
+   uint32_t *sel = slot(r, 2, n * 4);
+   for (unsigned i = 0; i < n; i++) {
+      in[i] = (float)(int)(rnd() % 64) * 0.25f - 8.0f;
+      sel[i] = (i * 7u + (rnd() & 1u)) % 4u;
+   }
+}
+
+static float vft_a(float x, uint32_t i) { (void)i; return x * 2.0f + 1.0f; }
+static float vft_b(float x, uint32_t i) { return x - (float)i; }
+static float vft_c(float x, uint32_t i) { return x * 0.5f + (float)(i & 3u); }
+
+static bool
+vft_k_check(struct run *r)
+{
+   unsigned n = r->threads;
+   const float *in = S(r, 1);
+   const uint32_t *sel = S(r, 2);
+   float *want = calloc(n, 4);
+   for (unsigned i = 0; i < n; i++) {
+      const float x = in[i];
+      const float f = sel[i] == 0 ? vft_a(x, i) : sel[i] == 2 ? vft_c(x, i) : vft_b(x, i);
+      want[i] = f + vft_b(x, 0);
+   }
+   static const float tol[1] = { 0.0f };
+   bool ok = check_f32(r, "out", S(r, 0), want, n, 1, tol, tol);
+   free(want);
+   return ok;
+}
+
+/* vft_h: the same table through a helper (the table a parameter) and a function pointer of it through another */
+static bool
+vft_h_check(struct run *r)
+{
+   unsigned n = r->threads;
+   const float *in = S(r, 1);
+   const uint32_t *sel = S(r, 2);
+   float *want = calloc(n, 4);
+   for (unsigned i = 0; i < n; i++) {
+      const float x = in[i];
+      const uint32_t s0 = sel[i], s1 = (sel[i] + 1u) % 4u;
+      const float f0 = s0 == 0 ? vft_a(x, i) : s0 == 2 ? vft_c(x, i) : vft_b(x, i);
+      const float f1 = s1 == 0 ? vft_a(x, i) : s1 == 2 ? vft_c(x, i) : vft_b(x, i);
+      want[i] = f0 + f1;
+   }
+   static const float tol[1] = { 0.0f };
    bool ok = check_f32(r, "out", S(r, 0), want, n, 1, tol, tol);
    free(want);
    return ok;
@@ -4367,6 +4430,10 @@ static const struct test tests[] = {
    { "lv_lanes", "lv_write", "lv_lanes", { 8, 8, 1 }, { 1, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, lv_lanes_setup, lv_lanes_check },
    { "ca_vblur_down", "ca_vblur", "variable_blur_downsample_compute", { 8, 8, 1 }, { 1, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, ca_down_setup, ca_down_check },
    { "ca_vblur_copy", "ca_vblur", "variable_blur_copy_base_mip_compute", { 16, 16, 1 }, { 1, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, ca_copy_setup, ca_copy_check },
+   { "vft_k", NULL, "vft_k", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, vft_k_setup, vft_k_check,
+     .linked_air = "vft_fx", .vft_fns = "vft_a,vft_b,vft_c", .vft_slots = "0121", .vft_buffer = 3 },
+   { "vft_h", "vft_k", "vft_h", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, vft_k_setup, vft_h_check,
+     .linked_air = "vft_fx", .vft_fns = "vft_a,vft_b,vft_c", .vft_slots = "0121", .vft_buffer = 3 },
    { "sgmat_mac", "sgmat", "sgmat_mac", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, sgmat_setup, sgmat_check },
    { "fc_kernel_a", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, 0, &fc_a, fc_kernel_setup, fc_kernel_check },
    { "fc_argindex", NULL, "fc_argindex", { 8, 8, 1 }, { 1, 1, 1 }, { 0 }, 0, &fc_argidx, fc_argindex_setup, fc_argindex_check },

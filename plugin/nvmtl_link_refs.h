@@ -641,8 +641,55 @@ static char *nvlr_register_samplers(char *output, const struct nvlr_list *dn, co
     return result;
 }
 
-/* append_dependency_module (without the dedupe the runtime-table link turns on) */
-static char *nvlr_append(char *output, const char *dep)
+/* append_dependency_module_dedupe (the runtime-table link's, DedupeDependencies): a function or global the output
+ * already defines or declares is not added again, nor a named type spelled the same; then the module's lines as the
+ * plain append keeps them */
+static char *nvlr_append_dedupe(char *output, const char *module)
+{
+    struct nvlr_list already = { 0 }, named = { 0 };
+    struct nvlr_it it = nvlr_lines(output, strlen(output));
+    struct nvtr_s line;
+    while (nvlr_next(&it, &line)) {
+        struct nvtr_s t = nvtr_trim_start(line);
+        if (nvtr_starts(t, "define ") || nvtr_starts(t, "declare ")) {
+            const long at = nvtr_chr(t, '@');
+            if (at >= 0) nvlr_add_s(&already, nvtr_first(nvlr_sub(t, (size_t)at), '('));
+        } else if (nvtr_starts(t, "@")) {
+            const long eq = nvtr_find(t, " = ");
+            nvlr_add_s(&already, nvtr_trim(eq >= 0 ? nvtr_mk(t.p, (size_t)eq) : t));
+        }
+        if (nvtr_starts(t, "%") && nvtr_has(t, " = type ")) nvlr_add_s(&named, t);
+    }
+    struct nvtr_buf out = { 0 };
+    nvtr_puts(&out, output);
+    free(output);
+    int skipping = 0;
+    it = nvlr_lines(module, strlen(module));
+    while (nvlr_next(&it, &line)) {
+        struct nvtr_s t = nvtr_trim_start(line);
+        if (skipping) { if (nvtr_eq(t, "}")) skipping = 0; continue; }
+        if (nvtr_starts(t, "define ") || nvtr_starts(t, "declare ")) {
+            const long at = nvtr_chr(t, '@');
+            struct nvtr_s g = at >= 0 ? nvtr_first(nvlr_sub(t, (size_t)at), '(') : nvtr_mk(t.p, 0);
+            if (nvlr_has_s(&already, g)) { skipping = nvtr_starts(t, "define ") && !nvlr_ends(t, "}"); continue; }
+        } else if (nvtr_starts(t, "@")) {
+            const long eq = nvtr_find(t, " = ");
+            if (nvlr_has_s(&already, nvtr_trim(eq >= 0 ? nvtr_mk(t.p, (size_t)eq) : t))) continue;
+        } else if (nvtr_has(t, " = type ") && nvtr_starts(t, "%")) {
+            if (nvlr_has_s(&named, t)) continue;
+        }
+        if (nvtr_starts(t, "; ModuleID =") || nvtr_starts(t, "source_filename =") || nvtr_starts(t, "target datalayout =") ||
+            nvtr_starts(t, "target triple =") || nvtr_starts(t, "attributes #") || nvtr_starts(t, "!"))
+            continue;
+        nvtr_put(&out, line.p, line.n); nvtr_puts(&out, "\n");
+    }
+    nvlr_free(&already); nvlr_free(&named);
+    if (out.oom) { free(out.p); return NULL; }
+    return out.p ? out.p : strdup("");
+}
+
+/* append_dependency_module; dedupe: the runtime-table link's (append_dependency_module_dedupe) */
+static char *nvlr_append(char *output, const char *dep, int dedupe)
 {
     char *m1 = nvlr_disambiguate_types(output, dep);
     char *m2 = m1 ? nvlr_disambiguate_globals(output, m1) : NULL;
@@ -650,6 +697,13 @@ static char *nvlr_append(char *output, const char *dep)
     if (!m2) { free(output); return NULL; }
     struct nvlr_list sn = { 0 }, sb = { 0 }, globals = { 0 };
     nvlr_sampler_nodes(m2, &sn, &sb);
+    if (dedupe) {
+        char *result = nvlr_append_dedupe(output, m2);
+        free(m2);
+        if (result) result = nvlr_register_samplers(result, &sn, &sb);
+        nvlr_free(&sn); nvlr_free(&sb);
+        return result;
+    }
     struct nvlr_it it = nvlr_lines(output, strlen(output));
     struct nvtr_s line;
     while (nvlr_next(&it, &line)) {
@@ -1620,6 +1674,54 @@ static int nvlr_has_entry(const char *ll, const char *stage)
                        (unsigned char)after.p[0] >= 0x80);
 }
 
+/* specialize_visible_function_references after its validate_linkage: the stubs rewritten, the modules the references
+ * name appended (dedupe: append_dependency_module_dedupe, the runtime-table link's), then
+ * inline_direct_function_pointer_consumers; *out (malloc'd), or the message (unprefixed) and NVMTL_LINK_REFS_ERROR, or
+ * NVMTL_LINK_REFS_INLINE */
+static int nvlr_refs_core(const char *ll, const struct nvlr_ref *refs, size_t n, int dedupe, char **out, struct nvtr_buf *msg)
+{
+    *out = NULL;
+    /* authored: the map keeps the last reference of a symbol (validate_linkage refused a duplicate) */
+    struct nvlr_link L = { .refs = refs, .nrefs = n };
+    struct nvlr_list appended = { 0 };
+    char *output = nvlr_rewrite_stubs(&L, ll, msg);
+    while (output && L.npending) {
+        const struct nvlr_ref *dep = L.pending[--L.npending];
+        if (nvlr_has_s(&appended, nvlr_cs(dep->module))) continue;
+        nvlr_add(&appended, strdup(dep->module));
+        char *rew = nvlr_rewrite_stubs(&L, dep->module, msg);
+        if (!rew) { free(output); output = NULL; break; }
+        output = nvlr_append(output, rew, dedupe);
+        free(rew);
+    }
+    int rc = NVMTL_LINK_REFS_OK;
+    if (!output) {
+        rc = NVMTL_LINK_REFS_ERROR;
+    } else {
+        struct nvlr_list direct = { 0 };
+        for (size_t i = 0; i < L.used.n; i++) {
+            struct nvtr_buf gm = { 0 };
+            char *g = nvlr_llvm_global(nvlr_cs(L.used.v[i]), &gm);
+            free(gm.p);
+            nvlr_add(&direct, g);
+        }
+        if (direct.oom) rc = NVMTL_LINK_REFS_ERROR;
+        else if (!nvlr_skip_inline_check) {
+            struct nvli X = { 0 };
+            char *inl = nvli_inline_consumers(&X, output, &direct);
+            free(output);
+            output = inl;
+            if (X.decline) rc = NVMTL_LINK_REFS_INLINE;
+            else if (!output || X.oom) rc = NVMTL_LINK_REFS_ERROR;
+        }
+        nvlr_free(&direct);
+        if (rc == NVMTL_LINK_REFS_OK) *out = output;
+        else free(output);
+    }
+    nvlr_free(&L.used); free(L.pending); nvlr_free(&appended);
+    return rc;
+}
+
 /* specialize_linked_module with visible references only: the linked text (*out, malloc'd), or the translator's error
  * in err, or NVMTL_LINK_REFS_INLINE */
 static int nvmtl_link_refs_text(const char *ll, const char *stage, const char *const *syms, const char *const *mods, size_t n,
@@ -1647,21 +1749,8 @@ static int nvmtl_link_refs_text(const char *ll, const char *stage, const char *c
                 free(refs); nvlr_err(err, errlen, &msg); return NVMTL_LINK_REFS_ERROR;
             }
     }
-    /* authored: the map keeps the last reference of a symbol (validate_linkage refused a duplicate) */
-    struct nvlr_link L = { .refs = refs, .nrefs = n };
-    struct nvlr_list appended = { 0 };
-    char *output = nvlr_rewrite_stubs(&L, ll, &msg);
-    while (output && L.npending) {
-        const struct nvlr_ref *dep = L.pending[--L.npending];
-        if (nvlr_has_s(&appended, nvlr_cs(dep->module))) continue;
-        nvlr_add(&appended, strdup(dep->module));
-        char *rew = nvlr_rewrite_stubs(&L, dep->module, &msg);
-        if (!rew) { free(output); output = NULL; break; }
-        output = nvlr_append(output, rew);
-        free(rew);
-    }
-    int rc = NVMTL_LINK_REFS_OK;
-    if (!output) {
+    int rc = nvlr_refs_core(ll, refs, n, 0, out, &msg);
+    if (rc == NVMTL_LINK_REFS_ERROR) {
         if (!msg.n) nvtr_puts(&msg, "link: out of memory");
         else {
             struct nvtr_buf m2 = { 0 };
@@ -1669,30 +1758,10 @@ static int nvmtl_link_refs_text(const char *ll, const char *stage, const char *c
             free(msg.p); msg = m2;
         }
         nvlr_err(err, errlen, &msg);
-        rc = NVMTL_LINK_REFS_ERROR;
     } else {
-        struct nvlr_list direct = { 0 };
-        for (size_t i = 0; i < L.used.n; i++) {
-            struct nvtr_buf gm = { 0 };
-            char *g = nvlr_llvm_global(nvlr_cs(L.used.v[i]), &gm);
-            free(gm.p);
-            nvlr_add(&direct, g);
-        }
-        if (direct.oom) rc = NVMTL_LINK_REFS_ERROR;
-        else if (!nvlr_skip_inline_check) {
-            struct nvli X = { 0 };
-            char *inl = nvli_inline_consumers(&X, output, &direct);
-            free(output);
-            output = inl;
-            if (X.decline) rc = NVMTL_LINK_REFS_INLINE;
-            else if (!output || X.oom) rc = NVMTL_LINK_REFS_ERROR;
-        }
-        nvlr_free(&direct);
-        if (rc == NVMTL_LINK_REFS_OK) *out = output;
-        else free(output);
         free(msg.p);
     }
-    nvlr_free(&L.used); free(L.pending); nvlr_free(&appended); free(refs);
+    free(refs);
     return rc;
 }
 
