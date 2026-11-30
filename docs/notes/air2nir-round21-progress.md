@@ -171,8 +171,14 @@ What the Linux run does NOT cover, for the Mac session:
    (a named block, a loop or a non-forward block order, a call that is no value function's, a switch not on 32 bits,
    a switch the translator keeps an OpSwitch, a value form the fold does not read...). Extending the forms: measure the
    emitted form first (METAL2VULKAN_PHASE_DUMP), then add it to `air_k21_transfer` and a case to gen_chain.py.
-3. The card: an `r_k21b` render test (a >128-block value helper, a 50-case switch on a function-constant field, a byte
-   buffer indexed in the entry; NO_SPIRV, both roads byte-identical; fails with w28/nvk-c1a.dylib) is still to write.
+3. The card: `r_k21b` is WRITTEN but was never compiled (no Apple compiler in the cloud): tools/air-nir/metal-render/
+   r_k21b.metal (a noinline helper of plain values, a switch of 52 cases on a field of a structure the entry fills from
+   function constant 0 = 37 << 25 | 5; the entry reads a constant buffer at a self loop's counter, as r_k17b) and its
+   entry in render_tests.h (rk21b_setup / rk21b_check: (s * s + 38/64) * 0.5; .road = true). To do on the Mac: compile
+   it, look at the helper's AIR (a C twin through clang 18 -O2 keeps the switch, 53 blocks, default = the merge; how AIR
+   passes the structure by value is the open point: first-class, flattened, or by pointer, which the rule refuses), run
+   it NO_SPIRV on both roads (byte-identical) and check it fails with w28/nvk-c1a.dylib (asks). If the port refuses,
+   its debug line says which condition; adapt the test or the rule, never the expectation.
 4. `run_chain.sh` on the Mac: `run_chain.sh OUT NVK XLATE w27/airsweep` (LLVM defaults to the bundle's).
 Known limits of C1b-1 (refused, the translator is asked): the helper called from a one-block helper; a helper that
 calls a defined function; pointer parameters (the gradients' sample_stops_binary: C3); selects of booleans, shl,

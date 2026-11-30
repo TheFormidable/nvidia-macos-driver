@@ -1861,6 +1861,35 @@ rk21_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k21b (round 21, kept-buffer port part C1b): a helper past the translator's plan budget ---------------------- */
+static float rk21b_w[4][4];
+/* rk21b_word = 37 << 25 | 5: mode 37, the case `r = c * c + 38 / 64` */
+static const struct fcset fc_k21b = { 1, { { 0, 4, { 0x05, 0x00, 0x00, 0x4a } } } };
+static void
+rk21b_setup(struct rrun *r)
+{
+   setup_quad(r);
+   for (unsigned i = 0; i < 4; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk21b_w[i][c] = (float)(int)(rnd() % 64) / 64.0f;
+   r->fbuf[0] = rbuf(rk21b_w, sizeof rk21b_w);
+}
+static bool
+rk21b_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         float v[4];
+         for (unsigned c = 0; c < 4; c++) {
+            const float s = rk21b_w[0][c] + rk21b_w[1][c] + rk21b_w[2][c] + rk21b_w[3][c];
+            v[c] = (s * s + 38.0f / 64.0f) * 0.5f;
+         }
+         if (!rwant(r, 0, px, py, v, 4, 1e-5f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_k18c (round 18): a device buffer passed to a helper with branches, whose buffer part 2 of the port decides -- */
 
 static float rk18c_s[5][4], rk18c_w[2][4];
@@ -3433,6 +3462,12 @@ static const struct rtest rtests[] = {
      "of two element pointers and loads in code the constants do not fold: the translator binds it a zero Private variable "
      "(its reads constants, no kept root), and with round 21's part C1 the road follows those uses and decides the "
      "constant buffer itself (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
+   { "r_k21b", "r_k21b", "rk21b_vs", "rk21b_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_k21b, NULL,
+     rk21b_setup, rk21b_check, "1e-5 (exact sums and products); a helper of plain values with a switch of 52 cases on a "
+     "field the entry fills from a function constant, past the translator's plan budget (more than 128 blocks with the "
+     "ladder: nothing of it is planned): the translator splices it and its fold leaves the one case, and with round 21's "
+     "part C1b the road reads that fold itself and decides the entry's constant buffer (no SPIR-V made: "
+     "PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
    { "r_k18c", "r_k18c", "rk18c_vs", "rk18c_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk18c_setup,
      rk18c_check, "1e-6 (exact sums); a device buffer passed, as the entry's argument itself, to a helper with branches "
      "and a loop (not inlined by Apple's compiler) that reads it at the loop's counter and a constant: the emitter passes "
