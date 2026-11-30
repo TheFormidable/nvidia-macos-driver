@@ -2617,6 +2617,168 @@ cache 5,955 equal, 0 different, 4,857 refused (all but the 26 tile functions as 
 193 of 193, the desktop's 456 of 456; the plugin form 4,650 equal, 57 different (a buffer's access), 14 not reflected,
 21 refused.
 
+## Explicit imageblocks, run-time mip levels, visible functions, simdgroup matrices and mesh stages on the road (round 20)
+
+Package: 3.0.44. NVK's AIR-to-NIR ABI stays version 13 (one request bit more); NVK's frontend, the plugin and the
+translator change. The kept-buffer port stays where round 18 left it. Round 20 took what still went to the SPIR-V
+road whole, in the brief's order.
+
+**The translator's whole-slice extent.** Round 19 read the translator's slice write as one texel per invocation; it is
+not: `passes/air_calls/imageblock_block_copy.rs` copies a block of more than one cell from the one invocation that
+calls the write, one texel at a time. What was wrong is the extent of the whole imageblock (a slice whose size flag
+is false or whose size is undef) in a kernel without `[[threads_per_threadgroup]]`: `static_imageblock_region` folded
+the default local size (64x1x1) into a constant, so the copy wrote a strip of 64 cells into one texture row where
+Metal writes the threadgroup's block. The translator's model of that extent is the threadgroup's
+(`air.get_imageblock_width/height`: the local size's specialization constants), so the block copy now walks
+`(local x * scale) * (local y * scale)` cells row by row (`rewrite_block_copy`), and the static region is folded only
+when the dispatch fixes the local size. `ib_whole_nt`, `ib_widen`, `ib_layer` and `ib_uint` fail with round 14's
+translator (`layer 0 texel (8,0) = 0000 3c00 0000 0000, expected 0000 0000 3c00 0000`) and pass with this one.
+
+**Explicit imageblocks on the road** (`air_ib_*`). The translator's analysis (`native/ir/mod.rs`, `parse.rs`) runs over
+the entry's instructions as the text has them, before the passes: whether the cells are shared (two coordinates, a
+slice write), the APV extent, `[[threads_per_threadgroup]]`, `infer_imageblock_cell_scale` and
+`infer_imageblock_lane_scales` (`TileCoordinates`: scale, lane scale, the strided term, the loop-counter bound, the
+reach of a thread position, `constant_uniform_int`, `const_lanes_max`), the cell from `air.struct_type_info`. Shared
+cells live in threadgroup memory, `min(1024 * scale^2, 16384 / cell bytes)` of them (the APV extent's `w * h`),
+cell `(x, y)` at `y * width * scale + x`; otherwise a thread has its own two and every `air.imageblock_data` is the
+first. A slice write is the block copy and the one-texel writer: the region gate (past the texture's size the
+coordinate is all ones), an empty region's transparent zero, half cells to a float texel and back, integer cells
+widened by the texture's signedness, a texture array's layer, the whole imageblock as
+`[[threads_per_threadgroup]] * the lane scales` or the threadgroup's extent. `air.wg.barrier`'s flags 0 and 8 order
+workgroup memory, as the translator's barrier semantics do. Refused (and so on the SPIR-V road, as before): a value
+the analysis would read from a static initializer's global (meta's statics are not ported), an imageblock call in a
+helper, an imageblock aliased onto the implicit one, a cell of more than one member, and, without the level views
+below, a write at a level other than 0 (the road's rule since round 1).
+
+Of the AIR cache's 7 explicit-imageblock kernels, as the plugin makes them without constants, `dogConv`,
+`dogConvFused`, `lanczosHorizontalScale` and `lanczosVerticalScale` took the road first, CoreAnimation's
+`variable_blur_downsample_compute(_agx2)` and `variable_blur_copy_base_mip_compute` with the level views below: all
+7 reflections equal the translator's.
+
+**Writes at a mip level chosen at run time** (CoreAnimation's variable blur). Metal writes a texture's `write(v,
+coord, lod)` and a slice write to the level the call names; the translator wrote level 0 of the bound view whatever
+the level, and the road refused any level but 0. Now the plugin gives a mipmapped storage texture, once, a storage
+view of each level after the first in a run of heap slots (`nvmtl_vk_bindless_put_storage_run`,
+`nvmtl_tex_level_word`), and the per-draw table's entry of texture n carries `first | count << 24` in its high word
+(bound with the texture by the compute, vertex and fragment `setTexture`; `nvmtl_vk_bind_storage_levels`,
+`nvmtl_address_snapshot`). With its capability bit 6 (`storage_level_views`) the translator writes level L through
+the storage heap: level 0 the bound view, 1 to count the slot `first + L - 1`, past the count slot 0 (the typed dummy)
+(`images::storage_level_image`, from `lower_write` and the slice write, whose region gate reads the level's view);
+the road does the same when asked with `NVMTL_AIR_NIR_LEVEL_VIEWS` (1 << 26, `air_level_texture`). The cache tag is
+`-lv1`; NVK's ABI stays 13 (an NVK without the bit refuses those writes, as before). `copy_base_mip` builds its
+coordinates by inserting shifted lanes: `TileCoordinates::scale` (`native/ir/mod.rs`) gained arms for
+`insertelement` (the larger of the vector's and the element's scales) and `extractelement` (the vector's), ported to
+`air_ib_scale`. The level views follow the heap's storage binding (off with `NVMTL_NO_HEAP_STORAGE=1` or
+`NVMTL_NO_ARGBUF_SAMPLERS=1`, then both roads write the bound view as before).
+
+**The link of visible-function references without the translator** (`plugin/nvmtl_link_refs.h`). The translator's
+link (`lib.rs specialize_linked_module` with references only: `specialize_visible_function_references`, the stub
+rewrite, unresolved references, the dependency append with `disambiguate_named_types`, `disambiguate_local_globals`,
+`sampler_state_nodes` and `register_dependency_samplers`, `visible_function_reference_symbols`, and
+`native/inline.rs inline_direct_function_pointer_consumers` with the text inliner it runs) in C, line for line: the
+text, and every error message, byte for byte. `nvmtl_link_stage` and `nvmtl_needs_visible_link` use it; the
+translator links only a visible function table (`nvmtl_link_runtime`) and what the port declines (a byte past ASCII,
+an inlined call whose argument is a constant expression or an aggregate), and the linked function says which
+(`_linkTranslator`). `tools/test_link_refs.c` compares the two over the AIR cache's 910 modules with references and
+dependency modules made from cached ones (every symbol, half, none, a module defining none): 5,150 comparisons, 0
+different, none declined, RenderBox's `custom_fn` fragments (which the inliner changes) against 60 dependencies.
+
+**Visible function tables linked without the translator** (`plugin/nvmtl_link_tables.h`). The translator's
+`specialize_runtime_table_module` (`rewrite_runtime_table_lookups`, `ift_runtime::rewrite_runtime_intersection_tables`,
+`specialize_visible_function_tables` with its flow through helpers and pointer-slot parameters, the dispatchers and
+their type match, `drop_dead_table_lookups` with the null and sentinel comparisons, the deduplicating append, up to 8
+rounds) in C, the linked text byte for byte; what it declines, every translator error among it, the translator links
+(`_linkTranslator`). Three translator faults found on the way, fixed there and in the port: a lookup's GEP spelled
+the pointer parameter's attributes (`readonly captures(none)`), which LLVM refuses to parse; a traced function pointer
+passed on to a helper kept its lookup live through the 8 rounds ("lookup still live": `vft_h` and RenderBox's
+`uber_fragment`), so the pointer-slot call now passes null for it; and a clashing quoted type name was renamed outside
+its quotes (`%"struct.RB::Layer".linked0`). `tools/test_link_tables.c` compares the two links: 16 compared, 0
+different (the cache's `k` kernels, `vft_k`, `vft_h`, `uber_fragment` with its 9 custom effects four ways), 10
+declined, each a translator error. Of the cache's 4 functions with a table, the two `k` kernels and `uber_fragment`
+(0c9c, with its recorded constants) link equal on the road; `uber_fragment` 867b has no candidate of its signature in
+the cache (the translator: no matching function).
+
+**simdgroup_matrix_8x8 on the road** (`air_mat8_*`). The translator's shuffle path
+(`passes/air_calls/matrix.rs`): a `<64 x T>` is the lane's two elements (lanes 0 and 1 of the translator's vector,
+the rest undef), loads and stores in both ABIs (`elements_per_row`, origin, transpose; stride and origin vectors),
+`init_diag`, `init_filled`, and the multiply-accumulate as eight rounds of two shuffles and fused multiply-adds in k
+order (keys `l & 0x16` and `l & 0x09`), in f32 unless every operand is half. A multiply of half A and B is the
+translator's cooperative-matrix path and stays refused, as do bfloat and 8-bit floats and a matrix held in memory.
+MPS's `MatrixFullyConnected_FP32_G13P` (made without constants, two cache files) takes the road; `_FP16_G13P` reads
+function constants the cache holds no values for.
+
+**Mesh and object stages without the translator** (`plugin/nvmtl_mesh_lower.h`). The translator's lowering
+(`mesh_lower.rs`: `payload_len`, `record_stride`, `lower_mesh_linked`, `lower_object`: a mesh stage becomes a kernel
+writing its blocks to buffer 30 and a generated vertex function `m2v_mesh_vs` reading them back, an object stage a
+kernel writing records; direct, behind an object stage, or indirect) in C, byte for byte (`tools/test_mesh_lower.c`:
+23 cases, 12 lowered the same, 11 refused by both). The translator's lowered kernels did not parse in LLVM (the entry's
+unnamed values were left out of order); `name_numbered_values` now names them (`%N` to `%m2v.vN`), with a test, and
+the port does the same. `nvmtlMeshVariant` lowers with the port when the road is on (the translator where it
+declines) and makes the object kernel, the mesh kernel and the vertex function as `newFunctionWithName:` makes a
+function (`nvmtl_mesh_stage_function`: `nvmtl_air_nir_lazy`, their SPIR-V made on demand by the `_meshText` branch of
+`nvmtl_function_spirv`), so every stage of a mesh pipeline takes the road. The vertex function indexes buffer 30
+with an index it loads from it: a kept-buffer question the port does not decide ("a buffer used, or indexed, in a way
+not ported"), so its SPIR-V is made at the pipeline for the translator's answer, as for any such function; the
+pipeline is the road's. The cache's `particle_gaussian_mesh` is refused by both lowerings: a vertex output gated by a
+function constant, and its indirect variant reads `[[thread_position_in_grid]]`.
+
+The level-view switch of the first draft (`NVMTL_NO_LEVEL_VIEWS`) and the plugin's read of `NVMTL_NO_BINDLESS_ALL`
+went (the switch registry's ceiling): no new switch.
+
+**Left, with what they take.**
+- The kept-buffer port stays where round 18 left it (the owner's decision): it is why the 13 descriptor retries and
+  the mesh vertex function's SPIR-V are made.
+- The 57 reflections of functions made without constants that differ on a buffer's access: the translator reflects
+  the buffer `Unused` because its specialized text no longer names the parameter in the entry (MPS's reductions pass
+  it to a helper the specialization rewrites); deciding that is the translator's constant folding, which only the
+  kept-buffer port's view follows.
+- `particle_gaussian_mesh`: a vertex output gated by a function constant is a lowering of its own (in the translator
+  and the port: the lowering would need the pipeline's constants), and its indirect variant a lowering of the grid
+  position behind an indirect draw.
+- `uber_fragment` 867b: no function of its table's signature is in the cache to link it with.
+
+### Tested (round 20)
+
+| test | what | tolerance |
+|---|---|---|
+| ib_whole_nt, ib_widen, ib_layer, ib_uint | the whole imageblock written without `[[threads_per_threadgroup]]` (half, half to float, a texture array's layer, ushort cells): every texel (fail with round 14's translator on the SPIR-V road) | exact |
+| ib_whole_t, ib_scale2 | the whole imageblock with it (the lane scales; 2x2 cells per thread) | exact |
+| ib_region, ib_rtsize | a constant 4x3 slice at an offset, a slice whose size a buffer gives; the texels outside keep their value | exact |
+| ib_cross, ib_own | cells read across threads after a barrier (shared), and a thread's own cell (no slice write) | exact |
+| sgmat_mac | four SIMD groups' D = A * B(transposed load) + C and A * diag(2) stored transposed, against the CPU's fmaf chain | bit for bit |
+| PLUGIN_RUN_NO_LINK_XL=1 with r_linkpix, r_linksamp, r_linkctor, vis_k, vft_k, vft_h | the linked function's link not the translator's (fail with round 19's plugin) | as before |
+| tools/test_link_refs.c | the plugin's link of visible-function references against the translator's, byte for byte | exact |
+| lv_loop, lv_one, lv_array, lv_slice, lv_lanes | writes at a mip level chosen at run time: every level of a 16x16 texture in one dispatch (a loop over the levels), one level from a uniform (the others keep their bytes), a texture array's layer at a level, an imageblock slice written to a level (the downsample's write), cells whose coordinates are built a lane at a time (the copy's); every level's bytes from the CPU (fail with round 19's NVK on the SPIR-V road and with round 19's plugin, which writes level 0) | exact |
+| ca_vblur_down, ca_vblur_copy | CoreAnimation's own `variable_blur_downsample_compute` and `variable_blur_copy_base_mip_compute` from the AIR cache (a metallib the harness loads with `PLUGIN_RUN_EXTRA_AIR`; skipped without it): the same bytes on both roads (FNV 265bd58197c390d6, d1d78b1e237e9b24); round 19's plugin fails them | exact |
+| vft_k, vft_h | a visible function table of three linked functions in four slots, called directly, through a helper that takes the table and through a function pointer passed on (values from the CPU; round 19's plugin with `PLUGIN_RUN_NO_LINK_XL=1` fails them) | exact |
+| r_mesh, r_mesh_ind, r_mesh_obj | a mesh pipeline drawn with `drawMeshThreadgroups`, with an indirect buffer, and behind an object stage's payload and grid: the plugin's lowering, every stage on the road (the driver's log says so; round 19's plugin fails them: its lowered kernels took the SPIR-V road), the same bytes on both roads | exact |
+| tools/test_link_tables.c, tools/test_mesh_lower.c | the plugin's table link and mesh lowering against the translator's, byte for byte | exact |
+
+The 10 `ib_*` tests, `sgmat_mac`, the 5 `lv_*`, `vft_k` and `vft_h` are `MUST_ROAD | NO_SPIRV`: round 19's NVK or plugin
+fails them. The mesh tests are render tests on the road: the harness reads the driver's log for each mesh pipeline.
+
+On the card at the round's last code (2026-11-30, `w27/cp-runs.sh`, `logs/r20-cp-runs.txt`; the four fault counters 0
+before and after every run; WindowServer logged no GPU line): every test on the road 198 (twice and warm) and on the
+SPIR-V road 197 (`r_handlechoice` is the road's only), `PLUGIN_RUN_CORRUPT=1` failing on both but the 4 refusal tests,
+compute with buffer robustness 112 of 112 on both, `PLUGIN_RUN_NO_SPIRV=1` 182 with 16 whose SPIR-V is made for the
+translator's kept-buffer answer (round 18's 13 descriptor retries and the 3 mesh tests' vertex function), 66 render
+dumps the same on both roads (the mesh tests' among them); the tile, fetch-by-copies and amplified sets the same on
+both roads (21 dumps); the marker trio, warm-up, kept-buffer warm-up, SPIR-V-road log line and crash scripts pass;
+the round's 25 tests on both roads (failing under `PLUGIN_RUN_CORRUPT=1` but `ib_refuse`), the 13 linked and level
+tests with `PLUGIN_RUN_NO_SPIRV=1 PLUGIN_RUN_NO_LINK_XL=1`; airrun 15 pass, 64 refused, 0 failed; nohw 9 of 9, fetch
+off 4 of 4 on both, times 150 of 150 on both. `vft_k` and `vft_h` first passed corrupted (the flip of an input's top
+exponent bit commutes with their doubling): their checks read the inputs as set up now, and the corrupted runs again
+(`w27/cp/corrupt2-*`) fail every test but the 4 refusal tests. Host tests: `test_air_nir_plugin.py` 88 ok (with the
+tile rewrite's, the references' and tables' links' and the mesh lowering's comparisons), refusal reasons 5 arms,
+switch registry 0 problems; the translator's and the wrapper's tests 2,607 passed and the 26 known failures
+(public-fixture counts, `$HOME` paths), the same 26 as round 14's.
+Sweeps (`w27/sweeps.sh end`, `logs/r20/*-end.*`; the counters 0 before and after each): the cache 5,958 equal, 0
+different, 4,854 refused (round 19: 5,955 and 4,857; the 3 more are CoreAnimation's variable-blur kernels; kept
+buffers 269 decided, 0 different), 2 crashes as before; WindowServer 195 of 211 (192: the same 3 kernels), its
+constant sets 26 of 26, CoreAnimation's 193 of 193, the desktop's 456 of 456; the plugin form 4,652 equal, 57
+different (a buffer's access, left), 14 not reflected, 19 refused (round 19: 4,650 and 21; the 2 more are MPS's
+`MatrixFullyConnected_FP32_G13P` in two files).
+
 ## Phases
 
 1. The frontend and its Linux test; then its test on the card (round 1), function constants and textures (round 2).

@@ -1,5 +1,62 @@
 # Changelog
 
+## 3.0.44
+
+**AIR to NIR, round 20** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.43. What still
+took the SPIR-V road whole now takes the AIR-to-NIR road where the translator's rule could be ported exactly. NVK's
+AIR-to-NIR ABI stays version 13 (one request bit more, `NVMTL_AIR_NIR_LEVEL_VIEWS`); NVK's frontend, the plugin
+and the translator change.
+
+### What changed
+
+- **The translator's whole-imageblock slice write**: a kernel without `[[threads_per_threadgroup]]` copied a static
+  64x1 strip of cells into one texture row where Metal writes the threadgroup's block; it now copies the local size's
+  extent (its specialization constants) times the cell scale, row by row.
+- **Explicit imageblocks on the road**: the translator's cell staging (its IR analysis ported, the cells in
+  threadgroup memory or a thread's own) and slice writer (the block copy, the one-texel write, conversions, array
+  layers); all 7 of the cache's explicit-imageblock kernels take the road (MPS's `dogConv`, `dogConvFused`, the two
+  Lanczos scales, CoreAnimation's variable blur).
+- **Writes at a mip level chosen at run time** (CoreAnimation's variable blur): the plugin makes a storage view of
+  each level of a mipmapped storage texture and the per-draw table names them; the translator (capability bit 6) and
+  the road (`NVMTL_AIR_NIR_LEVEL_VIEWS`) write the level the call names, where the translator wrote level 0 and the
+  road refused. The translator's coordinate analysis follows inserted and extracted lanes (`copy_base_mip`).
+- **Visible-function references linked without the translator** (`plugin/nvmtl_link_refs.h`): the translator's link
+  and its text inliner in C, the linked text byte for byte (`tools/test_link_refs.c`); RenderBox's custom effects among
+  them.
+- **Visible function tables linked without the translator** (`plugin/nvmtl_link_tables.h`): the translator's table
+  rewrite in C, byte for byte (`tools/test_link_tables.c`). Three translator faults fixed with it: a lookup LLVM could
+  not parse, a function pointer passed to a helper that kept its lookup live (RenderBox's `uber_fragment` was refused),
+  a quoted type name renamed outside its quotes.
+- **Mesh and object stages without the translator** (`plugin/nvmtl_mesh_lower.h`): the translator's mesh lowering in
+  C, byte for byte (`tools/test_mesh_lower.c`); a mesh pipeline's kernels and vertex function are made as any function
+  and take the road (the generated vertex function's SPIR-V is still made, for a kept-buffer answer the port does not
+  give). The translator's lowered kernels did not parse in LLVM (unnamed values out of order): fixed.
+- **simdgroup_matrix_8x8 on the road**: the translator's shuffle path (load, store, diagonal and filled matrices,
+  multiply-accumulate); MPS's `MatrixFullyConnected_FP32_G13P`; a multiply of half matrices (the translator's
+  cooperative-matrix path) stays refused.
+- Tests: `ib_*` (10 imageblock kernels, every texel computed on the CPU), `lv_*` (5 run-time-level writes, every level
+  on the CPU), `ca_vblur_down` and `ca_vblur_copy` (CoreAnimation's own kernels, the same bytes on both roads),
+  `sgmat_mac` (bit for bit against the CPU's fused multiply-adds), `vft_k` and `vft_h` (tables, values on the CPU),
+  `r_mesh`, `r_mesh_ind`, `r_mesh_obj` (direct, indirect, behind an object stage; the plugin's lowering, every stage on
+  the road), `PLUGIN_RUN_NO_LINK_XL=1` (a linked function must not be the translator's link); the host test compares
+  the references' link, the tables' link and the mesh lowering with the translator's.
+- No new switch.
+- Left (`docs/AIR-TO-NIR.md`, round 20): the kept-buffer port as round 18 left it (the owner's decision), the 57
+  reflections of functions made without constants that differ on a buffer's access, `particle_gaussian_mesh` (refused
+  by both lowerings: a vertex output gated by a function constant), `uber_fragment` 867b (no function of its table's
+  signature in the cache).
+
+### What ran where
+
+On the card at the round's last code (2026-11-30; the four fault counters 0 before and after every run; WindowServer
+logged no GPU line): 198 tests on the road and 197 on the SPIR-V road (twice and warm), robust compute 112 of 112 on
+both, 182 without SPIR-V and 16 whose SPIR-V is made for a kept-buffer answer (13 descriptor retries, the 3 mesh
+tests), 66 render dumps the same, the tile, fetch-by-copies and amplified sets the same on both roads, the marker,
+warm-up, log-line and crash scripts passing; the round's 25 tests on both roads and failing under
+`PLUGIN_RUN_CORRUPT=1`; host tests 88, 5 and 0 problems; the translator's tests with the 26 known failures.
+Sweeps: the cache 5,958 equal and 4,854 refused (round 19: 5,955 and 4,857), WindowServer 195 of 211 (192), the
+constant sets 26, 193 and 456 equal, the plugin form 4,652 equal and 19 refused (4,650 and 21).
+
 ## 3.0.43
 
 **AIR to NIR, round 19** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.42. What still
