@@ -2883,10 +2883,86 @@ and 4,854: the two rgb565 functions), its 269 kept answers decided the same as t
 (round 20: 49 asking, 1 decided); the plugin form 4,652 equal, 57 different (the reflections made without constants), 14
 not reflected, 19 refused; no kept answer different anywhere. The fault counters stayed 0.
 
+## RenderBox's gradients through byte cursors, buffers decided kept, and the mesh pipeline's generated vertex function (round 22)
+
+Round 22 takes the three pieces of the kept-buffer port round 21 left (RenderBox's gradients, CoreAnimation's
+`fixed_frag_lpf_cpf`, the mesh pipeline's generated `m2v_mesh_vs`), each the exact copy of the translator's decision,
+never a rule of the road's own. At its start 43 of the desktop's 456 recorded functions still had their SPIR-V made
+once for a kept-buffer answer; at its end 13 do.
+
+- **A switch whose default is a block of `unreachable` alone** (Apple's compiler writes one when the cases cover every
+  value of the selector: RenderBox's `Gradient::color`, `fold_value`, `value`, `primitive_shape`). The translator plans
+  it as any switch (`infer_switch_merges` and `normalize_one_switch_bypass_merge` read the live targets only,
+  `selection_merges` cuts the edge to it); the port does the same where the post-dominators without the cut agree.
+- **Cases leaving through a block they share** (`Gradient::value`): the translator's plan clones that block for each
+  case but the last (`privatize_switch_case_continuations`), and the port does.
+- **A raw buffer's byte cursors in pointer phis and selects** (`Gradient::color`'s loop over its small stops,
+  `sample_stops_binary`'s search over the large ones). The translator makes such a buffer raw (a load of another type
+  than i8 through a byte GEP, propagated over the calls) and lowers the phis and selects to byte offsets
+  (`emit_raw_pointer_phi`, `emit_raw_pointer_select_index`). The port reads the class where that is the emitter's path,
+  condition by condition (one parameter root it surely binds raw, the earlier phi handlers declining, a back edge's
+  offset named when its value is emitted, no network pointee, the cursors used only as addresses), and walks the access
+  chains through the offsets, their ids counted as the raw form writes them. `Gradient::color_out`'s select of its
+  Tables' two arrays takes `record_selected_storage_pointer`'s path; its buffer stays asked.
+- **A helper called in a selection's header** (`fold_value` in `Gradient::color`'s switch block): the splice's
+  continuation takes the header's `OpSelectionMerge` whole.
+- **Buffers decided kept.** Until now the port decided "not kept", and "kept" only for round 12's and round 17's
+  shapes. Now part 1 decides a raw unsized device buffer kept where one of its loads surely stays in the translator's
+  module (its block survives `prune_constant_cfg`: no branch on its way that `forward_eval` can make constant; its value
+  reaches a branch's condition, so DCE keeps it) and that load's access chain is surely indexed with data (a value
+  computed from a buffer's load by instructions `forward_eval` never makes constant). `sample_stops_binary`'s loop is
+  such a load: the large stops are kept, as the translator keeps them, and the road reads them through their
+  descriptor without asking.
+- **Switches sharing a merge side by side** (`accumulator_shape`): inside one outermost sharer, every sharer gets a
+  merge of its own from `unique_selection_merges`, as nested ones do.
+- **`m2v_mesh_vs`**: round 12's sure rule through an integer comparison and a select, and loads of 16- and 32-bit
+  components through byte GEPs of the buffer (the translator's raw form reads them out of its words). The 8 mesh tests
+  make no SPIR-V any more; the harness no longer counts the Metal mesh function object (never translated) as made.
+
+Still asked after this, each with what it waits for: RenderBox's Tables (5 of the gradient records ask it; the
+translator does not keep it because its block is a structure of fixed arrays with no runtime array; deciding that
+needs the block's type as `stage_input` makes it: the parameter raw by none of `infer_raw_buffer_params`' rules over its
+whole call component, its pointee as `pointer_pointees.rs` votes it, no record array; its index is data that can pass
+the arrays' end, so a wrong answer would read unchecked memory); `alpha_effect` (a helper taking a texture and a sampler,
+with locals punning halves into floats and a union parameter); `primitive_image` (its disabled noise texture handed to
+`Image::sample`); `fixed_frag_lpf_cpf` (its entry of 1,875 blocks is past the planner's budget and the translator
+constructs it, `construct: selected=1`; the copy would be the translator's relooper and construct-tree, about 11,500
+lines of it, and its buffer 7 is not kept for the same block-type reason as the Tables); the path vertex functions'
+cursors of typed (not raw) buffers; the 57 reflections made without constants; MPS's 16 Winograd kernels; instance
+acceleration structures.
+
+### Tested (round 22)
+
+| test | what | tolerance |
+|---|---|---|
+| r_k22a | a helper whose switch covers every value of its selector (its default a block of `unreachable`): decided by the road, no SPIR-V made, the same bytes on both roads; the NVK before asks | 1e-5 |
+| r_k22b | `Gradient::value`'s shape, a case tail shared on the way to an early return: likewise | 1e-5 |
+| r_k22c | `Gradient::color`'s shape: a call in a switch's block, a byte cursor walked through a constant buffer of stops by a stride the constants decide, a select of two arrays of a disabled buffer, switches sharing a merge side by side: not kept, decided by the road, no SPIR-V made, the same bytes on both roads; the NVK before asks | 1e-6 |
+| r_k22d | `sample_stops_binary`'s search over a device buffer of stops, its count read from another buffer: kept, decided by the road and read through its descriptor, no SPIR-V made, the same bytes on both roads; the NVK before asks | 1e-6 |
+| the 8 mesh tests (r_mesh ... r_mesh_fc_ind) | `m2v_mesh_vs`'s buffer 30 decided kept by the road: no SPIR-V made, the same bytes on both roads; the NVK before makes it | as r_mesh |
+| kept-port-stress/gen_chain.py | 185 modules (the round's dead defaults and shared case tails added): failed 0 | exact |
+| kept-port-stress/gen_byteview.py | 9 modules of byte-addressed loads (6 decided with the translator's words, 3 refused): failed 0 | exact |
+| kept-port-stress/gen_cursor.py | 13 modules: cursor loops not kept (a constant step, a merge phi, a cast back edge, a constant buffer), kept (a step read from a buffer, the binary search at two strides), a call in a header with switches side by side, decided the same as the translator; refused: a phi of two roots, a back edge's select not of the phi, a phi of typed GEPs (not surely raw), a cursor passed to a helper, a pointer read from memory | exact |
+| RenderBox's gradient records (the desktop's 36) | 30 decided by the frontend, the same as the translator (11 of `Gradient::color`'s small stops not kept, 16 large stops kept, the 3 of `accumulator_gradient`); 6 still ask (5 the Tables, `alpha_effect`) | exact |
+
+On the card at the round's last code (2026-11-30, `w29/cp-runs.sh`; the four fault counters 0 before and after every
+run; WindowServer logged no GPU line): 213 tests on the road and 212 on the SPIR-V road, twice and warm; under
+`PLUGIN_RUN_CORRUPT=1` all fail but the 4 refusal tests; robust compute 115 of 115 on both; without SPIR-V 200, and 13
+whose SPIR-V is made for a kept-buffer answer (the descriptor retries; the 8 mesh tests no longer); 78 render dumps the
+same on both roads; the tile, fetch-by-copies and amplified sets the same; the marker, warm-up, log-line and crash
+scripts passing; the round's 4 tests on both roads and failing corrupted, and with the 8 mesh tests without SPIR-V.
+Host tests: 88 checks, 5 refusal arms, the switch registry with 0 problems. The translator's tests (unchanged this
+round): 2612 passed and the 26 known failures. Sweeps (`w27/airsweep`, the round's last NVK): the cache 5,960 equal
+and 4,852 refused, 2 crashes, its 270 kept answers decided the same as the translator (269 before), 176 asking;
+WindowServer 195 of 211 (6 decided); the constant sets 26 and 193 equal (CoreAnimation's: 2 decided, 31 asking);
+the desktop's 456 records equal, 13 asking, 37 decided by the frontend (round 21: 43 and 7); the plugin form 4,652
+equal, 57 different (the reflections made without constants), 14 not reflected, 19 refused; no kept answer different
+anywhere. The fault counters stayed 0.
+
 ## Phases
 
 The sections above are the record, round by round, and each keeps the numbers of its day. This is where the phases
-stand now (2026-11-30, the end of round 21).
+stand now (2026-11-30, the end of round 22).
 
 1. **The frontend and its tests** (rounds 1 and 2): done. `nvk/air/nvk_air_to_nir.c` reads compute kernels, vertex,
    fragment and tile functions, with their function constants, and gives their reflection; mesh and object stages
@@ -2913,10 +2989,12 @@ What still reads the translator, and what neither road takes:
 
 - **Kept buffers.** A function that indexes a buffer with data needs the translator's answer to which buffers it keeps
   as storage-buffer descriptors. The frontend decides that answer itself, as an exact copy of the translator's
-  decision, for 269 of the 450 functions of the cache that ask and for the desktop's `mask_color` (rounds 16 to 18,
-  21); the others are asked again with
-  the translator's module at their first pipeline (the descriptor retry). After a boot of 3.0.44 these retries were
-  the only SPIR-V made on the desktop: 26 functions in six processes. The rest of the port is the translator's
+  decision, for 270 of the 446 functions of the cache that ask and for 37 of the 50 desktop records that do (rounds 16
+  to 18, 21 and 22: `mask_color`, RenderBox's gradients, the mesh pipeline's generated vertex function); the others are
+  asked again with the translator's module at their first pipeline (the descriptor retry). After a boot of 3.0.44
+  these retries were the only SPIR-V made on the desktop: 26 functions in six processes; of the desktop's records, 43
+  asked at 3.0.45 and 13 at 3.0.46 (RenderBox's Tables and three helpers, CoreAnimation's `fixed_frag_lpf_cpf`, the
+  path vertex functions' typed cursors). The rest of the port is the translator's
   SPIR-V stage (the helpers it splices, its constant folding and its construction of control flow), copied as it is
   and compared with the translator before the road trusts it; never a rule of our own.
 - **Reflections.** 57 functions of the cache whose buffer access the translator's folding of function constants

@@ -1,5 +1,42 @@
 # Changelog
 
+## 3.0.46
+
+**AIR to NIR, round 22** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.45. The
+kept-buffer port continued on the three pieces round 21 left, each change the translator's rule copied exactly. NVK's
+AIR-to-NIR ABI stays version 13; only NVK's frontend changes (the plugin and the translator do not).
+
+### What changed
+
+- **RenderBox's gradients**: a switch whose default is a block of `unreachable` alone, cases leaving through a block
+  they share (cloned as the translator's plan clones it), a raw buffer's byte cursors in pointer phis and selects
+  (lowered to byte offsets as the translator's emitter lowers them), a helper called in a selection's header, switches
+  sharing a merge side by side. 30 of the desktop's 36 gradient records are decided by the frontend, the same as the
+  translator.
+- **Buffers decided kept by the frontend** where one of their loads surely stays in the translator's module with an
+  access chain surely indexed with data (RenderBox's large stops), read through their descriptor without asking.
+- **The mesh pipeline's generated `m2v_mesh_vs`**: its buffer 30 decided kept (byte-addressed loads of the raw form,
+  an index through a comparison and a select); the 8 mesh tests make no SPIR-V any more.
+- The desktop's records that make SPIR-V once for a kept-buffer answer: 43 at 3.0.45, 13 now.
+- Tests: `r_k22a`, `r_k22b`, `r_k22c`, `r_k22d`; `kept-port-stress/gen_byteview.py` and `gen_cursor.py`, more
+  `gen_chain.py` cases; the harness reads a mesh test's own driver-log lines for its SPIR-V.
+- No new switch.
+- Left (`docs/AIR-TO-NIR.md`, round 22): RenderBox's Tables and CoreAnimation's `fixed_frag_lpf_cpf` (a block type the
+  translator gives without a runtime array; `fixed_frag`'s entry is constructed), `alpha_effect`, `primitive_image`, the
+  57 reflections of functions made without constants, MPS's 16 Winograd kernels, instance acceleration structures.
+
+### What ran where
+
+On the card at the round's last code (2026-11-30; the four fault counters 0 before and after every run; WindowServer
+logged no GPU line): 213 tests on the road and 212 on the SPIR-V road (twice and warm), robust compute 115 of 115 on
+both, 200 without SPIR-V and 13 whose SPIR-V is made for a kept-buffer answer (the descriptor retries), 78 render dumps
+the same, the tile, fetch-by-copies and amplified sets the same on both roads, the marker, warm-up, log-line and crash
+scripts passing; the round's 4 tests on both roads and failing under `PLUGIN_RUN_CORRUPT=1`; host tests 88, 5 and 0
+problems; the translator's tests 2612 passed with the 26 known failures.
+Sweeps: the cache 5,960 equal and 4,852 refused, 270 kept answers decided by the frontend (269), WindowServer 195 of
+211, the constant sets 26, 193 and 456 equal, the desktop's asking records 13 (43), 37 of them decided by the frontend
+(7), the plugin form 4,652 equal and 19 refused; no kept answer different.
+
 ## 3.0.45
 
 **AIR to NIR, round 21** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.44. What round 20
