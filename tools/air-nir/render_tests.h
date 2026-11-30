@@ -1983,6 +1983,89 @@ rk22b_check(struct rrun *r)
 }
 
 
+/* ---- r_k22c (round 22, piece 1, part c): Gradient::color's small stops walked with a byte cursor ------------------- */
+/* mode 0x181: rk22c_shape's second switch case (bits 6-7 = 2), y = x - 1 (bit 10 clear), y + 0.5 (bits 8-9 = 1); the
+ * cursor loop (bits 2-3 = 0) by 4 bytes (bit 4 clear); fold x * 0.5 (bits 0-1 = 1). The tables disabled. */
+static const struct fcset fc_k22c = { 2, { { 0, 1, { 0 } }, { 1, 4, { 0x81, 0x01, 0x00, 0x00 } } } };
+static float rk22c_w[4][4];
+static uint16_t rk22c_stops[16][2];
+static void
+rk22c_setup(struct rrun *r)
+{
+   setup_quad(r);
+   memset(rk22c_w, 0, sizeof rk22c_w);
+   rk22c_w[0][0] = 1.25f + (float)(int)(rnd() % 4) * 0.125f;   /* x in [1.25, 1.625]: t in [0.375, 0.5625] */
+   for (unsigned i = 0; i < 16; i++) {
+      rk22c_stops[i][0] = f2h((float)i);
+      rk22c_stops[i][1] = f2h((float)i * 0.125f + 0.0625f);
+   }
+   r->fbuf[0] = rbuf(rk22c_w, sizeof rk22c_w);
+   r->fbuf[1] = rbuf(rk22c_stops, sizeof rk22c_stops);
+}
+static bool
+rk22c_check(struct rrun *r)
+{
+   const float x = (rk22c_w[0][0] - 1.0f) + 0.5f, t = x * 0.5f;
+   unsigned off = 0;
+   int n = 6;
+   float h = 0.0f;
+   do {
+      off += 4;
+      h += h2f(rk22c_stops[off / 4][(off % 4) / 2]);
+      n--;
+   } while (n > 0 && h < t * 64.0f);
+   const unsigned q = off / 4 + 1;
+   const float v[4] = { h, h2f(rk22c_stops[q][0]), h2f(rk22c_stops[q][1]), t };
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++)
+         if (!rwant(r, 0, px, py, v, 4, 1e-6f))
+            return false;
+   return true;
+}
+
+/* ---- r_k22d (round 22, piece 1, part c): sample_stops_binary's search over a device buffer of stops: kept -------- */
+/* mode 0x10: an 8-byte stride (bit 4) */
+static const struct fcset fc_k22d = { 1, { { 0, 4, { 0x10, 0x00, 0x00, 0x00 } } } };
+static float rk22d_w[4][4];
+static int16_t rk22d_cnt[4];
+static uint16_t rk22d_stops[16][4];
+static void
+rk22d_setup(struct rrun *r)
+{
+   setup_quad(r);
+   memset(rk22d_w, 0, sizeof rk22d_w);
+   rk22d_w[0][0] = (float)(int)(rnd() % 30) * 0.5f + 0.25f;   /* t in [0.25, 14.75] */
+   rk22d_cnt[0] = 16;
+   for (unsigned i = 0; i < 16; i++) {
+      rk22d_stops[i][0] = f2h((float)i);
+      rk22d_stops[i][1] = f2h((float)i * 0.25f + 0.125f);
+      rk22d_stops[i][2] = rk22d_stops[i][3] = 0;
+   }
+   r->fbuf[0] = rbuf(rk22d_w, sizeof rk22d_w);
+   r->fbuf[1] = rbuf(rk22d_cnt, sizeof rk22d_cnt);
+   r->fbuf[3] = rbuf(rk22d_stops, sizeof rk22d_stops);
+}
+static bool
+rk22d_check(struct rrun *r)
+{
+   const float t = h2f(f2h(rk22d_w[0][0]));
+   unsigned p = 0;
+   int n = rk22d_cnt[0];
+   while (n > 1) {
+      const int mid = n >> 1;
+      const unsigned q = p + (unsigned)mid;
+      const bool left = h2f(f2h(h2f(rk22d_stops[q][0]) - t)) > 0.0f;
+      p = left ? p : q;
+      n = left ? mid : n - mid;
+   }
+   const float v[4] = { h2f(rk22d_stops[p][0]), h2f(rk22d_stops[p][1]), t, (float)n };
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++)
+         if (!rwant(r, 0, px, py, v, 4, 1e-6f))
+            return false;
+   return true;
+}
+
 /* ---- r_k18c (round 18): a device buffer passed to a helper with branches, whose buffer part 2 of the port decides -- */
 
 static float rk18c_s[5][4], rk18c_w[2][4];
@@ -3578,6 +3661,19 @@ static const struct rtest rtests[] = {
      "early past it; the translator's plan clones the shared block for each case but the last "
      "(privatize_switch_case_continuations) and with round 22's piece 1 the road does the same and decides the constant "
      "buffer (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", .road = true },
+   { "r_k22c", "r_k22c", "rk22c_vs", "rk22c_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_k22c, NULL,
+     rk22c_setup, rk22c_check, "1e-6 (halves summed exactly); RenderBox's Gradient::color shape: a helper called in "
+     "the block of a switch, a byte cursor walked through a constant buffer of stops by a stride the constants decide "
+     "(a pointer phi), its exit read from the stops, a select of two arrays of a buffer the constants disable, and a "
+     "switch sharing its merge with another switch side by side; the translator makes the buffer raw and its offsets "
+     "no data (not kept), and with round 22's piece 1 the road reads the same and decides it (no SPIR-V made: "
+     "PLUGIN_RUN_NO_SPIRV=1)", .road = true },
+   { "r_k22d", "r_k22d", "rk22d_vs", "rk22d_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_k22d, NULL,
+     rk22d_setup, rk22d_check, "1e-6 (halves); RenderBox's sample_stops_binary shape: a binary search over a device "
+     "buffer of stops through byte cursors, a pointer phi taking a select of two cursors, the count from another "
+     "buffer; the middle's offset is data, so the translator keeps the stops a storage-buffer descriptor, and with "
+     "round 22's piece 1 the road decides it kept and reads it through its descriptor (no SPIR-V made: "
+     "PLUGIN_RUN_NO_SPIRV=1)", .road = true },
    { "r_k18c", "r_k18c", "rk18c_vs", "rk18c_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk18c_setup,
      rk18c_check, "1e-6 (exact sums); a device buffer passed, as the entry's argument itself, to a helper with branches "
      "and a loop (not inlined by Apple's compiler) that reads it at the loop's counter and a constant: the emitter passes "

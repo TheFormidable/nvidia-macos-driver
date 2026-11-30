@@ -51,6 +51,43 @@ of its own, never translated) as made.
   3 refused; the NVK before piece 3 refuses all 9.
 - The 8 mesh cards (r_mesh ... r_mesh_fc_ind) with PLUGIN_RUN_NO_SPIRV=1: pass; before piece 3 all 8 fail.
 
+## Piece 1, part c: a raw buffer's cursors in pointer phis and selects (air_k22_*)
+RenderBox's gradients walk their stops with byte cursors: Gradient::color's GradientStopsSmall loop (a pointer phi
+advancing a byte GEP by a stride the ShaderState decides, a merge phi read as stops), sample_stops_binary's binary
+search (a pointer phi taking a select of the left and middle cursors). The translator makes such a buffer raw
+(infer_raw_buffer_params: a load of another type than i8 through a byte GEP, propagated over the calls), lowers the
+phis and selects to byte offsets (emit_raw_pointer_phi, emit_raw_pointer_select_index) and reads the buffer's words at
+those offsets. Ported:
+- air_k22_raw_params: the byte-reinterpret rule and its propagation, a sufficient "surely raw";
+- air_k22_cursor: the class where emit_raw_pointer_phi is the path the emitter takes (one raw parameter root, no
+  dynamic struct index, the earlier handlers declining, a back edge's offset named when its value is emitted, no
+  network_pointees entry, uses only as addresses, no pointer made by a load or a cast in the module);
+- air_k22_storage_select: Gradient::color_out's select of its Tables' two arrays (record_selected_storage_pointer, its
+  buffer left asked);
+- the access chains through them (air_k16_chain, air_k22_raw_ids: the raw form's ids), the index walk through an
+  integer comparison, a select, extractvalue and insertvalue (the ShaderState field the stride is chosen by);
+- a helper with branches called in a selection's header (fold_value in Gradient::color's switch block): the splice's
+  continuation takes the header's OpSelectionMerge whole;
+- the kept decision (air_k22_kept): an unsized device buffer without a layout, raw, all its uses followed, one of its
+  loads surely surviving prune_constant_cfg and DCE with an access chain surely indexed with data (forward_eval's
+  Bottom): sample_stops_binary's loop. The frontend keeps such a buffer without a post-pass access of its own.
+## Piece 1, part d: switches sharing a merge side by side (accumulator_shape)
+Sharers of one merge inside one outermost sharer: unique_selection_merges counts the claims once and synthesizes every
+sharer's merge, side by side as nested.
+## Tests (c, d)
+- r_k22c (not kept: the stops loop, a call in a switch's block, a gated Tables select, sibling switches) and r_k22d
+  (kept: the binary search): the road with no SPIR-V made, the same bytes as the SPIR-V road; the NVK before asks.
+- gen_cursor.py (run_chain.sh GEN=gen_cursor.py): 13 modules, 8 decided with KSELF SAME (3 kept), 5 refused.
+## Left in the gradients
+- Records asking buffer 4 (RenderBox's Tables: 31-35 of the 36): the translator does not keep it because its block is a
+  structure of fixed arrays (no runtime array). Deciding that needs the block's type as stage_input/mod.rs makes it: the
+  parameter not raw by any of infer_raw_buffer_params' rules (a proof of the negative over its whole call component),
+  its pointee as ir/pointer_pointees.rs votes it, and no record array (struct_buffer_needs_record_array). Its index is
+  data that can pass the arrays' end, so a wrong "not kept" reads unchecked memory: not ported this round.
+- alpha_effect (1 record): a helper taking a texture and a sampler, with allocas punning halves into floats and a union
+  parameter: those uses are not ported.
+- primitive_image (1 record): its disabled noise texture passed to Image::sample (a disabled texture's uses).
+
 ## Left (the first condition each stops at)
 - Gradients: the byte cursors of sample_stops_binary (the emitter's emit_raw_pointer_phi makes them an offset phi and
   select) and Gradient::color's GradientStopsSmall loop; accumulator_shape and alpha_effect at non-nested shared merges.
