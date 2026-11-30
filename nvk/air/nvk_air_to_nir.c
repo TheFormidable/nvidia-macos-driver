@@ -14803,6 +14803,9 @@ air_k21_build(struct air_tr *t, LLVMValueRef fn)
    for (unsigned i = 1; i < n; i++)
       if (!npred[i])
          K21_NO("a block nothing branches to");
+   /* the merges below cost switches x blocks x edges: a function that large is left to the translator */
+   if ((uint64_t)nswitch * n * (edges + 1) > 50000000ull)
+      K21_NO("too many switches and blocks to read here");
    /* emit_function's switch lowering (air_k16_graph's, on this graph): infer_switch_merges per switch, the first block
     * after it in layout that every target reaches (itself counted) on every path; with forward edges only, a block
     * all of whose paths pass the candidate is one whose successors' all do */
