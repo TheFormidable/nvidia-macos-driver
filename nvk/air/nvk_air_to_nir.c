@@ -476,6 +476,8 @@ struct air_tr {
    uint32_t pre_part5;          /* ... and part 5 (switches, splits, loops inside selections) */
    uint32_t pre_kept5;          /* ... and the constant buffers part 5 decides kept */
    uint32_t pre_part6;          /* ... and the ones decided with a helper with branches (part 6) */
+   uint32_t pre_part7;          /* round 21: ... and with a helper past the plan's budget (air_k21_build) */
+   const char *k21_why;         /* ... why a helper is none of those */
    bool kept_self;              /* the kept buffers are this frontend's own answer (NVMTL_AIR_NIR_RES_KEPT_SELF) */
    bool reflect_kept;           /* round 14: refused only for want of the kept buffers, reflected all the same
                                  * (NVMTL_AIR_NIR_REFLECT_ONLY): no pipeline may be made of the result */
@@ -2845,6 +2847,9 @@ static int air_k18_gate(struct air_tr *t, LLVMValueRef node);
 static const struct air_k18_def *air_k18_defuse(const struct air_tr *t, LLVMValueRef user, unsigned op);
 static void air_k18_add_zero(struct air_tr *t, LLVMValueRef param);
 static bool air_k18_alias_masks(struct air_tr *t, struct hash_table *ptr);
+struct k21_fn;
+static struct k21_fn *air_k21_build(struct air_tr *t, LLVMValueRef fn);
+static bool air_k21_folds(struct air_tr *t, const struct k21_fn *f, LLVMValueRef call);
 
 /* ---- round 9: the buffers to ask the translator about, on the module as the request gives it ------------------------ */
 
@@ -4539,11 +4544,13 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
    struct air_k16 k = { p, entry, false, inputs, _mesa_pointer_hash_table_create(t->mem),
                         _mesa_pointer_hash_table_create(t->mem), _mesa_pointer_hash_table_create(t->mem) };
    /* part 1: every function one block; part 2: the entry a CFG of the class air_k16_cfg ports, every helper one block;
-    * part 6 (round 17): a helper with branches, its CFG of that class too (emit_function plans every function alike) */
+    * part 6 (round 17): a helper with branches, its CFG of that class too (emit_function plans every function alike);
+    * part 7 (round 21): a helper past the plan's budget, a straight line at each of its calls (air_k21_build) */
    unsigned shape = air_k16_cfg(t, entry);
    if (!shape)
       return 0;   /* air_k16_cfg said why */
    struct set *multi = _mesa_pointer_set_create(t->mem);
+   struct hash_table *chain = _mesa_pointer_hash_table_create(t->mem);   /* round 21: a helper -> its struct k21_fn */
    bool helpers = false;
    for (LLVMValueRef g = L.LLVMGetFirstFunction(t->module); g; g = L.LLVMGetNextFunction(g)) {
       if (L.LLVMIsDeclaration(g) || g == entry || !air_k18_live_fn(t, g))
@@ -4553,9 +4560,20 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
          K16_NO("a helper without a block");
       if (air_k18_one_block(t, g))
          continue;
+      const char *why = t->k16_why;
       const unsigned hs = air_k16_cfg(t, g);
-      if (!hs)
-         return 0;   /* air_k16_cfg said why, of the helper */
+      if (!hs) {
+         /* round 21: a helper the planner does not plan at all (past its budget), read call by call below */
+         struct k21_fn *cf = air_k21_build(t, g);
+         if (!cf) {
+            if (t->k21_why)
+               t->k16_why = ralloc_asprintf(t->mem, "%s; as a helper past the plan's budget: %s", t->k16_why, t->k21_why);
+            return 0;   /* air_k16_cfg said why, of the helper */
+         }
+         _mesa_hash_table_insert(chain, g, cf);
+         t->k16_why = why;
+         continue;
+      }
       _mesa_set_add(multi, g);
       helpers = true;
       shape = MAX2(shape, hs);
@@ -4563,7 +4581,8 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
    /* with function constants the translator specializes the text first (fc_air_specialize.rs) and prunes the branches
     * that become literal (prune_literal_branch_dead_blocks): round 18 reads its CFG through the view of its folding
     * (air_k18_build); without the view its CFG is not the one air_k16_cfg read (not ported) */
-   if (shape >= 2 && L.LLVMGetNamedMetadataNumOperands(t->module, "air.function_constants") && !t->k18)
+   const bool branches = shape >= 2 || chain->entries;
+   if (branches && L.LLVMGetNamedMetadataNumOperands(t->module, "air.function_constants") && !t->k18)
       K16_NO(t->k18_why ? t->k18_why : "function constants in a module with branches");
    k.phis = shape >= 2;
    for (LLVMValueRef g = L.LLVMGetFirstFunction(t->module); g; g = L.LLVMGetNextFunction(g)) {
@@ -4581,7 +4600,9 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
       /* pointers made or read in ways the translator rewrites before or while it emits (vec_scalar_merge, inline.rs
        * inline_pointer_select_consumers, ptr_phi_load.rs, ptr_table_offsets.rs, device addresses), stores through a
        * buffer (the raw form's guarded stores), atomics and fences */
-      if ((op == OP_PHI && (!k.phis || L.LLVMGetTypeKind(L.LLVMTypeOf(i)) == TY_POINTER)) || op == OP_PTRTOINT ||
+      const bool in_chain = chain->entries &&
+                            _mesa_hash_table_search(chain, L.LLVMGetBasicBlockParent(L.LLVMGetInstructionParent(i)));
+      if ((op == OP_PHI && ((!k.phis && !in_chain) || L.LLVMGetTypeKind(L.LLVMTypeOf(i)) == TY_POINTER)) || op == OP_PTRTOINT ||
           op == OP_INTTOPTR || op == 61 /* fence */ || op == 62 /* cmpxchg */ || op == 63 /* atomicrmw */ ||
           (op == OP_SELECT && L.LLVMGetTypeKind(L.LLVMTypeOf(i)) == TY_POINTER) ||
           (op == OP_STORE && (air_pre_mask(p->ptr, L.LLVMGetOperand(i, 1)) ||
@@ -4628,7 +4649,8 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
        * OpSelectionMerge after the call: lift_loop_merge_from_split_tail, split_inlined_selection_merge) is not ported:
        * the call's block ends in a branch to one block or a return, and is no loop header; and its function is the
        * entry or a helper with branches (a one-block helper is spliced into its caller's block first) */
-      if (_mesa_set_search(multi, callee)) {
+      struct hash_entry *che = chain->entries ? _mesa_hash_table_search(chain, callee) : NULL;
+      if (_mesa_set_search(multi, callee) || che) {
          LLVMBasicBlockRef cb = L.LLVMGetInstructionParent(i);
          LLVMValueRef cf = L.LLVMGetBasicBlockParent(cb);
          LLVMValueRef term = L.LLVMGetBasicBlockTerminator(cb);
@@ -4639,6 +4661,9 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
              !(top == OP_RET || (top == OP_BR && L.LLVMGetNumSuccessors(term) == 1)) ||
              (!one_block && (!be || ((const struct k16_blk *)be->data)->header)))
             K16_NO("a helper with branches called where its splice is not ported");
+         /* round 21: a helper past the plan's budget, where this call's constants leave it a straight line */
+         if (che && air_k18_live_block(t, cb) && !air_k21_folds(t, che->data, i))
+            K16_NO("a helper past the plan's budget that a call's constants do not fold to a straight line");
       }
       /* part 2: a buffer's pointer passed to a helper may be a byte cursor the emitter refuses to pass, whose call it
        * splices and emits again with the relooper feed (emit_tiers.rs inline_cursor_call_sites): not ported. Round 18,
@@ -4652,7 +4677,7 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
        * buffer's argument first, finds every such call's constant offset the parameter's own (0): the call is emitted
        * with the pointer, no splice, no relooper feed, and the spliced helper's access chains are the caller's buffer's
        * (air_k16_chain follows the parameter to its call sites) */
-      for (unsigned a = 0; k.phis && a < L.LLVMGetNumArgOperands(i); a++) {
+      for (unsigned a = 0; branches && a < L.LLVMGetNumArgOperands(i); a++) {
          LLVMValueRef arg = L.LLVMGetOperand(i, a);
          if (air_pre_mask(p->ptr, arg) && !L.LLVMIsAArgument(arg))
             K16_NO("a buffer pointer passed to a helper with branches present");
@@ -4704,7 +4729,7 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
          t->k16_why = "a buffer used, or indexed, in a way not ported";
    }
    *kept = kc;
-   *part = covered || kc ? (helpers ? 6 : shape) : 0;
+   *part = covered || kc ? (chain->entries ? 7 : helpers ? 6 : shape) : 0;
    return covered;
 }
 
@@ -5172,12 +5197,13 @@ air_dd_before_passes(struct air_tr *t)
    t->pre_part4 = part == 4 ? ported : 0;
    t->pre_part5 = part == 5 ? ported : 0;
    t->pre_part6 = part == 6 ? ported : 0;
+   t->pre_part7 = part == 7 ? ported : 0;
    if (getenv("NVMTL_AIR_NIR_DEBUG"))
       fprintf(stderr, "air-nir: kept buffers: asked %#x, sure %#x, surely not %#x, not sure %#x (not an unsized device "
               "buffer %#x, words %#x, first index walked %#x; port part 1 %#x, part 2 %#x, part 3 %#x, part 4 %#x, part 5 "
-              "%#x, kept by part 5 %#x, part 6 %#x%s%s)\n",
+              "%#x, kept by part 5 %#x, part 6 %#x, part 7 %#x%s%s)\n",
               t->pre_wanted, t->pre_sure, t->pre_sure_not, bad, nunsure, words, first_var, t->pre_part1, t->pre_part2,
-              t->pre_part3, t->pre_part4, t->pre_part5, t->pre_kept5, t->pre_part6,
+              t->pre_part3, t->pre_part4, t->pre_part5, t->pre_kept5, t->pre_part6, t->pre_part7,
               t->k16_why ? ", not ported: " : "",
               t->k16_why ? t->k16_why : "");
 }
@@ -14500,6 +14526,677 @@ air_k18_one_block(const struct air_tr *t, LLVMValueRef fn)
    for (LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(fn); bb && n < 2; bb = L.LLVMGetNextBasicBlock(bb))
       n += air_k18_live_block(t, bb);
    return n == 1;
+}
+
+/* ---- Round 21, part C1b: a helper past the plan's budget, a straight line at each of its calls --------------------
+ * emit_function plans no function past the local budget (plan.rs exceeds_local_structured_plan_budget: more than 128
+ * blocks with its switches lowered, or blocks times branching blocks over 4096; skip_source_cfg_construction, no
+ * air.wg.barrier or air.simdgroup.barrier call in the module): no plan is tried, the source blocks are emitted with
+ * inferred merges and the function is named for the construction (ownership_plan_rejected_functions).
+ * inline_all_emitted_helpers then splices it at its calls (passes/emitted_inline inline_multiblock, its parameters the
+ * call's arguments; inline_one_call makes an OpCompositeExtract of a parameter the object the argument's
+ * OpCompositeInsert chain put there, resolve_inserted_object), and finish's prune_constant_cfg folds what the call's
+ * constants decide (constfold/prune.rs prune_constant_branches_impl: forward_eval, fold_branches, prune_unreachable
+ * and collapse_trivial_phis, again until nothing changes). Where every block of the helper that is left ends in a
+ * branch to one block, the spliced region is a straight line: construct_cfg_functions_module finds no header in it
+ * (and no function of the helper's name), the caller keeps its plan and its phis, and for the kept decision the helper
+ * is what a one-block helper is. This reads that, call by call, and nothing else of such a helper:
+ * - the helper holds plain values only (no pointer in a parameter, a result or an operand; calls of AIR and LLVM
+ *   declarations that add no control flow), one return, every branch forward in the text's block order (no loop; the
+ *   order reorder_forward_local_def_blocks leaves), no branch or switch on a literal;
+ * - its switches as emit_function lowers them (air_k16_graph's rule on a graph of any size: lowered only where some
+ *   switch's inferred merge is its default, then a ladder where the merge is missing, is the default, or the case
+ *   order requires it; normalize_switch_bypass_merges not ported), the block and branching counts those give past
+ *   the budget;
+ * - the fold, round by round as the translator runs it, over the values whose emitted form the fold reads and that
+ *   were looked at in its modules: a 32-bit OpConstant (a literal, a literal of the function-constant folding), the
+ *   32-bit comparisons, and, or, xor, lshr, add, sub and mul, and/or of booleans, a 32-bit select on a constant
+ *   condition, zext and sext of a boolean (an OpSelect of two constants), a phi whose incomings left are one constant,
+ *   an extractvalue the splice elides, and the caller's values of the same kinds an argument is made of. A value it
+ *   does not read is no constant here: the translator then folds at least what this does, and the blocks it leaves
+ *   are among these.
+ * A switch left with a constant selector folds only as a ladder (fold_branches takes no OpSwitch). */
+enum { K21_RET, K21_BR, K21_COND, K21_SWITCH };
+
+struct k21_fn {
+   LLVMValueRef fn;
+   unsigned n;                 /* the kept blocks, in the text's order */
+   LLVMBasicBlockRef *bb;
+   LLVMValueRef *term;
+   uint8_t *kind;
+   unsigned *first, *nsucc;    /* a block's successors in succ: a conditional branch's true then false target, a
+                                * switch's default then its cases' in order */
+   unsigned *succ;
+   bool *ladder;               /* a switch lower_switches makes a ladder */
+   struct hash_table *index;   /* a kept block -> its place + 1 */
+};
+
+#define K21_NO(why) do { t->k21_why = (why); return NULL; } while (0)
+#define K21_ENC(x) ((void *)(uintptr_t)((((uint64_t)(x)) << 1) | 1))
+#define K21_DEC(p) ((uint32_t)(((uintptr_t)(p)) >> 1))
+
+/* a type no pointer hides in: an integer, half or float, vectors of them, structures and arrays of those */
+static bool
+air_k21_value_type(LLVMTypeRef ty, unsigned depth)
+{
+   if (depth > 8)
+      return false;
+   switch (L.LLVMGetTypeKind(ty)) {
+   case TY_HALF:
+   case TY_FLOAT:
+      return true;
+   case TY_INTEGER:
+      return L.LLVMGetIntTypeWidth(ty) <= 64;
+   case TY_VECTOR: {
+      LLVMTypeRef et = L.LLVMGetElementType(ty);
+      const int kind = L.LLVMGetTypeKind(et);
+      return L.LLVMGetVectorSize(ty) <= 16 &&
+             (kind == TY_HALF || kind == TY_FLOAT || (kind == TY_INTEGER && L.LLVMGetIntTypeWidth(et) <= 64));
+   }
+   case TY_ARRAY:
+      return air_k21_value_type(L.LLVMGetElementType(ty), depth + 1);
+   case TY_STRUCT: {
+      const unsigned n = L.LLVMCountStructElementTypes(ty);
+      for (unsigned i = 0; i < n; i++)
+         if (!air_k21_value_type(L.LLVMStructGetTypeAtIndex(ty, i), depth + 1))
+            return false;
+      return n > 0;
+   }
+   default:
+      return false;
+   }
+}
+
+/* a declaration such a helper may call: AIR's and LLVM's value functions (what air_k16_part1 refuses in any function,
+ * and what ends, waits, stores or asks the module something, are not among them) */
+static bool
+air_k21_call_ok(const char *name)
+{
+   static const char *const no[] = { "discard", "barrier", "atomic", "write", "imageblock", "ray", "intersect", "matrix",
+                                     "agx", "simdgroup", "mem", "texture", "sampler", "lifetime", "stack", "va_",
+                                     "function_constant", "get_", "is_", "store", "load", "prefetch", "trap", "assume" };
+   if (!air_starts(name, "air.") && !air_starts(name, "llvm."))
+      return false;
+   for (unsigned i = 0; i < ARRAY_SIZE(no); i++)
+      if (strstr(name, no[i]))
+         return false;
+   return true;
+}
+
+/* first_reachable_case_targets on such a helper's graph (air_k16_reaches_case): the case targets of switch s reached
+ * from start's successors before the merge (and stop), other case targets not walked through; `reached` set, the
+ * count returned */
+static unsigned
+air_k21_reaches_case(const struct k21_fn *f, const bool *is_case, unsigned start, int merge, int stop, bool *reached,
+                     bool *seen, unsigned *stack)
+{
+   unsigned top = 0, found = 0;
+   memset(seen, 0, f->n * sizeof *seen);
+   memset(reached, 0, f->n * sizeof *reached);
+   for (unsigned k = 0; k < f->nsucc[start]; k++)
+      stack[top++] = f->succ[f->first[start] + k];
+   while (top) {
+      const unsigned v = stack[--top];
+      if ((int)v == merge || (int)v == stop || seen[v])
+         continue;
+      seen[v] = true;
+      if (v != start && is_case[v]) {
+         reached[v] = true;
+         found++;
+         continue;
+      }
+      for (unsigned k = 0; k < f->nsucc[v]; k++)
+         if (!seen[f->succ[f->first[v] + k]])
+            stack[top++] = f->succ[f->first[v] + k];
+   }
+   return found;
+}
+
+/* The helper `fn` as the rule above reads it, or NULL: t->k21_why says why it is no such helper, NULL where it is
+ * within the plan's budget (the planner's to decide: air_k16_cfg's reason stands). */
+static struct k21_fn *
+air_k21_build(struct air_tr *t, LLVMValueRef fn)
+{
+   t->k21_why = NULL;
+   LLVMTypeRef rt = L.LLVMGetReturnType(L.LLVMGlobalGetValueType(fn));
+   if (L.LLVMGetTypeKind(rt) != TY_VOID && !air_k21_value_type(rt, 0))
+      K21_NO("a result that is no plain value");
+   for (unsigned i = 0; i < L.LLVMCountParams(fn); i++)
+      if (!air_k21_value_type(L.LLVMTypeOf(L.LLVMGetParam(fn, i)), 0))
+         K21_NO("a parameter that is no plain value");
+   for (LLVMValueRef g = L.LLVMGetFirstFunction(t->module); g; g = L.LLVMGetNextFunction(g)) {
+      const char *gn = L.LLVMIsDeclaration(g) ? air_name(g, NULL) : "";
+      if (!strcmp(gn, "air.wg.barrier") || !strcmp(gn, "air.simdgroup.barrier"))
+         K21_NO("a barrier in the module (bounded_barrier_plan)");
+   }
+   struct k21_fn *f = rzalloc(t->mem, struct k21_fn);
+   unsigned n = 0, edges = 0;
+   for (LLVMBasicBlockRef b = L.LLVMGetFirstBasicBlock(fn); b; b = L.LLVMGetNextBasicBlock(b)) {
+      if (!air_k18_live_block(t, b))
+         continue;
+      LLVMValueRef term = L.LLVMGetBasicBlockTerminator(b);
+      const char *bn = L.LLVMGetBasicBlockName(b);
+      if (!term)
+         K21_NO("a block without a terminator");
+      if (bn && *bn)
+         K21_NO("a named block");
+      edges += L.LLVMGetNumSuccessors(term);
+      n++;
+   }
+   if (n < 2)
+      K21_NO(NULL);
+   f->fn = fn;
+   f->n = n;
+   f->bb = rzalloc_array(t->mem, LLVMBasicBlockRef, n);
+   f->term = rzalloc_array(t->mem, LLVMValueRef, n);
+   f->kind = rzalloc_array(t->mem, uint8_t, n);
+   f->first = rzalloc_array(t->mem, unsigned, n);
+   f->nsucc = rzalloc_array(t->mem, unsigned, n);
+   f->succ = rzalloc_array(t->mem, unsigned, edges + 1);
+   f->ladder = rzalloc_array(t->mem, bool, n);
+   f->index = _mesa_pointer_hash_table_create(t->mem);
+   n = 0;
+   for (LLVMBasicBlockRef b = L.LLVMGetFirstBasicBlock(fn); b; b = L.LLVMGetNextBasicBlock(b)) {
+      if (!air_k18_live_block(t, b))
+         continue;
+      f->bb[n] = b;
+      f->term[n] = L.LLVMGetBasicBlockTerminator(b);
+      _mesa_hash_table_insert(f->index, b, (void *)(uintptr_t)(n + 1));
+      n++;
+   }
+   /* plain values only */
+   for (unsigned i = 0; i < n; i++) {
+      for (LLVMValueRef ins = L.LLVMGetFirstInstruction(f->bb[i]); ins && ins != f->term[i]; ins = L.LLVMGetNextInstruction(ins)) {
+         const int op = L.LLVMGetInstructionOpcode(ins);
+         unsigned nops = (unsigned)L.LLVMGetNumOperands(ins);
+         switch (op) {
+         case OP_ADD: case OP_FADD: case OP_SUB: case OP_FSUB: case OP_MUL: case OP_FMUL: case OP_FDIV: case OP_SHL:
+         case OP_LSHR: case OP_ASHR: case OP_AND: case OP_OR: case OP_XOR: case OP_TRUNC: case OP_ZEXT: case OP_SEXT:
+         case OP_FPTOUI: case OP_FPTOSI: case OP_UITOFP: case OP_SITOFP: case OP_FPTRUNC: case OP_FPEXT: case OP_BITCAST:
+         case OP_ICMP: case OP_FCMP: case OP_PHI: case OP_SELECT: case OP_EXTRACTELEMENT: case OP_INSERTELEMENT:
+         case OP_SHUFFLEVECTOR: case OP_EXTRACTVALUE: case OP_INSERTVALUE: case OP_FNEG: case OP_FREEZE:
+            break;
+         case OP_CALL: {
+            LLVMValueRef callee = L.LLVMGetCalledValue(ins);
+            if (!callee || !L.LLVMIsAFunction(callee) || !L.LLVMIsDeclaration(callee) || !air_k21_call_ok(air_name(callee, NULL)))
+               K21_NO("a call that is no AIR or LLVM value function's");
+            nops = L.LLVMGetNumArgOperands(ins);
+            break;
+         }
+         default:
+            K21_NO("an instruction that is no plain value's (memory, a division, a pointer)");
+         }
+         if (!air_k21_value_type(L.LLVMTypeOf(ins), 0))
+            K21_NO("a value that is no plain value");
+         for (unsigned o = 0; o < nops; o++) {
+            LLVMValueRef v = L.LLVMGetOperand(ins, o);
+            if (!v || L.LLVMIsAConstantExpr(v) || !air_k21_value_type(L.LLVMTypeOf(v), 0))
+               K21_NO("an operand that is no plain value");
+         }
+      }
+   }
+   /* the blocks' ends: forward edges only */
+   unsigned *npred = rzalloc_array(t->mem, unsigned, n);
+   unsigned ne = 0, rets = 0, nswitch = 0;
+   for (unsigned i = 0; i < n; i++) {
+      LLVMValueRef term = f->term[i];
+      LLVMBasicBlockRef one = air_k18_one(t, term);
+      if (air_k18_on_literal(t, term))
+         K21_NO("a branch the function-constant folding leaves on a literal");
+      const int op = one ? OP_BR : L.LLVMGetInstructionOpcode(term);
+      f->first[i] = ne;
+      if (op == OP_RET) {
+         if (L.LLVMGetNumOperands(term) && (L.LLVMIsAConstantExpr(L.LLVMGetOperand(term, 0)) ||
+                                             !air_k21_value_type(L.LLVMTypeOf(L.LLVMGetOperand(term, 0)), 0)))
+            K21_NO("a result that is no plain value");
+         f->kind[i] = K21_RET;
+         rets++;
+         continue;
+      }
+      const unsigned ns = one ? 1 : L.LLVMGetNumSuccessors(term);
+      if (op == OP_SWITCH) {
+         LLVMValueRef c = L.LLVMGetOperand(term, 0);
+         bool lit = false;
+         if (c)
+            air_k18_value(t, c, &lit);
+         if (!c || L.LLVMIsAConstantInt(c) || L.LLVMIsAUndefValue(c) || L.LLVMIsAConstantExpr(c) || lit ||
+             air_k18_defuse(t, term, 0) || L.LLVMGetTypeKind(L.LLVMTypeOf(c)) != TY_INTEGER ||
+             L.LLVMGetIntTypeWidth(L.LLVMTypeOf(c)) != 32)
+            K21_NO("a switch on a constant, or on a value that is no 32-bit integer");
+         if (ns < 2)
+            K21_NO("a switch of no case");
+         for (unsigned k = 1; k < ns; k++)
+            if (!L.LLVMIsAConstantInt(L.LLVMGetOperand(term, 2 * k)))
+               K21_NO("a switch case that is not a constant");
+         f->kind[i] = K21_SWITCH;
+         nswitch++;
+      } else if (op != OP_BR || ns < 1 || ns > 2) {
+         K21_NO("a terminator other than br, switch and ret");
+      } else if (ns == 2) {
+         LLVMValueRef c = L.LLVMGetCondition(term);
+         bool lit = false;
+         if (c)
+            air_k18_value(t, c, &lit);
+         const struct air_k18_def *dd = air_k18_defuse(t, term, 0);
+         if (!c || (L.LLVMIsAConstantInt(c) && !(dd && !dd->given)) || L.LLVMIsAUndefValue(c) || L.LLVMIsAConstantExpr(c) || lit)
+            K21_NO("a branch on a constant");
+         if (L.LLVMGetSuccessor(term, 0) == L.LLVMGetSuccessor(term, 1))
+            K21_NO("a branch with two equal targets");
+         f->kind[i] = K21_COND;
+      } else {
+         f->kind[i] = K21_BR;
+      }
+      for (unsigned k = 0; k < ns; k++) {
+         struct hash_entry *he = _mesa_hash_table_search(f->index, one ? one : L.LLVMGetSuccessor(term, k));
+         if (!he)
+            K21_NO("a branch out of the function");
+         const unsigned to = (unsigned)(uintptr_t)he->data - 1;
+         if (to <= i)
+            K21_NO("a loop, or blocks not in a forward order");
+         f->succ[ne++] = to;
+         npred[to]++;
+      }
+      f->nsucc[i] = ns;
+   }
+   if (rets != 1)
+      K21_NO("not one ret");
+   for (unsigned i = 1; i < n; i++)
+      if (!npred[i])
+         K21_NO("a block nothing branches to");
+   /* emit_function's switch lowering (air_k16_graph's, on this graph): infer_switch_merges per switch, the first block
+    * after it in layout that every target reaches (itself counted) on every path; with forward edges only, a block
+    * all of whose paths pass the candidate is one whose successors' all do */
+   const unsigned words = (n + 63) / 64;
+   uint64_t *reach = rzalloc_array(t->mem, uint64_t, (size_t)n * words);
+   for (unsigned v = n; v-- > 0; ) {
+      uint64_t *rv = reach + (size_t)v * words;
+      rv[v >> 6] |= 1ull << (v & 63);
+      for (unsigned k = 0; k < f->nsucc[v]; k++) {
+         const uint64_t *rs = reach + (size_t)f->succ[f->first[v] + k] * words;
+         for (unsigned w = 0; w < words; w++)
+            rv[w] |= rs[w];
+      }
+   }
+   int *smerge = rzalloc_array(t->mem, int, n), *sinter = rzalloc_array(t->mem, int, n);
+   bool *ap = rzalloc_array(t->mem, bool, n), *is_case = rzalloc_array(t->mem, bool, n);
+   bool lower = false;
+   for (unsigned s = 0; nswitch && s < n; s++) {
+      smerge[s] = sinter[s] = -1;
+      if (f->kind[s] != K21_SWITCH)
+         continue;
+      const unsigned *tg = f->succ + f->first[s];
+      for (unsigned c = s + 1; c < n && smerge[s] < 0; c++) {
+         bool all = true;
+         for (unsigned k = 0; all && k < f->nsucc[s]; k++)
+            all = (reach[(size_t)tg[k] * words + (c >> 6)] >> (c & 63)) & 1;
+         if (!all)
+            continue;
+         for (unsigned v = c + 1; v < n; v++)
+            ap[v] = false;
+         ap[c] = true;
+         for (unsigned v = c; v-- > s + 1; ) {
+            ap[v] = f->nsucc[v] > 0;
+            for (unsigned k = 0; ap[v] && k < f->nsucc[v]; k++)
+               ap[v] = ap[f->succ[f->first[v] + k]];
+         }
+         for (unsigned k = 0; all && k < f->nsucc[s]; k++)
+            all = ap[tg[k]];
+         if (all)
+            smerge[s] = (int)c;
+         else if (sinter[s] < 0)
+            sinter[s] = (int)c;
+      }
+      lower |= smerge[s] >= 0 && (unsigned)smerge[s] == tg[0];
+   }
+   unsigned blocks = n, branching = 0;
+   bool *reached = rzalloc_array(t->mem, bool, n), *seen = rzalloc_array(t->mem, bool, n);
+   unsigned *stack = rzalloc_array(t->mem, unsigned, edges + 1), *order = rzalloc_array(t->mem, unsigned, edges + 1);
+   for (unsigned s = 0; s < n; s++) {
+      if (f->kind[s] == K21_COND)
+         branching++;
+      if (f->kind[s] != K21_SWITCH)
+         continue;
+      const unsigned *tg = f->succ + f->first[s];
+      const unsigned nc = f->nsucc[s] - 1;
+      const int m = smerge[s];
+      if (lower && sinter[s] >= 0 && m >= 0 && f->kind[sinter[s]] == K21_BR && f->succ[f->first[sinter[s]]] == (unsigned)m)
+         K21_NO("a switch bypass merge (normalize_switch_bypass_merges)");
+      bool ladder = lower && (m < 0 || (unsigned)m == tg[0]);
+      if (lower && !ladder) {
+         /* switch_case_order_requires_ladder (air_k16_case_order_ladder): the distinct case targets in case order */
+         unsigned no = 0;
+         bool default_is_case = false;
+         memset(is_case, 0, n * sizeof *is_case);
+         for (unsigned k = 1; k <= nc; k++) {
+            if (!is_case[tg[k]])
+               order[no++] = tg[k];
+            is_case[tg[k]] = true;
+            default_is_case |= tg[k] == tg[0];
+         }
+         if (!default_is_case && air_k21_reaches_case(f, is_case, tg[0], m, (int)s, reached, seen, stack))
+            ladder = true;
+         for (unsigned idx = 0; !ladder && no >= 2 && idx < no; idx++) {
+            if (!air_k21_reaches_case(f, is_case, order[idx], m, -1, reached, seen, stack))
+               continue;
+            for (unsigned j = 0; j < no; j++)
+               if (reached[order[j]] && idx + 1 != j)
+                  ladder = true;
+         }
+      }
+      f->ladder[s] = ladder;
+      if (ladder) {
+         /* rung 0 is the switch's block, one block per further case, a pass-through behind each middle one */
+         blocks += nc >= 2 ? 2 * nc - 3 : 0;
+         branching += nc;
+      } else {
+         bool two = false;
+         for (unsigned k = 1; k <= nc; k++)
+            two |= tg[k] != tg[0];
+         branching += two;
+      }
+   }
+   /* plan.rs exceeds_local_structured_plan_budget (LOCAL_STRUCTURED_PLAN_MAX_BLOCKS, _WORK_BUDGET) */
+   if (!(blocks > K16_MAX_BLOCKS || (uint64_t)blocks * MAX2(branching, 1) > 4096))
+      K21_NO(NULL);
+   return f;
+}
+
+struct k21_eval {
+   struct air_tr *t;
+   const struct k21_fn *f;
+   LLVMValueRef call;
+   struct hash_table *vals;    /* a value of the helper the fold knows a constant -> K21_ENC of it */
+   struct hash_table *outer;   /* a value of the caller -> K21_ENC of its constant, or (void *)2 for none */
+};
+
+static bool air_k21_transfer(struct k21_eval *e, LLVMValueRef ins, uint32_t *out, unsigned depth);
+
+/* v as forward_eval knows it: true and its value when the translator's module holds a constant there for sure (a
+ * 32-bit OpConstant of one word, OpConstantTrue or OpConstantFalse: module_scalar_constants), or a value this round
+ * computed one */
+static bool
+air_k21_const(struct k21_eval *e, LLVMValueRef v, uint32_t *out, unsigned depth)
+{
+   const struct air_tr *t = e->t;
+   LLVMTypeRef ty = L.LLVMTypeOf(v);
+   if (L.LLVMGetTypeKind(ty) != TY_INTEGER)
+      return false;
+   const unsigned w = L.LLVMGetIntTypeWidth(ty);
+   if (w != 32 && w != 1)
+      return false;
+   /* a value the function-constant folding substituted: its literal as the text holds it, or the value chosen */
+   const struct air_k18_val *s = air_k18_sub(t, v);
+   if (s) {
+      if (s->k == K18_LOCAL)
+         return depth < 16 && s->local && s->local != v && air_k21_const(e, s->local, out, depth + 1);
+      if (s->k == K18_BOOL && w == 1) {
+         *out = (uint32_t)(s->v & 1);
+         return true;
+      }
+      /* the literal's token (air_k18_token) as the emitter reads it: an unsigned one const_int's word, a signed one
+       * const_signed_int's */
+      if (w == 32 && ((s->k == K18_INT && s->v <= UINT32_MAX) ||
+                      (s->k == K18_SINT && (int64_t)s->v <= INT32_MAX && (int64_t)s->v >= INT32_MIN))) {
+         *out = (uint32_t)s->v;
+         return true;
+      }
+      return false;
+   }
+   bool lit = false;
+   air_k18_value(t, v, &lit);
+   if (lit)
+      return false;   /* a disabled argument's zero, a literal of the structure fold: not read here */
+   if (L.LLVMIsAConstantInt(v)) {
+      *out = w == 1 ? (uint32_t)(L.LLVMConstIntGetZExtValue(v) & 1) : (uint32_t)L.LLVMConstIntGetZExtValue(v);
+      return true;
+   }
+   struct hash_entry *he = _mesa_hash_table_search(e->vals, v);
+   if (he) {
+      *out = K21_DEC(he->data);
+      return true;
+   }
+   if (!L.LLVMIsAInstruction(v) || L.LLVMGetBasicBlockParent(L.LLVMGetInstructionParent(v)) == e->f->fn ||
+       !air_k18_live_block(t, L.LLVMGetInstructionParent(v)))
+      return false;   /* an argument, a global, an undef; a value of the helper the fold does not know */
+   /* a value of the caller: the same function as the spliced helper's blocks, the same forward_eval */
+   he = _mesa_hash_table_search(e->outer, v);
+   if (he) {
+      *out = K21_DEC(he->data);
+      return ((uintptr_t)he->data & 1) != 0;
+   }
+   const bool known = depth < 16 && air_k21_transfer(e, v, out, depth + 1);
+   _mesa_hash_table_insert(e->outer, v, known ? K21_ENC(*out) : (void *)(uintptr_t)2);
+   return known;
+}
+
+/* operand oi of `user` (a use air_fc_specialize rewrote is not the translator's: no constant) */
+static bool
+air_k21_operand(struct k21_eval *e, LLVMValueRef user, unsigned oi, uint32_t *out, unsigned depth)
+{
+   LLVMValueRef v = L.LLVMGetOperand(user, oi);
+   if (!v || air_k18_defuse(e->t, user, oi))
+      return false;
+   return air_k21_const(e, v, out, depth);
+}
+
+/* forward_eval's rules (constfold/eval.rs) on the forms the emitter gives these instructions: OpIEqual, OpINotEqual,
+ * OpU* (ucmp_fold: against a constant 0 on the side that decides it, the other operand does not matter), OpS* (scmp_fold
+ * at the operands' 32 bits), OpBitwiseAnd/Or/Xor, OpLogicalAnd/Or, OpShiftRightLogical, OpIAdd/OpISub/OpIMul masked to
+ * the result's 32 bits, OpSelect on a constant condition. What has no rule there (xor of booleans is
+ * OpLogicalNotEqual, shl, the other conversions) or was not looked at (a select of booleans, other widths) is no
+ * constant. A phi and an extractvalue are the caller of this's to read. */
+static bool
+air_k21_transfer(struct k21_eval *e, LLVMValueRef ins, uint32_t *out, unsigned depth)
+{
+   LLVMTypeRef ty = L.LLVMTypeOf(ins);
+   if (L.LLVMGetTypeKind(ty) != TY_INTEGER)
+      return false;
+   const unsigned w = L.LLVMGetIntTypeWidth(ty);
+   if (w != 32 && w != 1)
+      return false;
+   uint32_t x = 0, y = 0;
+   const int op = L.LLVMGetInstructionOpcode(ins);
+   switch (op) {
+   case OP_ICMP: {
+      LLVMTypeRef ot = L.LLVMTypeOf(L.LLVMGetOperand(ins, 0));
+      if (L.LLVMGetTypeKind(ot) != TY_INTEGER || L.LLVMGetIntTypeWidth(ot) != 32)
+         return false;
+      const bool kx = air_k21_operand(e, ins, 0, &x, depth), ky = air_k21_operand(e, ins, 1, &y, depth);
+      const bool both = kx && ky;
+      switch (L.LLVMGetICmpPredicate(ins)) {
+      case ICMP_EQ: *out = x == y; return both;
+      case ICMP_NE: *out = x != y; return both;
+      case ICMP_ULT: *out = both && x < y; return both || (ky && !y);
+      case ICMP_UGT: *out = both && x > y; return both || (kx && !x);
+      case ICMP_ULE: *out = !both || x <= y; return both || (kx && !x);
+      case ICMP_UGE: *out = !both || x >= y; return both || (ky && !y);
+      case ICMP_SLT: *out = (int32_t)x < (int32_t)y; return both;
+      case ICMP_SGT: *out = (int32_t)x > (int32_t)y; return both;
+      case ICMP_SLE: *out = (int32_t)x <= (int32_t)y; return both;
+      case ICMP_SGE: *out = (int32_t)x >= (int32_t)y; return both;
+      default: return false;
+      }
+   }
+   case OP_AND:
+   case OP_OR:
+   case OP_XOR:
+      if ((w == 1 && op == OP_XOR) || !air_k21_operand(e, ins, 0, &x, depth) || !air_k21_operand(e, ins, 1, &y, depth))
+         return false;
+      *out = op == OP_AND ? x & y : op == OP_OR ? x | y : x ^ y;
+      return true;
+   case OP_LSHR:
+   case OP_ADD:
+   case OP_SUB:
+   case OP_MUL:
+      if (w != 32 || !air_k21_operand(e, ins, 0, &x, depth) || !air_k21_operand(e, ins, 1, &y, depth))
+         return false;
+      *out = op == OP_LSHR ? (y < 32 ? x >> y : 0) : op == OP_ADD ? x + y : op == OP_SUB ? x - y : x * y;
+      return true;
+   case OP_SELECT: {
+      LLVMTypeRef ct = L.LLVMTypeOf(L.LLVMGetOperand(ins, 0));
+      if (w != 32 || L.LLVMGetTypeKind(ct) != TY_INTEGER || !air_k21_operand(e, ins, 0, &x, depth))
+         return false;
+      return air_k21_operand(e, ins, x ? 1 : 2, out, depth);
+   }
+   case OP_ZEXT:
+   case OP_SEXT: {
+      LLVMTypeRef st = L.LLVMTypeOf(L.LLVMGetOperand(ins, 0));
+      if (w != 32 || L.LLVMGetTypeKind(st) != TY_INTEGER || L.LLVMGetIntTypeWidth(st) != 1 ||
+          !air_k21_operand(e, ins, 0, &x, depth))
+         return false;
+      *out = x ? (op == OP_ZEXT ? 1u : 0xffffffffu) : 0;
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+/* The caller's value a value of the helper is once it is spliced: a parameter's argument, or the object an
+ * OpCompositeExtract of one is elided to (inline_one_call: resolve_inserted_object down the argument's
+ * OpCompositeInsert chain, an insertvalue's inserted value where the paths are equal, into it where the insert's path
+ * is a prefix, else on to the aggregate it was inserted into; anything else in the chain and the extract stays).
+ * *user and *oi: where that value is an operand. NULL where it stays a value of the helper. */
+static LLVMValueRef
+air_k21_resolve(struct k21_eval *e, LLVMValueRef v, LLVMValueRef *user, unsigned *oi, unsigned depth)
+{
+   const struct air_tr *t = e->t;
+   if (depth > 8 || air_k18_sub(t, v))
+      return NULL;
+   if (L.LLVMIsAArgument(v)) {
+      for (unsigned i = 0; i < L.LLVMCountParams(e->f->fn) && i < L.LLVMGetNumArgOperands(e->call); i++)
+         if (L.LLVMGetParam(e->f->fn, i) == v) {
+            *user = e->call;
+            *oi = i;
+            return L.LLVMGetOperand(e->call, i);
+         }
+      return NULL;
+   }
+   if (!L.LLVMIsAInstruction(v) || L.LLVMGetInstructionOpcode(v) != OP_EXTRACTVALUE ||
+       L.LLVMGetBasicBlockParent(L.LLVMGetInstructionParent(v)) != e->f->fn || air_k18_defuse(t, v, 0))
+      return NULL;
+   LLVMValueRef u = NULL;
+   unsigned ui = 0;
+   LLVMValueRef agg = air_k21_resolve(e, L.LLVMGetOperand(v, 0), &u, &ui, depth + 1);
+   const unsigned *path = L.LLVMGetIndices(v);
+   unsigned np = L.LLVMGetNumIndices(v);
+   for (unsigned guard = 0; agg && guard < 256; guard++) {
+      if (air_k18_defuse(t, u, ui) || air_k18_sub(t, agg) || !L.LLVMIsAInstruction(agg) ||
+          L.LLVMGetInstructionOpcode(agg) != OP_INSERTVALUE || !air_k18_live_block(t, L.LLVMGetInstructionParent(agg)))
+         return NULL;
+      const unsigned *ip = L.LLVMGetIndices(agg);
+      const unsigned ni = L.LLVMGetNumIndices(agg);
+      const bool prefix = ni <= np && !memcmp(ip, path, ni * sizeof *ip);
+      u = agg;
+      if (prefix && ni == np) {
+         *user = agg;
+         *oi = 1;
+         return L.LLVMGetOperand(agg, 1);
+      }
+      ui = prefix ? 1 : 0;
+      if (prefix) {
+         path += ni;
+         np -= ni;
+      }
+      agg = L.LLVMGetOperand(agg, ui);
+   }
+   return NULL;
+}
+
+/* The helper spliced at `call`: whether the fold leaves its blocks a straight line. Rounds as
+ * prune_constant_branches_impl's: the values over the blocks and the phi incomings left, the branches on a constant
+ * folded (a ladder's rungs: the case the selector equals, else the default), the blocks no longer reached dropped. */
+static bool
+air_k21_folds(struct air_tr *t, const struct k21_fn *f, LLVMValueRef call)
+{
+   struct k21_eval e = { t, f, call, _mesa_pointer_hash_table_create(t->mem), _mesa_pointer_hash_table_create(t->mem) };
+   const unsigned n = f->n;
+   int *to = rzalloc_array(t->mem, int, n);   /* the block a folded branch goes to, -1 while it is not folded */
+   bool *alive = rzalloc_array(t->mem, bool, n);
+   for (unsigned i = 0; i < n; i++)
+      to[i] = -1;
+   for (unsigned round = 0; round <= n; round++) {
+      memset(alive, 0, n * sizeof *alive);
+      alive[0] = true;
+      for (unsigned i = 0; i < n; i++) {
+         if (!alive[i])
+            continue;
+         if (to[i] >= 0)
+            alive[to[i]] = true;
+         else
+            for (unsigned k = 0; k < f->nsucc[i]; k++)
+               alive[f->succ[f->first[i] + k]] = true;
+      }
+      _mesa_hash_table_clear(e.vals, NULL);
+      for (unsigned i = 0; i < L.LLVMCountParams(f->fn) && i < L.LLVMGetNumArgOperands(call); i++) {
+         uint32_t x;
+         if (air_k21_operand(&e, call, i, &x, 0))
+            _mesa_hash_table_insert(e.vals, L.LLVMGetParam(f->fn, i), K21_ENC(x));
+      }
+      for (unsigned i = 0; i < n; i++) {
+         if (!alive[i])
+            continue;
+         for (LLVMValueRef ins = L.LLVMGetFirstInstruction(f->bb[i]); ins && ins != f->term[i]; ins = L.LLVMGetNextInstruction(ins)) {
+            LLVMTypeRef ty = L.LLVMTypeOf(ins);
+            if (L.LLVMGetTypeKind(ty) != TY_INTEGER || (L.LLVMGetIntTypeWidth(ty) != 32 && L.LLVMGetIntTypeWidth(ty) != 1))
+               continue;
+            const int op = L.LLVMGetInstructionOpcode(ins);
+            uint32_t x = 0;
+            bool known = false;
+            if (op == OP_PHI) {
+               /* the incomings prune_unreachable leaves (the blocks that still branch here): one constant */
+               bool any = false, same = true;
+               for (unsigned k = 0; same && k < L.LLVMCountIncoming(ins); k++) {
+                  LLVMBasicBlockRef from = L.LLVMGetIncomingBlock(ins, k);
+                  struct hash_entry *he = _mesa_hash_table_search(f->index, from);
+                  if (!he || !air_k18_incoming(t, from, f->bb[i]))
+                     continue;   /* an edge the function-constant folding dropped */
+                  const unsigned p = (unsigned)(uintptr_t)he->data - 1;
+                  bool edge = false;
+                  for (unsigned s = 0; s < f->nsucc[p]; s++)
+                     edge |= f->succ[f->first[p] + s] == i;
+                  if (!alive[p] || !edge || (to[p] >= 0 && (unsigned)to[p] != i))
+                     continue;
+                  uint32_t y;
+                  same = air_k21_operand(&e, ins, k, &y, 0) && (!any || y == x);
+                  x = y;
+                  any = true;
+               }
+               known = any && same;
+            } else if (op == OP_EXTRACTVALUE) {
+               LLVMValueRef u = NULL;
+               unsigned ui = 0;
+               known = air_k21_resolve(&e, ins, &u, &ui, 0) && air_k21_operand(&e, u, ui, &x, 0);
+            } else {
+               known = air_k21_transfer(&e, ins, &x, 0);
+            }
+            if (known)
+               _mesa_hash_table_insert(e.vals, ins, K21_ENC(x));
+         }
+      }
+      bool changed = false;
+      for (unsigned i = 0; i < n; i++) {
+         uint32_t x;
+         if (!alive[i] || to[i] >= 0 || (f->kind[i] != K21_COND && !(f->kind[i] == K21_SWITCH && f->ladder[i])) ||
+             !air_k21_operand(&e, f->term[i], 0, &x, 0))
+            continue;
+         if (f->kind[i] == K21_COND) {
+            to[i] = (int)f->succ[f->first[i] + (x ? 0 : 1)];
+         } else {
+            to[i] = (int)f->succ[f->first[i]];
+            for (unsigned k = 1; k < f->nsucc[i]; k++)
+               if ((uint32_t)L.LLVMConstIntGetZExtValue(L.LLVMGetOperand(f->term[i], 2 * k)) == x)
+                  to[i] = (int)f->succ[f->first[i] + k];
+         }
+         changed = true;
+      }
+      if (!changed)
+         break;
+   }
+   for (unsigned i = 0; i < n; i++)
+      if (alive[i] && to[i] < 0 && f->nsucc[i] > 1)
+         return false;
+   return true;
 }
 
 /* The translator's value of an argument's gate (the node after "air.function_constant"): its global's value in

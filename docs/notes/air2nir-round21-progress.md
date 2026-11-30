@@ -147,3 +147,43 @@ How to look at the translator's route: METAL2VULKAN_RETRY_DEBUG=1 METAL2VULKAN_R
 RELOOP lines appear only when construction runs), METAL2VULKAN_PHASE_DUMP=<prefix> (SPIR-V per pass phase; p-06 is the
 module right before finish), AIRSWEEP_SPV_DIR (final module), spirv-dis at ~/nullmoth-claude/toolchain/bin,
 GRAMMAR in w28/grammar.env, src/tools/air-nir/kept_walk.py (per chain: reachable ids, data sources).
+
+## C1b-1 written in the cloud (2026-11-30 ~10:10Z; the Mac is in Windows) — NOT yet seen on real functions or the card
+Isaac restarted into Windows at ~09:25Z and asked for the work to go on in the cloud. Done there, on Linux (host NVK on
+the drm shim + the translator as a .so + airsweep; recipe in the project files, `nullmoth/harness/kept-linux/README.md`):
+- `nvk/air/nvk_air_to_nir.c`: `air_k21_build` / `air_k21_folds` (+ `air_k21_const`, `_transfer`, `_resolve`), wired in
+  `air_k16_part1`: a helper `air_k16_cfg` cannot read is tried as "a helper past the plan's budget"; its call sites obey
+  part 6's rule and each must fold to a straight line. Decided buffers are reported as `part 7` in the debug line
+  (`pre_part7`); the reason of a refusal is `<air_k16_cfg's>; as a helper past the plan's budget: <why>` or "a helper past
+  the plan's budget that a call's constants do not fold to a straight line". K16 limits untouched (a graph of its own).
+- Translator: one retry-debug line in `construct_cfg_functions_module` (`construct: selected=N named=N functions=N`).
+- `tools/air-nir/kept-port-stress/gen_chain.py` + `run_chain.sh`: 132 modules as LLVM text (36 written by hand, 96 random
+  helpers), Linux: failed 0; chain 68 (each: KSELF SAME, `construct: selected=0`, one conditional branch left in the
+  translator's module, the caller's own), refuse 63 (40 of the random ones are functions the translator's construction
+  takes, `selected=1`: the hazard the rule exists for), other 1.
+What the Linux run does NOT cover, for the Mac session:
+1. The function-constant view (`air_k18_*`) inside `air_k21_*`: no module with `air.function_constants` ran (they need
+   Apple's compiler and a request with constants). Real composite_color depends on it (RenderState from FC literals):
+   `air_k21_const` reads a substituted literal (K18_INT / K18_SINT / K18_BOOL) as the emitter's const_int word.
+2. Real functions: the 6 mask_color desk records first (w28/kc/cc-desk.txt), then `w28/sweeps.sh` over the desk,
+   cache and WS/CA sets with KSELF different = 0, and the two older stress sets (run.sh 37/0, run_fc.sh 52/0) for
+   regressions. If composite_color is still refused, the debug line now says which of the rule's conditions fails
+   (a named block, a loop or a non-forward block order, a call that is no value function's, a switch not on 32 bits,
+   a switch the translator keeps an OpSwitch, a value form the fold does not read...). Extending the forms: measure the
+   emitted form first (METAL2VULKAN_PHASE_DUMP), then add it to `air_k21_transfer` and a case to gen_chain.py.
+3. The card: an `r_k21b` render test (a >128-block value helper, a 50-case switch on a function-constant field, a byte
+   buffer indexed in the entry; NO_SPIRV, both roads byte-identical; fails with w28/nvk-c1a.dylib) is still to write.
+4. `run_chain.sh` on the Mac: `run_chain.sh OUT NVK XLATE w27/airsweep` (LLVM defaults to the bundle's).
+Known limits of C1b-1 (refused, the translator is asked): the helper called from a one-block helper; a helper that
+calls a defined function; pointer parameters (the gradients' sample_stops_binary: C3); selects of booleans, shl,
+trunc, 8/16/64-bit values as constants; a kept OpSwitch on a constant (fold_branches folds no switch); more than one ret.
+
+## B4 (rgb565) finding, from the cloud (2026-11-30 ~09:40Z)
+Isaac approved the download (09:09Z "baja la especificación de Metal para rgb565"). The Metal Shading Language
+specification (section 6.15, tables 6.24/6.25; 8.7.1 table 8.6) gives the conversions (5-bit c / 31.0, 6-bit c / 63.0)
+but NOT which bits are x, y and z. The translator's lower_pack_rgb565 (import ccfe6a2; the frontend's air_pack copies it)
+puts x in bits 0..4, y in 5..10, z in 11..15; MoltenVK's MVKDXTnCodec.def reads unpack_unorm565_to_float(colour0) as RGB
+for BC1 endpoints (R in bits 15..11). They disagree, so the unpack stays refused on both roads until Apple-origin
+evidence settles it on the Mac: compile `unpack_unorm565_to_float((ushort)0xF800)` with `metal -O2` and read the folded
+constant in the AIR, or find the definition of `air.unpack.unorm.rgb565` in the GPU compiler's runtime bitcode. If x is
+the high bits, the existing PACK is wrong on both roads too (tell Isaac before touching it).
