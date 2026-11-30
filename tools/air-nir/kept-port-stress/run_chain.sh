@@ -19,8 +19,9 @@ mkdir -p "$OUT" && cd "$OUT" || exit 2
 python3 -I "$HERE/gen_chain.py" "$PWD/ll" || exit 2
 : > result.txt
 bad=0
-while IFS=$'\t' read -r f expect own; do
-  n=$(basename "$f" .ll); rm -rf "spv/$n"; mkdir -p "spv/$n"; echo "$f" > one.txt
+while IFS=$'\t' read -r f expect own fc; do
+  n=$(basename "$f" .ll); rm -rf "spv/$n"; mkdir -p "spv/$n"
+  if [ "${fc:--}" = - ]; then echo "$f" > one.txt; else printf '%s\tfm\t%s\n' "$f" "$fc" > one.txt; fi
   MESA_SHADER_CACHE_DISABLE=true NVMTL_AIR_NIR_DEBUG=1 AIRSWEEP_KEPT_ALL=1 METAL2VULKAN_RETRY_DEBUG=1 \
     AIRSWEEP_SPV_DIR="$PWD/spv/$n" "$SW" --reflect "$NVK" "$LLVM" "$X" one.txt > "spv/$n/log.txt" 2>&1
   line=$(grep -m1 'kept buffers:' "spv/$n/log.txt")

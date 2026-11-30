@@ -5,7 +5,8 @@ that a call's constants fold to a straight line.
 Writes AIR modules as LLVM text (no Apple compiler: they run on Linux too, run_chain.sh) and cases.txt, one line per
 module: its file and what the port must say of it (chain: decided with such a helper, part 7; refuse: the translator
 is asked; other: another part of the port decides; any: a random helper, whatever the port says of it must hold),
-and the conditional branches outside that helper (what the translator's module holds where the port says chain).
+the conditional branches outside that helper (what the translator's module holds where the port says chain) and the
+request's function constants ("-": none).
 Each module is a fragment function whose device buffer is indexed through a phi, a loop's counter or an AIR
 conversion's result (so the kept answer is asked and the port decides it from the function's CFG) and that calls the
 helper `big` one or more times, itself or through another helper.
@@ -160,17 +161,46 @@ def big(ncases, params='i32 %0, float %1', sel='%0', pre='', case_extra=None, de
     return 'define internal fastcc float @big(%s) unnamed_addr #1 {\n' % params + body
 
 
-def module(entry_text, helper_text):
-    return HEAD + entry_text + helper_text + META
+# two function constants (a uint, index 0, and a bool, index 1) as Apple's compiler declares them: the initializer's
+# global, the constant's own global and the static initializer that copies one to the other (the form of
+# translator/translator/tests/fixtures/gl/texture_env_three_sites_behind_a_switch.ll)
+FCG = '''@_ZL4word = internal unnamed_addr addrspace(2) global i32 undef, align 4
+@_Z4word.MTL_FC_INIT_0_j = internal unnamed_addr addrspace(2) externally_initialized constant i32 undef, section "air.fc_initializer", align 4
+@_ZL4flag = internal unnamed_addr addrspace(2) global i8 undef, align 1
+@_Z4flag.MTL_FC_INIT_1_b = internal unnamed_addr addrspace(2) externally_initialized constant i8 undef, section "air.fc_initializer", align 1
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @_GLOBAL__sub_I_k21.metal, ptr null }]
+
+define internal void @_GLOBAL__sub_I_k21.metal() #2 section "air.static_init" {
+  %1 = load i32, ptr addrspace(2) @_Z4word.MTL_FC_INIT_0_j, align 4
+  store i32 %1, ptr addrspace(2) @_ZL4word, align 4
+  %2 = load i8, ptr addrspace(2) @_Z4flag.MTL_FC_INIT_1_b, align 1, !range !32
+  store i8 %2, ptr addrspace(2) @_ZL4flag, align 1
+  ret void
+}
+
+'''
+FCM = '''attributes #2 = { mustprogress nofree nosync nounwind willreturn }
+!air.function_constants = !{!30, !31}
+!30 = !{ptr addrspace(2) @_Z4word.MTL_FC_INIT_0_j, !"uint", !"word", i32 0, i1 true}
+!31 = !{ptr addrspace(2) @_Z4flag.MTL_FC_INIT_1_b, !"bool", !"flag", i32 1, i1 true}
+!32 = !{i8 0, i8 2}
+'''
+
+
+def module(entry_text, helper_text, fc=None):
+    if fc is None:
+        return HEAD + entry_text + helper_text + META
+    return HEAD + FCG + entry_text + helper_text + META + FCM
 
 
 CASES = []
 
 
-def case(name, expect, entry_text, helper_text, own=1):
+def case(name, expect, entry_text, helper_text, own=1, fc=None):
     """`own`: the conditional branches outside the helper past the budget (the caller's, another helper's), which are
-    all that the translator's module holds where the port says chain"""
-    CASES.append((name, expect, own, module(entry_text, helper_text)))
+    all that the translator's module holds where the port says chain; `fc`: the module declares the two function
+    constants and the request gives these ("index=bytes in hex,...", none where empty)"""
+    CASES.append((name, expect, own, fc or '-', module(entry_text, helper_text, fc)))
 
 
 def call(args, res='r'):
@@ -375,6 +405,62 @@ case('via_helper', 'chain', entry(MIDCALL), mid('7') + big(N), own=2)
 case('via_helper_param', 'refuse', entry(MIDCALL), mid('%1') + big(N))
 
 
+# ---- function constants: the selector out of the request's constants, read through the folding view (air_k18_*)
+
+W = '  %v.w = load i32, ptr addrspace(2) @_ZL4word, align 4\n'
+WSEL = W + '  %v.x1 = lshr i32 %v.w, 25\n  %v.x2 = and i32 %v.x1, 63\n'
+FB = ('  %v.fb8 = load i8, ptr addrspace(2) @_ZL4flag, align 1, !range !32\n'
+      '  %v.fb = icmp ne i8 %v.fb8, 0\n')
+case('fc_word', 'chain', entry(WSEL + call('i32 %v.x2, float %v.ef')), big(N), fc='0=0500004a,1=01')
+case('fc_word_low', 'chain', entry(WSEL + call('i32 %v.x2, float %v.ef')), big(N), fc='0=05000002,1=00')
+case('fc_direct', 'chain', entry(W + call('i32 %v.w, float %v.ef')), big(N), fc='0=07000000,1=01')
+case('fc_direct_default', 'chain', entry(W + call('i32 %v.w, float %v.ef')), big(N), fc='0=ffffffff,1=01')
+# a structure's field, the selector of the constants (the shape the round's real function is expected to have)
+case('fc_struct', 'chain', entry(WSEL + ST.format(sel='%v.x2') + call('%S %v.s2, float %v.ef')),
+     big(N, params='%S %0, float %1', pre='  %v.f = extractvalue %S %0, 0\n', sel='%v.f'), fc='0=0500004a,1=01')
+# the bool constant a parameter that a selection inside the chosen case reads
+for flag in ('01', '00'):
+    case('fc_bool_param_' + flag, 'chain', entry(WSEL + FB + call('i32 %v.x2, float %v.ef, i1 %v.fb')),
+         big(N, params='i32 %0, float %1, i1 %2',
+             case_extra={37: diamond(37, '  %v.w37 = icmp eq i32 %0, 37\n  %v.q37 = and i1 %v.w37, %2\n')}),
+         fc='0=0500004a,1=' + flag)
+# two calls in the arms of a selection on the bool constant, one with a selector read from memory: the constants keep
+# one arm
+ARMS = WSEL + FB + '''  br i1 %v.fb, label %b.fl, label %b.fd
+b.fl:
+  %v.rl = tail call fastcc float @big(i32 %v.x2, float %v.ef)
+  br label %b.fj
+b.fd:
+  %v.rd = tail call fastcc float @big(i32 %v.d, float %v.ef)
+  br label %b.fj
+b.fj:
+  %v.r = phi float [ %v.rl, %b.fl ], [ %v.rd, %b.fd ]
+'''
+case('fc_arm_kept', 'chain', entry(ARMS), big(N), fc='0=0500004a,1=01')
+case('fc_arm_var', 'refuse', entry(ARMS), big(N), fc='0=0500004a,1=00')
+# the helper reads the constants itself: loads the function-constant folding substitutes, in the selector, in a
+# selection inside the chosen case, and as the selector (the folding then leaves the helper a straight line itself)
+HW = '  %v.hw = load i32, ptr addrspace(2) @_ZL4word, align 4\n'
+HB = '  %v.hb8 = load i8, ptr addrspace(2) @_ZL4flag, align 1, !range !32\n  %v.hb = icmp ne i8 %v.hb8, 0\n'
+case('fc_in_helper', 'chain', entry(call('i32 5, float %v.ef')),
+     big(N, pre=HW + '  %v.hx = lshr i32 %v.hw, 25\n', sel='%v.hx'), fc='0=0500004a,1=01')
+for flag in ('01', '00'):
+    case('fc_in_helper_bool_' + flag, 'chain', entry(call('i32 5, float %v.ef')),
+         big(N, case_extra={5: diamond(5, HB + '  %v.w5 = icmp eq i32 %0, 5\n  %v.q5 = and i1 %v.w5, %v.hb\n')}),
+         fc='0=0500004a,1=' + flag)
+    case('fc_in_helper_branch_' + flag, 'chain', entry(call('i32 5, float %v.ef')),
+         big(N, case_extra={5: diamond(5, HB.replace('%v.hb =', '%v.q5 ='))}), fc='0=0500004a,1=' + flag)
+case('fc_in_helper_switch', 'other', entry(call('i32 5, float %v.ef')), big(N, pre=HW, sel='%v.hw'), fc='0=07000000,1=01')
+# a value read from memory in the helper that no constant decides
+case('fc_in_helper_mem', 'refuse', entry(call('i32 5, float %v.ef')),
+     big(N, pre=HW + '  %v.hx = lshr i32 %v.hw, 25\n', sel='%v.hx',
+         case_extra={5: diamond(5, '  %v.m5 = load i32, ptr addrspace(2) @_Z4word.MTL_FC_INIT_0_j, align 4\n'
+                                   '  %v.q5 = icmp eq i32 %v.m5, 3\n')}), fc='0=0500004a,1=01')
+# the initializer's global read in the function itself (not how Apple's compiler reads a constant): no folding view
+case('fc_raw', 'refuse', entry('  %v.w = load i32, ptr addrspace(2) @_Z4word.MTL_FC_INIT_0_j, align 4\n' +
+                               call('i32 %v.w, float %v.ef')), big(N), fc='0=07000000,1=01')
+
+
 def rand_big(seed):
     """A random helper of forward branches only: blocks that end in a branch, in a selection on a value the call's
     literal decides (most of them) or on the call's data, or in a switch whose cases join at its default (a ladder);
@@ -478,11 +564,11 @@ def main():
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, 'cases.txt'), 'w') as cases:
-        for name, expect, own, text in CASES:
+        for name, expect, own, fc, text in CASES:
             path = os.path.join(out, 'chain_%s.ll' % name)
             with open(path, 'w') as f:
                 f.write(text)
-            cases.write('%s\t%s\t%d\n' % (path, expect, own))
+            cases.write('%s\t%s\t%d\t%s\n' % (path, expect, own, fc))
 
 
 if __name__ == '__main__':

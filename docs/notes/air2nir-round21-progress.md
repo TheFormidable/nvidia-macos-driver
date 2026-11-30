@@ -157,16 +157,28 @@ the drm shim + the translator as a .so + airsweep; recipe in the project files, 
   (`pre_part7`); the reason of a refusal is `<air_k16_cfg's>; as a helper past the plan's budget: <why>` or "a helper past
   the plan's budget that a call's constants do not fold to a straight line". K16 limits untouched (a graph of its own).
 - Translator: one retry-debug line in `construct_cfg_functions_module` (`construct: selected=N named=N functions=N`).
-- `tools/air-nir/kept-port-stress/gen_chain.py` + `run_chain.sh`: 139 modules as LLVM text (43 written by hand, 96 random
-  helpers), Linux: failed 0; chain 72 (each: KSELF SAME, `construct: selected=0`, and the translator's module holds only
+- `tools/air-nir/kept-port-stress/gen_chain.py` + `run_chain.sh`: 156 modules as LLVM text (60 written by hand, 96 random
+  helpers), Linux: failed 0; chain 85 (each: KSELF SAME, `construct: selected=0`, and the translator's module holds only
   the conditional branches outside the helper: cases.txt's third column, 0 for a one-block caller, 1 for a selection or
-  a loop, 2 with a helper with a selection in between), refuse 66 (40 of the random ones are functions the translator's
+  a loop, 2 with a helper with a selection in between), refuse 69 (40 of the random ones are functions the translator's
   construction takes, `selected=1`: the hazard the rule exists for; `via_helper_param` is a selector that is a literal
-  only once two helpers are spliced: the translator folds it, the port refuses, which is the safe side), other 1.
+  only once two helpers are spliced: the translator folds it, the port refuses, which is the safe side), other 2.
+- Function constants on Linux (2026-11-30, after the first write): 17 of those modules declare two constants (a uint,
+  a bool) in Apple's form, written by hand after translator/tests/fixtures/gl/texture_env_three_sites_behind_a_switch.ll
+  (the constant's own global `@_ZL4word`, the initializer's `@_Z4word.MTL_FC_INIT_0_j` in section air.fc_initializer,
+  the static initializer in section air.static_init that copies one to the other, `@llvm.global_ctors`), and cases.txt's
+  fourth column gives the request's values (airsweep's "path<TAB>entry<TAB>index=hex"). The folding view substitutes
+  the loads of `@_ZL4word`, and `air_k21_*` reads them: the selector the constant, an expression of it, a structure's
+  field, a boolean parameter, the arm a call is in (decided, same as the translator). A first try that read the
+  initializer's global in the function itself (not Apple's form) has no folding view: the translator folds it in its
+  last constant fold, the port asks (`fc_raw`, refuse). One thing the run found and this changes: a helper that reads
+  the constant itself (a load the folding substitutes) was refused as memory; `air_k21_build` now takes a load that has
+  a substitution (the translator's function has no such instruction), any other load still refuses (`fc_in_helper*`).
+  A request without the constants' values is refused by the translator's reflection: nothing to compare, no case.
 What the Linux run does NOT cover, for the Mac session:
-1. The function-constant view (`air_k18_*`) inside `air_k21_*`: no module with `air.function_constants` ran (they need
-   Apple's compiler and a request with constants). Real composite_color depends on it (RenderState from FC literals):
-   `air_k21_const` reads a substituted literal (K18_INT / K18_SINT / K18_BOOL) as the emitter's const_int word.
+1. Function constants as Apple's compiler writes them: the 17 modules above are that form by hand, not its output
+   (tbaa, the implicit predicates, a derived constant's initializer are not in them). Real composite_color depends on
+   it (RenderState from FC literals): run_fc.sh's set and the real records are the check.
 2. Real functions: the 6 mask_color desk records first (w28/kc/cc-desk.txt), then `w28/sweeps.sh` over the desk,
    cache and WS/CA sets with KSELF different = 0, and the two older stress sets (run.sh 37/0, run_fc.sh 52/0) for
    regressions. If composite_color is still refused, the debug line now says which of the rule's conditions fails

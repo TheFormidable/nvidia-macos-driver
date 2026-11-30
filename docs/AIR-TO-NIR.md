@@ -2814,8 +2814,8 @@ says what has run and what has not.
   them at the call, and the finish fold (`prune_constant_cfg`) folds what the call's constants decide. Where every
   block left ends in a branch to one block, the spliced region is a straight line, the construction takes no function
   and the caller keeps its plan and its phis: for the kept decision the helper is what a one-block helper is.
-  `air_k21_build` reads such a helper (plain values only, one return, forward branches, its switches lowered as
-  `emit_function` lowers them, the budget's two counts) and `air_k21_folds` runs the fold at each call, round by round
+  `air_k21_build` reads such a helper (plain values only, a load only where the function-constant folding substituted
+  it, one return, forward branches, its switches lowered as `emit_function` lowers them, the budget's two counts) and `air_k21_folds` runs the fold at each call, round by round
   as `prune_constant_branches_impl` does, over the value forms the fold reads and that were looked at in the
   translator's modules (32-bit constants, comparisons, and, or, xor, lshr, add, sub, mul, and/or of booleans, a 32-bit
   select, zext and sext of a boolean, a phi whose incomings left are one constant, an extract the splice elides down the
@@ -2836,11 +2836,11 @@ budget, CoreAnimation's `fixed_frag` gate, the 57 reflections made without const
 | vft_tex, tools/test_link_tables.c | a table of the 867b signature: 7 compared, 0 different; three textures through a linked function | exact |
 | r_amp_frac, u2f_frac | the fraction after an unsigned conversion (fail with round 20's NVK) | exact |
 | r_k21 | a disabled buffer argument read through a helper, a select and loads: decided by the road, no SPIR-V made | 1e-6 |
-| kept-port-stress/gen_chain.py, run_chain.sh | 139 modules written as LLVM text (43 by hand, 96 random helpers), the port against the translator, on Linux: where the port says a helper is a straight line (72), the translator's construction took no function, its module keeps only the conditional branches outside that helper (the caller's own: none for a one-block caller, one for a selection or a loop, two with a helper with a selection in between) and the kept answer is the same; 66 refused (in 40 of the random ones the translator's construction does take the function; one is a selector that is a literal only once two helpers are spliced, which the translator folds and the port does not read); 0 failed | exact |
+| kept-port-stress/gen_chain.py, run_chain.sh | 156 modules written as LLVM text (60 by hand, 96 random helpers), the port against the translator, on Linux: where the port says a helper is a straight line (85), the translator's construction took no function, its module keeps only the conditional branches outside that helper (the caller's own: none for a one-block caller, one for a selection or a loop, two with a helper with a selection in between) and the kept answer is the same; 69 refused (in 40 of the random ones the translator's construction does take the function; one is a selector that is a literal only once two helpers are spliced, which the translator folds and the port does not read); 17 of the modules declare two function constants in the form Apple's compiler gives them (the constant's global, its initializer's and the static initializer; written by hand, not that compiler's output) and run with the request's values: the selector, a structure's field, a boolean parameter and the arm a call is in out of the constants, and the helper reading the constants itself; 0 failed | exact |
 | r_k21b | a helper of 52 cases on a field the entry fills from a function constant: written, not yet compiled or run | 1e-5 |
 
-Not yet run for part C1b: modules with function constants, the desktop's real `mask_color` records, the cache sweeps
-with the kept answers compared, the card. The round's full set, its sweeps and its package come at its end.
+Not yet run for part C1b: function constants as Apple's compiler writes them (the modules above are that form by
+hand), the desktop's real `mask_color` records, the cache sweeps with the kept answers compared, the card. The round's full set, its sweeps and its package come at its end.
 
 ## Phases
 

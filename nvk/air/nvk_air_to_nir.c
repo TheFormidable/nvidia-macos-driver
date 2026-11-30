@@ -14542,8 +14542,9 @@ air_k18_one_block(const struct air_tr *t, LLVMValueRef fn)
  * (and no function of the helper's name), the caller keeps its plan and its phis, and for the kept decision the helper
  * is what a one-block helper is. This reads that, call by call, and nothing else of such a helper:
  * - the helper holds plain values only (no pointer in a parameter, a result or an operand; calls of AIR and LLVM
- *   declarations that add no control flow), one return, every branch forward in the text's block order (no loop; the
- *   order reorder_forward_local_def_blocks leaves), no branch or switch on a literal;
+ *   declarations that add no control flow; a load only where the function-constant folding substituted it, which
+ *   leaves none in the translator's function), one return, every branch forward in the text's block order (no loop;
+ *   the order reorder_forward_local_def_blocks leaves), no branch or switch on a literal;
  * - its switches as emit_function lowers them (air_k16_graph's rule on a graph of any size: lowered only where some
  *   switch's inferred merge is its default, then a ladder where the merge is missing, is the default, or the case
  *   order requires it; normalize_switch_bypass_merges not ported), the block and branching counts those give past
@@ -14723,6 +14724,13 @@ air_k21_build(struct air_tr *t, LLVMValueRef fn)
             nops = L.LLVMGetNumArgOperands(ins);
             break;
          }
+         case OP_LOAD:
+            /* a load the function-constant folding substituted (a constant's own global): the translator's function
+             * has no such instruction, its uses read the literal */
+            if (!air_k18_sub(t, ins))
+               K21_NO("an instruction that is no plain value's (memory, a division, a pointer)");
+            nops = 0;
+            break;
          default:
             K21_NO("an instruction that is no plain value's (memory, a division, a pointer)");
          }
