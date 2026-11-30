@@ -4708,6 +4708,94 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
    return covered;
 }
 
+/* Round 21: the uses of a disabled pointer argument the port follows. The translator binds such a parameter to
+ * ZeroPointer (stage_input/mod.rs zero_private_var: an unnamed Private variable, null; collapse.rs splices its uses);
+ * rewrite_private_zero_root_loads makes a load of it, or of a pure alias, a null constant, and
+ * neutralize_private_placeholder_access_chains every access chain, select or phi rooted at it a copy of a zero
+ * placeholder: in its final module no such variable is left and every load through the argument reads a constant. The
+ * argument is no buffer here (air_fc_arg_present 0: no p.ptr bit, no candidate root), and a load through it is a value
+ * the index walks do not port (air_k16_index, air_pre_sure_data, air_post_sure_data): whatever the translator makes of
+ * it, the port never decides from it. Followed: GEPs of it, a select of two values both derived from it alone, loads
+ * through those, and the value handed to a defined helper whose parameter is used the same way; anything else (a store,
+ * an atomic or other call of a declaration, a phi, a pointer compared, converted, stored or returned) stays "used". */
+static bool
+air_k21_zero_derived(LLVMValueRef v, LLVMValueRef root, struct set *seen, unsigned depth)
+{
+   if (v == root)
+      return true;
+   if (depth > 32 || !L.LLVMIsAInstruction(v))
+      return false;
+   if (_mesa_set_search(seen, v))
+      return true;   /* a cycle through a phi: its other values decide */
+   _mesa_set_add(seen, v);
+   switch (L.LLVMGetInstructionOpcode(v)) {
+   case OP_GEP: case OP_BITCAST: case OP_ADDRSPACECAST:
+      return air_k21_zero_derived(L.LLVMGetOperand(v, 0), root, seen, depth + 1);
+   case OP_SELECT:
+      return air_k21_zero_derived(L.LLVMGetOperand(v, 1), root, seen, depth + 1) &&
+             air_k21_zero_derived(L.LLVMGetOperand(v, 2), root, seen, depth + 1);
+   case OP_PHI:
+      for (unsigned i = 0; i < L.LLVMCountIncoming(v); i++)
+         if (!air_k21_zero_derived(L.LLVMGetIncomingValue(v, i), root, seen, depth + 1))
+            return false;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+air_k21_zero_uses(struct air_tr *t, struct set *insts, struct set *done, LLVMValueRef v, LLVMValueRef root, unsigned depth)
+{
+   if (depth > 48)
+      return false;
+   if (_mesa_set_search(done, v))
+      return true;
+   _mesa_set_add(done, v);
+   for (LLVMUseRef u = L.LLVMGetFirstUse(v); u; u = L.LLVMGetNextUse(u)) {
+      LLVMValueRef user = L.LLVMGetUser(u);
+      if (!L.LLVMIsAInstruction(user) || !_mesa_set_search(insts, user))
+         continue;
+      switch (L.LLVMGetInstructionOpcode(user)) {
+      case OP_GEP: case OP_BITCAST: case OP_ADDRSPACECAST:
+         if (L.LLVMGetOperand(user, 0) != v || !air_k21_zero_uses(t, insts, done, user, root, depth + 1))
+            return false;
+         break;
+      case OP_SELECT: case OP_PHI: {
+         /* a select (not on its condition) or a phi all of whose values derive from this argument alone */
+         if (L.LLVMGetInstructionOpcode(user) == OP_SELECT && L.LLVMGetOperand(user, 0) == v)
+            return false;
+         struct set *seen = _mesa_pointer_set_create(t->mem);
+         const bool alone = air_k21_zero_derived(user, root, seen, 0);
+         _mesa_set_destroy(seen, NULL);
+         if (!alone || !air_k21_zero_uses(t, insts, done, user, root, depth + 1))
+            return false;
+         break;
+      }
+      case OP_LOAD:
+         break;
+      case OP_CALL: {
+         LLVMValueRef callee = L.LLVMGetCalledValue(user);
+         if (!callee || !L.LLVMIsAFunction(callee) || L.LLVMIsDeclaration(callee))
+            return false;
+         for (unsigned i = 0; i < L.LLVMGetNumArgOperands(user); i++) {
+            if (L.LLVMGetOperand(user, i) != v)
+               continue;
+            if (i >= L.LLVMCountParams(callee))
+               return false;
+            LLVMValueRef param = L.LLVMGetParam(callee, i);
+            if (!air_k21_zero_uses(t, insts, done, param, param, depth + 1))
+               return false;
+         }
+         break;
+      }
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
 static void
 air_dd_before_passes(struct air_tr *t)
 {
@@ -4806,7 +4894,9 @@ air_dd_before_passes(struct air_tr *t)
           * variable, stage_input/mod.rs): a value is read as its constant; a pointer is ported where nothing the
           * translator keeps uses it (a use is a kept instruction, a phi's only where its incoming edge is kept) */
          bool used = false;
-         if (k16_present == 0 && !value)
+         /* round 21: the uses the port follows (air_k21_zero_uses) are not "used" */
+         struct set *k21_done = k16_present == 0 && !value ? _mesa_pointer_set_create(t->mem) : NULL;
+         if (k16_present == 0 && !value && !air_k21_zero_uses(t, p.insts, k21_done, kp, kp, 0))
             for (LLVMUseRef u = L.LLVMGetFirstUse(kp); u && !used; u = L.LLVMGetNextUse(u)) {
                LLVMValueRef user = L.LLVMGetUser(u);
                if (!_mesa_set_search(p.insts, user))

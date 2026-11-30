@@ -1835,6 +1835,32 @@ rk18_check_b(struct rrun *r)
    return rk18_check_fc(r, false, 5);
 }
 
+/* ---- r_k21 (round 21, kept-buffer port part C1): a disabled buffer argument read in code the constants keep ------ */
+static float rk21_w[4][4];
+static const struct fcset fc_k21 = { 1, { { 0, 1, { 0 } } } };
+static void
+rk21_setup(struct rrun *r)
+{
+   setup_quad(r);
+   for (unsigned i = 0; i < 4; i++)
+      for (unsigned c = 0; c < 4; c++)
+         rk21_w[i][c] = (float)(int)(rnd() % 64) / 64.0f;
+   r->fbuf[0] = rbuf(rk21_w, sizeof rk21_w);
+}
+static bool
+rk21_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         float v[4];
+         for (unsigned c = 0; c < 4; c++)
+            v[c] = rk21_w[0][c] + rk21_w[1][c] + rk21_w[2][c] + rk21_w[3][c];
+         if (!rwant(r, 0, px, py, v, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_k18c (round 18): a device buffer passed to a helper with branches, whose buffer part 2 of the port decides -- */
 
 static float rk18c_s[5][4], rk18c_w[2][4];
@@ -3402,6 +3428,11 @@ static const struct rtest rtests[] = {
      rk18_setup, rk18_check_b, "1e-6 (exact sums); r_k18 with rk18_twice false (the arm's two blocks dropped, the argument "
      "it gates disabled) and rk18_pick 5: decided by the road as by the translator (no SPIR-V made: "
      "PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
+   { "r_k21", "r_k21", "rk21_vs", "rk21_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_k21, NULL,
+     rk21_setup, rk21_check, "1e-6 (exact sums); a buffer argument its constant disables, read through a helper, a select "
+     "of two element pointers and loads in code the constants do not fold: the translator binds it a zero Private variable "
+     "(its reads constants, no kept root), and with round 21's part C1 the road follows those uses and decides the "
+     "constant buffer itself (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", false, false, NULL, NULL, .road = true },
    { "r_k18c", "r_k18c", "rk18c_vs", "rk18c_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk18c_setup,
      rk18c_check, "1e-6 (exact sums); a device buffer passed, as the entry's argument itself, to a helper with branches "
      "and a loop (not inlined by Apple's compiler) that reads it at the loop's counter and a constant: the emitter passes "
