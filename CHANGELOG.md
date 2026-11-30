@@ -1,5 +1,51 @@
 # Changelog
 
+## 3.0.45
+
+**AIR to NIR, round 21** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.44. What round 20
+left refused or asked, and the kept-buffer port resumed where round 18 left it, each change the translator's rule
+copied exactly. NVK's AIR-to-NIR ABI stays version 13; NVK (its frontend and one NAK patch), the plugin and the
+translator change.
+
+### What changed
+
+- **Mesh outputs gated by function constants** (`particle_gaussian_mesh`): the translator's mesh lowering
+  (`lower_mesh_linked_fc`, the wrapper's `nvmtl_lower_mesh3`) and the plugin's copy (`nvmtl_mesh_lower_text_fc`,
+  `plugin/nvmtl_fc_gates.h`) take the pipeline's constants. A mesh handle written `captures(none)` was not replaced
+  (every block written to block 0; an indirect draw's header overwritten, a draw of 1.2 s): fixed.
+- **A table of `uber_fragment` 867b's signature**: linked the same by the plugin and the translator (`vft_tex`).
+- **An inexact conversion in NAK**: the unsigned-to-float magic add of NullMoth's NAK pass was built inexact and fast
+  math folded a following constant into it (a multiview fragment lost its fraction on both roads);
+  `nvk/nvk-u2f-exact.patch` builds it exact.
+- **`unpack_unorm565_to_float` and `_to_half`** (MoltenVK's BC1 decoders): x in bits 0 to 4, y in 5 to 10, z in 11 to
+  15, as Apple's own AIR runtimes of macOS 10.14 define it; on both roads (the translator's `lower_unpack_rgb565`, the
+  frontend's `air_pack`), every value the same.
+- **Kept buffers decided by the frontend, more of them** (the port of the translator's decision, rounds 16 to 18): a
+  buffer argument its function constant disables (`air_k21_zero_uses`); a helper past the translator's plan budget
+  that a call's constants fold to a straight line or to selections of their own (`air_k21_*`: RenderBox's
+  `composite_color`, also when it is called through another helper with branches). All six of the desktop's
+  `mask_color` records are now decided by the frontend, the same as the translator.
+- Tests: `r_mesh_inline`, `r_mesh_inline_ind`, `r_mesh_fc`, `r_mesh_fc2`, `r_mesh_fc_ind`, `vft_tex`, `u2f_frac`,
+  `r_amp_frac`, `r_k21`, `r_k21b`, `r_k21c`, `unpack565`; `kept-port-stress/gen_chain.py` and `run_chain.sh` (the port
+  against the translator over 170 written modules); the host test's mesh comparison with constants.
+- No new switch.
+- Left (`docs/AIR-TO-NIR.md`, round 21): the rest of the kept-buffer port (RenderBox's gradients, CoreAnimation's
+  `fixed_frag`, the mesh pipeline's generated vertex function: each stops at a stage of the translator's planner not
+  yet ported), the 57 reflections of functions made without constants, MPS's 16 Winograd kernels, instance
+  acceleration structures.
+
+### What ran where
+
+On the card at the round's last code (2026-11-30; the four fault counters 0 before and after every run; WindowServer
+logged no GPU line): 209 tests on the road and 208 on the SPIR-V road (twice and warm), robust compute 115 of 115 on
+both, 188 without SPIR-V and 21 whose SPIR-V is made for a kept-buffer answer (13 descriptor retries, 8 mesh tests),
+74 render dumps the same, the tile, fetch-by-copies and amplified sets the same on both roads, the marker, warm-up,
+log-line and crash scripts passing; the round's 12 tests on both roads and failing under `PLUGIN_RUN_CORRUPT=1`;
+host tests 88, 5 and 0 problems; the translator's tests 2612 passed with the 26 known failures.
+Sweeps: the cache 5,960 equal and 4,852 refused (round 20: 5,958 and 4,854), WindowServer 195 of 211, the
+constant sets 26, 193 and 456 equal, the desktop's asking records 43 (49), 7 of them decided by the frontend (1), the
+plugin form 4,652 equal and 19 refused; no kept answer different.
+
 ## 3.0.44
 
 **AIR to NIR, round 20** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.43. What still

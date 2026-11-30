@@ -2780,11 +2780,11 @@ constant sets 26 of 26, CoreAnimation's 193 of 193, the desktop's 456 of 456; th
 different (a buffer's access, left), 14 not reflected, 19 refused (round 19: 4,650 and 21; the 2 more are MPS's
 `MatrixFullyConnected_FP32_G13P` in two files).
 
-## Mesh outputs under constants, a table of uber_fragment's signature, an inexact conversion, and the kept-buffer port again (round 21, in progress)
+## Mesh outputs under constants, a table of uber_fragment's signature, an inexact conversion, rgb565, and the kept-buffer port again (round 21)
 
 Round 21 takes what round 20 left refused or asked, and goes back to the kept-buffer port (rounds 16 to 18), exactly as
-before: the translator's rule copied, never one of the road's own. This section is written while the round runs; "Tested"
-says what has run and what has not.
+before: the translator's rule copied, never one of the road's own. This section was written while the round ran, part
+of it on Linux while the Mac was away; "Tested" says what ran where.
 
 - **Mesh outputs gated by function constants** (`particle_gaussian_mesh`). The mesh lowering now takes the pipeline's
   constants: the translator's `mesh_lower.rs` (`lower_mesh_linked_fc`, the wrapper's `nvmtl_lower_mesh3`) and the
@@ -2800,10 +2800,15 @@ says what has run and what has not.
 - **The fraction a multiview fragment lost** (round 19's note) was not multiview's: the NAK pass that turns an unsigned
   conversion into `fadd(0x4B000000 | x, -2^23)` built the add inexact, and fast math folded a following `+ 0.125` into
   the constant. `nvk/nvk-u2f-exact.patch` builds it exact (in the 3.0 chain before `nvk-air-nir`).
-- **`unpack_unorm565_to_float`** (two of MoltenVK's functions) stays refused on both roads. Metal's specification gives
-  the conversion (c / 31 and c / 63) but not which bits are x, y and z; the translator's existing pack and MoltenVK's
-  use of the unpack read them in opposite orders. Neither is taken as the definition: it is to be read from Apple's
-  compiler.
+- **`unpack_unorm565_to_float` and `_to_half`** (two of MoltenVK's functions). Metal's specification gives the
+  conversion (c / 31 and c / 63) but not which bits are x, y and z, and Apple's compiler of today leaves
+  `air.unpack.unorm.rgb565` to the GPU's backend. Apple's own AIR runtimes of macOS 10.14, on this Mac in the 10.14.6
+  installer (AMD's `runtime.amdil.bc`, Intel's `runtime.igc64.split`), define it: x in bits 0 to 4, y in 5 to 10, z in 11
+  to 15, the order the translator's pack already had. Both roads now unpack it the same way: the translator's
+  `lower_unpack_rgb565` (the operand widened to 32 bits, each field shifted, masked, converted and divided by 31, 63, 31,
+  a half result narrowed after, as its `rgb10a2` unpack), the frontend's `air_pack` the same in NIR. The division by a
+  constant compiles to the product with the rounded reciprocal, as Apple's AMD runtime writes it; the card checks all
+  65536 values against that on both roads.
 - **Kept buffers, a disabled buffer argument** (part C1a). The translator binds a buffer argument its function constant
   disables to a zero Private variable: every read through it becomes a constant and it is no root its wrapper keeps.
   The port refused any use of such an argument; it now follows GEPs, casts, selects and phis of the argument alone,
@@ -2822,12 +2827,33 @@ says what has run and what has not.
   argument's insert chain). A value it does not read is no constant, so the translator folds at least what the port
   does. Anything else (a pointer parameter, a call of a defined function, a switch the translator keeps an `OpSwitch`,
   a caller that is a one-block helper) asks the translator as before. The debug line reports these as `part 7`.
+- **The same, on the Mac, with the desktop's real functions** (part C1b, continued). RenderBox's `mask_color` calls
+  `composite_color` through `composite`, a helper with branches that hands it its `ShaderState` parameters.
+  `inline_selected_helpers` splices only the entry's calls, so `composite` first and then the call its body brought,
+  whose arguments are by then the entry's values (the parameters remapped to the call's arguments, the elided extracts
+  to their objects). `air_k21_folds_up` reads the fold at every chain of calls from the helper up to the entry, and a
+  parameter or an elided extract of a spliced caller resolves as the splice resolves it. Where the call's constants
+  leave a selection on a runtime value (`composite_color`'s last one, the opacity test under `floating_point_color`),
+  `air_k21_selection` keeps it when it is a selection of its own on the helper's graph, a triangle or a diamond that no
+  block outside enters: `infer_branch_merges` gives it its merge by its first arms (the two targets exit to one block,
+  or one exits to the other), nothing else can take that merge, the emitter writes it before the branch and the fold
+  keeps it, so the header is owned and the construction still takes nothing. A select of booleans on a constant
+  condition is folded as `forward_eval` folds an `OpSelect`. All six of the desktop's `mask_color` records are decided,
+  the same as the translator.
 
-Still asked or refused after this: the gradients' pointer phis and selects, helpers the planner rejects inside its
-budget, CoreAnimation's `fixed_frag` gate, the 57 reflections made without constants, MPS's 16 Winograd kernels (a
-`void` threadgroup pointer whose length the translator takes from its pointee typing), instance acceleration structures.
+Still asked or refused after this, each with the first condition it stops at: RenderBox's gradients (the desktop's
+`primitive_gradient`, `accumulator_gradient`, `alpha_effect`; the translator's construction takes nothing in any of
+them) at four helpers with an `unreachable` default (`Gradient::color`, `fold_value`, `value`, `primitive_shape`: the
+planner's handling of a block that ends in `unreachable` is not in the port), then the pointer parameters and pointer
+phis of `Gradient::color` and `sample_stops_binary`; `accumulator_shape` and `alpha_effect` at "a merge selections share
+that are not nested"; `primitive_image`'s one asking record at a disabled argument read in `primitive_distance`;
+CoreAnimation's `fixed_frag_lpf_cpf` (WindowServer's one retry at boot) at its `has_dest_2` gate, a phi in the static
+initializer that the translator does not know either, then at `point_coord`, then at "more than 128 blocks" (the
+entry); the mesh pipeline's generated `m2v_mesh_vs` at buffer 30's byte-addressed loads; the 57 reflections made
+without constants; MPS's 16 Winograd kernels (a `void` threadgroup pointer whose length the translator takes from its
+pointee typing); instance acceleration structures.
 
-### Tested (round 21, so far)
+### Tested (round 21)
 
 | test | what | tolerance |
 |---|---|---|
@@ -2837,15 +2863,30 @@ budget, CoreAnimation's `fixed_frag` gate, the 57 reflections made without const
 | r_amp_frac, u2f_frac | the fraction after an unsigned conversion (fail with round 20's NVK) | exact |
 | r_k21 | a disabled buffer argument read through a helper, a select and loads: decided by the road, no SPIR-V made | 1e-6 |
 | kept-port-stress/gen_chain.py, run_chain.sh | 156 modules written as LLVM text (60 by hand, 96 random helpers), the port against the translator, on Linux: where the port says a helper is a straight line (85), the translator's construction took no function, its module keeps only the conditional branches outside that helper (the caller's own: none for a one-block caller, one for a selection or a loop, two with a helper with a selection in between) and the kept answer is the same; 69 refused (in 40 of the random ones the translator's construction does take the function; one is a selector that is a literal only once two helpers are spliced, which the translator folds and the port does not read); 17 of the modules declare two function constants in the form Apple's compiler gives them (the constant's global, its initializer's and the static initializer; written by hand, not that compiler's output) and run with the request's values: the selector, a structure's field, a boolean parameter and the arm a call is in out of the constants, and the helper reading the constants itself; 0 failed | exact |
-| r_k21b | a helper of 52 cases on a field the entry fills from a function constant: written, not yet compiled or run | 1e-5 |
+| r_k21b | a helper of 52 cases on a field the entry fills from a function constant (Apple's compiler passes the field as an `i32`): decided by the road, no SPIR-V made, the same bytes on both roads; the round's C1a NVK asks | 1e-5 |
+| r_k21c | `mask_color`'s shape: that helper called through a helper with a selection, the field passed on through its parameter, a selection left after the switch on the buffer's values: decided by the road, no SPIR-V made, the same bytes on both roads; the C1b NVK written on Linux asks | 1e-5 |
+| gen_chain.py, run_chain.sh, on the Mac | 170 modules (the Linux set, the splice through a caller with branches: a parameter, two calls, a structure passed on, its field extracted, rebuilt; selections left: triangles either way, two in a row, a diamond; a select of booleans; and the shapes refused: a block entered from outside, a diamond into the switch's merge, a value read from memory): failed 0, decided 95 (the translator's construction took nothing in each, its module held exactly the branches outside the helper and the selections left), refused 73 | exact |
+| the desktop's `mask_color` (6 records) | decided by the frontend, the same as the translator (3 through `composite`, 3 with `composite_color`'s opacity selection left); the translator's construction takes nothing in any | exact |
+| unpack565 | `unpack_unorm565_to_float` and `_to_half` of all 65536 values, the half stored as half: the CPU's bytes on both roads; NVK without it refuses it | exact |
 
-Not yet run for part C1b: function constants as Apple's compiler writes them (the modules above are that form by
-hand), the desktop's real `mask_color` records, the cache sweeps with the kept answers compared, the card. The round's full set, its sweeps and its package come at its end.
+On the card at the round's last code (2026-11-30, `w28/cp-runs.sh`; the four fault counters 0 before and after every
+run; WindowServer logged no GPU line): 209 tests on the road and 208 on the SPIR-V road, twice and warm; under
+`PLUGIN_RUN_CORRUPT=1` all fail but the 4 refusal tests; robust compute 115 of 115 on both; without SPIR-V 188, and 21
+whose SPIR-V is made for a kept-buffer answer (the 13 descriptor retries and the 8 mesh tests, the generated vertex
+function's answer); 74 render dumps the same on both roads; the tile, fetch-by-copies and amplified sets the same; the
+marker, warm-up, log-line and crash scripts passing; the round's 12 tests on both roads and failing corrupted.
+Host tests: 88 checks (the mesh lowering with constants compared, 47, 0 different), 5 refusal arms, the switch
+registry with 0 problems. The translator's tests: 2612 passed and the 26 known failures. Sweeps (`w27/airsweep`, the
+round's last NVK): the cache 5,960 equal and 4,852 refused, 2 crashes (round 20: 5,958
+and 4,854: the two rgb565 functions), its 269 kept answers decided the same as the translator; WindowServer 195 of 211
+(6 decided); the constant sets 26 and 193 equal; the desktop's 456 records equal, 43 asking, 7 decided by the frontend
+(round 20: 49 asking, 1 decided); the plugin form 4,652 equal, 57 different (the reflections made without constants), 14
+not reflected, 19 refused; no kept answer different anywhere. The fault counters stayed 0.
 
 ## Phases
 
 The sections above are the record, round by round, and each keeps the numbers of its day. This is where the phases
-stand now (2026-11-30, round 21 under way).
+stand now (2026-11-30, the end of round 21).
 
 1. **The frontend and its tests** (rounds 1 and 2): done. `nvk/air/nvk_air_to_nir.c` reads compute kernels, vertex,
    fragment and tile functions, with their function constants, and gives their reflection; mesh and object stages
@@ -2872,7 +2913,8 @@ What still reads the translator, and what neither road takes:
 
 - **Kept buffers.** A function that indexes a buffer with data needs the translator's answer to which buffers it keeps
   as storage-buffer descriptors. The frontend decides that answer itself, as an exact copy of the translator's
-  decision, for 269 of the 450 functions of the cache that ask (rounds 16 to 18, 21); the others are asked again with
+  decision, for 269 of the 450 functions of the cache that ask and for the desktop's `mask_color` (rounds 16 to 18,
+  21); the others are asked again with
   the translator's module at their first pipeline (the descriptor retry). After a boot of 3.0.44 these retries were
   the only SPIR-V made on the desktop: 26 functions in six processes. The rest of the port is the translator's
   SPIR-V stage (the helpers it splices, its constant folding and its construction of control flow), copied as it is
@@ -2881,6 +2923,5 @@ What still reads the translator, and what neither road takes:
   decides are made with the translator (the same port closes them).
 - **Refused by the road, made on the SPIR-V road:** MPS's 16 `cnnConvWinograd_*` kernels (a `void` threadgroup pointer
   without a length, whose default length is the translator's typing of the parameter).
-- **Refused on both roads:** instance acceleration structures (13 functions of the cache; NVK's ray queries are off)
-  and `unpack_unorm565_to_float` (two functions of MoltenVK's: Metal's specification gives the conversion, c / 31 and
-  c / 63, but not which bits are x, y and z, and neither road guesses them).
+- **Refused on both roads:** instance acceleration structures (13 functions of the cache; NVK's ray queries are off).
+  (`unpack_unorm565_to_float`, refused on both until round 21, is on both: Apple's own AIR runtimes give its layout.)
