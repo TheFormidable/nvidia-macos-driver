@@ -579,7 +579,19 @@ spirv_made(id fn)
    Ivar lazy = class_getInstanceVariable(object_getClass(fn), "_spirvLazy");
    if (!lazy)
       return "the plugin's function has no _spirvLazy";
-   return *((const BOOL *)(__bridge void *)fn + ivar_getOffset(lazy)) ? NULL : "its SPIR-V was made: the translator ran for it";
+   if (!*((const BOOL *)(__bridge void *)fn + ivar_getOffset(lazy)))
+      return "its SPIR-V was made: the translator ran for it";
+   /* round 20: PLUGIN_RUN_NO_LINK_XL=1 too: a linked function's link was not the translator's (nvmtl_link_refs.h) */
+   const char *nl = getenv("PLUGIN_RUN_NO_LINK_XL");
+   Ivar linked = class_getInstanceVariable(object_getClass(fn), "_linkedAir");
+   if (nl && !strcmp(nl, "1") && linked && *((const BOOL *)(__bridge void *)fn + ivar_getOffset(linked))) {
+      Ivar xl = class_getInstanceVariable(object_getClass(fn), "_linkTranslator");
+      if (!xl)
+         return "the plugin's function has no _linkTranslator: the translator linked it";
+      if (*((const BOOL *)(__bridge void *)fn + ivar_getOffset(xl)))
+         return "the translator linked it";
+   }
+   return NULL;
 }
 /* the function a render pipeline's stage was made from: fn, or for fn deferred to its pipeline's link (_needsLink, no
  * SPIR-V of its own) the pipeline's linked function in ivar (round 13) */

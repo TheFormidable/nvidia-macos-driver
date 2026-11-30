@@ -338,6 +338,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLFunction () { @public BOOL _spirvLazy, _roadOnly; NSDictionary *_nrefl, *_samplerStates;
   NSData *_stageInWords; /* round 13: a kernel's stage-input layout (nvmtl_stage_in_words), for the road and its SPIR-V */
   BOOL _linkedAir;       /* round 13: _air is nvmtl_link_stage's linked text, whose SPIR-V is nvmtl_translate_link_cached's */
+  BOOL _linkTranslator;  /* round 20: ... linked by the translator (a visible function table, or a text nvmtl_link_refs.h declines) */
   BOOL _tileText;        /* round 19: _air is a tile function's rewrite (nvmtl_tile_compute_pipeline), whose SPIR-V is
                           * nvmtl_tile_kernel_spirv's */ } @end
 NSData *nvmtl_function_spirv(NVMTLFunction *f, const char *why);

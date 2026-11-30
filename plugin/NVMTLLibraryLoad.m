@@ -66,6 +66,7 @@ static nvmtl_translate_fn xlate;
 #include "nvmtl_switch_defaults.h"
 #include "nvmtl_cache_file.h"
 #include "nvmtl_fc_refusal.h"
+#include "nvmtl_link_refs.h"
 #include "nvmtl_argbuf_elems.h"
 int nvmtl_vk_lost(void);
 // The cache tag: the translator build (sha256-<64 hex>, 71 characters) plus every mode suffix. This buffer was 80 bytes,
@@ -3230,17 +3231,18 @@ BOOL nvmtl_needs_visible_link(NSString *air, NSString *why)
 static BOOL nvmtl_needs_visible_link_uncached(NSString *air, NSString *why, BOOL *definite)
 {
     if (definite) *definite = NO;
-    if (air.length && nvmtl_xlate_ready() && xlate_vrefs) {
-        uint8_t *out = NULL; size_t len = 0; char e[256] = {0};
-        if (xlate_vrefs(air.UTF8String, &out, &len, e, sizeof e) == 0) {
-            id refs = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:out length:len] options:0 error:NULL];
-            xlate_free(out, len);
-            // the query lists direct references only; a function that calls through a visible or intersection
-            // function table has none, and nvmtl_link_stage links it from the table candidates
-            if ([refs isKindOfClass:[NSArray class]]) {
-                if (definite) *definite = YES;
-                return [(NSArray *)refs count] > 0 || nvmtl_air_reads_function_table(air);
-            }
+    if (air.length) {
+        // round 20: the references read in C (nvmtl_link_refs.h nvmtl_link_vrefs, the translator's
+        // visible_function_reference_symbols), so the question needs no translator
+        struct nvlr_list vs = { 0 }; char e[256] = {0};
+        const int vr = nvmtl_link_vrefs(air.UTF8String, &vs, e, sizeof e);
+        const size_t nr = vs.n;
+        nvlr_free(&vs);
+        // the query lists direct references only; a function that calls through a visible or intersection
+        // function table has none, and nvmtl_link_stage links it from the table candidates
+        if (vr == 0) {
+            if (definite) *definite = YES;
+            return nr > 0 || nvmtl_air_reads_function_table(air);
         }
     }
     return why && ([why rangeOfString:@"visible function reference"].location != NSNotFound
@@ -3299,15 +3301,18 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
         }
         return k;
     }
-    if (!nvmtl_xlate_ready() || !xlate_vrefs || !xlate_link) {
-        if (err) *err = nvmtl_link_err(@"this translator has no nvmtl_link_visible - rebuild nvmtl_translate-merge with patch_xl_link.py");
-        return nil;
-    }
     uint8_t *out = NULL; size_t len = 0; char e[1024] = {0};
+    char *ownOut = NULL;        // round 20: the link made in C (nvmtl_link_refs.h)
+    BOOL viaTranslator = NO;    // ... or by the translator (a visible function table, or a shape the port declines)
     NSArray *refs = nil;
-    if (xlate_vrefs(fn->_air.UTF8String, &out, &len, e, sizeof e) == 0) {
-        refs = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:out length:len] options:0 error:NULL];
-        xlate_free(out, len); out = NULL;
+    {   // round 20: the references read as the translator reads them (visible_function_reference_symbols), without it
+        struct nvlr_list vs = { 0 };
+        if (nvmtl_link_vrefs(fn->_air.UTF8String, &vs, e, sizeof e) == 0) {
+            NSMutableArray *a = [NSMutableArray arrayWithCapacity:vs.n];
+            for (size_t i = 0; i < vs.n; i++) { NSString *s = [NSString stringWithUTF8String:vs.v[i]]; if (s) [a addObject:s]; }
+            refs = a;
+        }
+        nvlr_free(&vs);
     }
     if (![refs isKindOfClass:[NSArray class]]) {
         if (err) *err = nvmtl_link_err([NSString stringWithFormat:@"\"%@\": cannot read its visible references (%s)", fn->_fname, e]);
@@ -3422,19 +3427,36 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
             [keep addObject:cn ?: @""]; [keep addObject:ca ?: @""];
             cs[i] = [keep[2 * i] UTF8String]; cm[i] = [keep[2 * i + 1] UTF8String]; }
         nvlog("link: \"%s\" reads a visible function table - %lu table candidate(s), %zu direct reference(s)", fn->_fname.UTF8String, (unsigned long)tc.count, nr);
+        viaTranslator = YES;
         rc = xlate_link_rt(fn->_air.UTF8String, fn->_stage.UTF8String, rs, rm, nr, cs, cm, tc.count, &out, &len, e, sizeof e);
         free(rs); free(rm); free(cs); free(cm);
-    } else
-    rc = xlate_link(fn->_air.UTF8String, fn->_stage.UTF8String, syms, mls, n, &out, &len, e, sizeof e);
+    } else {
+        // round 20: the references linked in C, the translator's text byte for byte (tools/test_link_refs.c); the
+        // translator links only a shape the port declines (NVMTL_LINK_REFS_INLINE)
+        const int orc = nvmtl_link_refs_text(fn->_air.UTF8String, fn->_stage.UTF8String, syms, mls, n, &ownOut, e, sizeof e);
+        if (orc == NVMTL_LINK_REFS_OK) rc = 0;
+        else if (orc == NVMTL_LINK_REFS_ERROR) rc = -1;
+        else if (!nvmtl_xlate_ready() || !xlate_link) {
+            free(syms); free(mls);
+            if (err) *err = nvmtl_link_err(@"this translator has no nvmtl_link_visible - rebuild nvmtl_translate-merge with patch_xl_link.py");
+            return nil;
+        } else {
+            e[0] = 0; viaTranslator = YES;
+            nvlog("link: \"%s\": the C link declines this text; the translator links it", fn->_fname.UTF8String);
+            rc = xlate_link(fn->_air.UTF8String, fn->_stage.UTF8String, syms, mls, n, &out, &len, e, sizeof e);
+        }
+    }
     free(syms); free(mls);
-    if (rc != 0 || !out) {
+    if (rc != 0 || (!out && !ownOut)) {
+        free(ownOut);
         NSString *why = [NSString stringWithFormat:@"\"%@\": %s", fn->_fname, e[0] ? e : "link failed"];
         [nvmtl_link_failures() setObject:why forKey:failKey];
         if (err) *err = nvmtl_link_err(why);
         return nil;
     }
-    NSString *linked = [[NSString alloc] initWithBytes:out length:(len && out[len-1] == 0) ? len - 1 : len encoding:NSUTF8StringEncoding];
-    xlate_free(out, len);
+    NSString *linked;
+    if (ownOut) { linked = [[NSString alloc] initWithUTF8String:ownOut]; free(ownOut); }
+    else { linked = [[NSString alloc] initWithBytes:out length:(len && out[len-1] == 0) ? len - 1 : len encoding:NSUTF8StringEncoding]; xlate_free(out, len); }
     if (!linked) { if (err) *err = nvmtl_link_err(@"linked AIR is not UTF-8"); return nil; }
     NSString *dumpDir = nvmtl_link_dump_dir();
     if (dumpDir) {
@@ -3486,6 +3508,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     NVMTLFunction *nf = [NVMTLFunction new];
     nf->_fname = fn->_fname; nf->_stage = fn->_stage; nf->_air = linked; nf->_fc = [fc copy];
     nf->_lib = fn->_lib; nf->_fcv = fn->_fcv; nf->_specName = fn->_specName; nf->_linkedAir = YES;
+    nf->_linkTranslator = viaTranslator;
     // round 13: with the AIR-to-NIR road on, the linked function is made as newFunctionWithName: makes one
     // (nvmtl_air_nir_lazy): the frontend's reflection of the linked text, its SPIR-V made the first time something needs it
     // (nvmtl_function_spirv, through nvmtl_translate_link_cached with these constants). One the frontend does not reflect

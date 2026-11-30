@@ -222,7 +222,7 @@ static int nvtr_cmp(const void *a, const void *b) { return strcmp(*(char *const 
 
 /* The rewrite, as nvmtl_tile_rewrite (the wrapper) and tile_imageblock::rewrite give it: 0 and *out (malloc'd, the
  * text) or -1 and err (the translator's message). */
-static int nvmtl_tile_rewrite_text(const char *ll, uint32_t tw, uint32_t th, uint32_t samples, char **out, char *err, size_t err_len)
+__attribute__((unused)) static int nvmtl_tile_rewrite_text(const char *ll, uint32_t tw, uint32_t th, uint32_t samples, char **out, char *err, size_t err_len)
 {
     struct nvtr_buf eb = { 0 };
     struct nvtr_buf o = { 0 };
