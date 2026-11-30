@@ -10,7 +10,8 @@ asks it first for every compute pipeline, and since phase 3 (round 4, the same d
 keeps the SPIR-V road as the fallback (below, "In the plugin" and "Render pipelines"). Since phase 4 (round 5, the same
 day) the frontend also gives the function's reflection, and `newFunctionWithName:` leaves the translator out of every
 function the frontend translates: its SPIR-V is made only when something needs it ("Functions made without the
-translator"). NVMTL_AIR_NIR=0 turns all of it off; it is off in WindowServer for now.
+translator"). NVMTL_AIR_NIR=0 turns all of it off, and so does the boot argument `nvairnir=0`; WindowServer takes
+the road since 3.0.24. "Phases", at the end, says where each phase stands now.
 
 ## Pieces
 
@@ -2781,57 +2782,43 @@ different (a buffer's access, left), 14 not reflected, 19 refused (round 19: 4,6
 
 ## Phases
 
-1. The frontend and its Linux test; then its test on the card (round 1), function constants and textures (round 2).
-2. The plugin calls it (round 3, done: "In the plugin" above), for every compute kernel first, with `NVMTL_AIR_NIR=0` to
-   turn it off. What round 2 listed for it, and where each landed:
-   - the call: `newComputePipelineStateWithFunction:` (`plugin/NVMTLDevice.m`) creates every compute pipeline through
-     `nvmtl_vk_compute_pipeline_create` (`plugin/nvmtl_vk.c`) from `f->_spirv`; a NIR road beside it takes the
-     function's AIR (`f->_air`, text: written to bitcode with the air-runtime's LLVM, or the bitcode kept from the
-     metallib), its constants (`f->_fc`, index to payload bytes, exactly what `nvmtl_translate_with_fc` takes), the
-     threadgroup size and `setThreadgroupMemoryLength:` lengths, and creates the pipeline with the same pipeline
-     layout (set 0, 48 bytes of push constants) and `VkPipelineShaderStageNirCreateInfoMESA`;
-   - the layout: the masks of the result say which sampled, storage and texel-buffer bindings the kernel reads (the
-     plugin now finds texel buffers in the SPIR-V); the constexpr samplers come with their slots and AIR words, the
-     same slots the translator's reflection gives the plugin;
-   - variants: one translation per threadgroup size and per set of threadgroup-memory lengths, as the SPIR-V road
-     re-translates sampler and threadgroup variants at dispatch;
-   - caching: `nir_serialize` of the result, keyed like the `fc1` SPIR-V entries (the AIR digest, the entry, the
-     constants) plus the threadgroup size and lengths, and NVK's pipeline cache for the binary;
-   - a refusal (`NVMTL_AIR_NIR_UNSUPPORTED`, or a pipeline NVK will not create) falls back to the SPIR-V road
-     unchanged, with the reason logged once per function;
-   - a pipeline bound with a pixel-coordinate argument sampler (its state is known only at the dispatch) stays on the
-     SPIR-V road until the request carries sampler state.
-   Left open by round 3: the request carries no argument-sampler state (pixel-coordinate samplers stay on SPIR-V); the
-   align guard's build is checked by `airrun` (`AIRRUN_ALIGN4=1`: all 47 pass, no access promising more than 4 bytes)
-   but has not run through the plugin with a misaligned buffer (if the guard missed one, that dispatch would fault);
-   the constexpr samplers' state words are not compared with the translator's; WindowServer stays off; the measured
-   kernels are the test kernels, not applications'.
-3. Vertex and fragment functions (round 4, done: "Render pipelines" above). The stages' inputs, outputs and builtins
-   are the frontend's, the link is the SPIR-V road's remap handed over as Locations. Left on the SPIR-V road: the
-   pipelines that need one of its rewrites of render stages (framebuffer fetch copies, stencil-export emulation, A8
-   targets, multiview, tessellation, the GL uniform buffer, programmable sample positions), a pipeline without a
-   fragment function, and the builtins the frontend refuses (`[[primitive_id]]`, `[[barycentric_coord]]`, the
-   amplification ones); those rewrites would have to be done on NIR or by the frontend for the road to take them.
-4. Make the road the only translation for what it takes (round 5, done: "Functions made without the translator"
-   above): the frontend gives the reflection, `newFunctionWithName:` leaves the translator out of every function the
-   frontend translates and reflects, and a pixel-coordinate argument sampler's state reaches the frontend. What round 4
-   listed, and where it landed:
-   - the SPIR-V twin on demand: translate a function only when a pipeline or variant of it takes the SPIR-V road (a
-     refusal, a rewrite, a threadgroup size the road does not run, a pixel-coordinate argument sampler, the variants
-     made from SPIR-V), which needs `newFunctionWithName:` to keep the AIR and the constants and translate later;
-   - what is read from the translation today without a pipeline: the reflection (arguments, varyings, constexpr
-     samplers, the kernel's default threadgroup size, `fragment_sample_positions`), which the translator can give
-     without the SPIR-V (`ShaderReflection::from_*` or a reflection-only call), or the frontend's result can give;
-     the hazard model's and the texel-buffer masks' reads of SPIR-V; the GL uniform index and the multiview and
-     tessellation checks, which read the SPIR-V;
-   - the pixel-coordinate argument sampler in the request (`with_runtime_sampler` on the translator's side), so that
-     variant can stay on the road;
-   - WindowServer, after the road has run on applications' kernels and pipelines (the measured ones are the tests');
-   - a measurement on applications' pipelines (the sweep covers compute kernels only) before the translator is left out
-     by default.
-   Done in round 5: the SPIR-V on demand (`nvmtl_function_spirv`); the reflection, default size and varyings from the
-   frontend; the hazard model's and the GL check's reads from the reflection; the tessellation, fetch and stencil checks
-   known from what the frontend refuses; the pixel-coordinate sampler in the request; the sweep over vertex and fragment
-   functions too. Left: WindowServer (off; the next decision, after applications have run on this road), the refusals
-   that still send real functions to the SPIR-V road (framebuffer fetch, argument buffers, stage inputs under a function
-   constant, and the rest of the sweep's list), and applications' own pipelines measured on the card.
+The sections above are the record, round by round, and each keeps the numbers of its day. This is where the phases
+stand now (2026-11-30, round 21 under way).
+
+1. **The frontend and its tests** (rounds 1 and 2): done. `nvk/air/nvk_air_to_nir.c` reads compute kernels, vertex,
+   fragment and tile functions, with their function constants, and gives their reflection; mesh and object stages
+   reach it lowered by the plugin (round 20).
+2. **The plugin asks the road first for every compute pipeline** (round 3): done.
+3. **Render pipelines** (round 4): done. What round 4 left on the SPIR-V road for its rewrites of render stages is on
+   the road since: framebuffer fetch (round 8; by copies, round 19), tessellation, raster order groups and dual-source
+   blending (round 10), GL programs, stencil export and A8 targets (round 13), pipelines without a fragment function
+   (round 14), programmable sample positions and multiview (round 19; real multiview behind
+   `NVMTL_VERTEX_AMPLIFICATION=1`).
+4. **The road as the only translation of what it takes** (round 5): done. `newFunctionWithName:` leaves the translator
+   out of every function the frontend translates and reflects; the SPIR-V of a function is made only when something
+   asks for it, and the log says which and why (`NullMoth: SPIR-V road in <process>: ...`, round 14). WindowServer
+   takes the road since 3.0.24 (round 7).
+5. **The translator only as the safe start**: under way. The road is on by default in every process. The ways back:
+   `nvairnir=0` in the boot arguments (off everywhere), `NVMTL_AIR_NIR=0` in the settings file, and by themselves the
+   per-process fallback after a GPU fault (round 7), the marker a process leaves when it dies making a pipeline
+   (round 13) and WindowServer's marker. The translator's AIR-to-AIR steps the road took the output of are ported to
+   C in the plugin and held equal to it byte for byte: the tile rewrite (`plugin/nvmtl_tile_rewrite.h`, round 19),
+   the visible-function link and its tables (`nvmtl_link_refs.h`, `nvmtl_link_tables.h`) and the mesh lowering
+   (`nvmtl_mesh_lower.h`), round 20.
+
+What still reads the translator, and what neither road takes:
+
+- **Kept buffers.** A function that indexes a buffer with data needs the translator's answer to which buffers it keeps
+  as storage-buffer descriptors. The frontend decides that answer itself, as an exact copy of the translator's
+  decision, for 269 of the 450 functions of the cache that ask (rounds 16 to 18, 21); the others are asked again with
+  the translator's module at their first pipeline (the descriptor retry). After a boot of 3.0.44 these retries were
+  the only SPIR-V made on the desktop: 26 functions in six processes. The rest of the port is the translator's
+  SPIR-V stage (the helpers it splices, its constant folding and its construction of control flow), copied as it is
+  and compared with the translator before the road trusts it; never a rule of our own.
+- **Reflections.** 57 functions of the cache whose buffer access the translator's folding of function constants
+  decides are made with the translator (the same port closes them).
+- **Refused by the road, made on the SPIR-V road:** MPS's 16 `cnnConvWinograd_*` kernels (a `void` threadgroup pointer
+  without a length, whose default length is the translator's typing of the parameter).
+- **Refused on both roads:** instance acceleration structures (13 functions of the cache; NVK's ray queries are off)
+  and `unpack_unorm565_to_float` (two functions of MoltenVK's: Metal's specification gives the conversion, c / 31 and
+  c / 63, but not which bits are x, y and z, and neither road guesses them).
