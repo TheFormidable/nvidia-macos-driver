@@ -9259,8 +9259,8 @@ air_ib_slice_write(struct air_tr *t, const char *name, LLVMValueRef call, unsign
  * _init_diag, _init_filled and lower_simdgroup_matrix_8x8_mac's shuffles): a <64 x T> value holds the lane's own two
  * elements in its lanes 0 and 1 (the rest undef), here a 2-component value (air_type_of's mat8). The lane l of its
  * 32-wide SIMD group owns row ((l >> 1) & 3) | ((l >> 2) & 4) and columns col0 = ((l & 1) << 1) | ((l >> 1) & 4) and
- * col0 | 1. A multiply-accumulate whose A and B are half is the translator's cooperative-matrix path (mat8_mma_eligible,
- * unless NVMTL_MATRIX8_SHUFFLE is set): refused. */
+ * col0 | 1. A multiply-accumulate whose A and B are half is the translator's cooperative-matrix path (mat8_mma_eligible):
+ * refused. */
 struct air_mat8_lane { nir_def *sl, *base, *row, *col0; };
 
 static struct air_mat8_lane
@@ -9441,8 +9441,9 @@ air_mat8_call(struct air_tr *t, const char *name, LLVMValueRef call)
             unsupported(t, "%s (a matrix of bfloat or 8-bit floats)", name);
          kind[i] = strcmp(f[2 + i], "v64f16") ? 32 : 16;
       }
-      if (kind[1] == 16 && kind[2] == 16 && !getenv("NVMTL_MATRIX8_SHUFFLE"))
-         unsupported(t, "an 8x8 multiply of half matrices (the translator's cooperative-matrix path is not ported)");
+      if (kind[1] == 16 && kind[2] == 16)
+         unsupported(t, "an 8x8 multiply of half matrices (the translator's cooperative-matrix path is not ported; with "
+                        "its NVMTL_MATRIX8_SHUFFLE the translator takes the shuffles there, on the SPIR-V road)");
       if (nargs != 3)
          unsupported(t, "air.simdgroup_matrix_8x8_multiply_accumulate expects 3 operands, got %u", nargs);
       if (air_mat8_bits(t, L.LLVMTypeOf(call), "result") != kind[0])

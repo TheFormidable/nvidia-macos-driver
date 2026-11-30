@@ -483,5 +483,24 @@ with tempfile.TemporaryDirectory() as d:
         arm('the plugin\'s tile rewrite is the translator\'s byte for byte: ' + (r.stdout.strip().splitlines() or ['?'])[-1], r.returncode == 0)
         if r.returncode: print(r.stdout[-1500:])
 
+# round 20: the plugin's link of visible-function references against the translator's (tools/test_link_refs.c), with
+# NVMTL_TEST_TRANSLATOR and NVMTL_TEST_LINK_ENTRIES ("path<TAB>stage" lines) and NVMTL_TEST_LINK_DEPS (module paths)
+arm("nvmtl_link_stage links references with nvmtl_link_refs_text, the translator only where it declines or for a table",
+    'nvmtl_link_refs_text(fn->_air.UTF8String' in src["plugin/NVMTLLibraryLoad.m"] and
+    'if (orc == NVMTL_LINK_REFS_OK) rc = 0;' in src["plugin/NVMTLLibraryLoad.m"] and
+    'nf->_linkTranslator = viaTranslator;' in src["plugin/NVMTLLibraryLoad.m"])
+with tempfile.TemporaryDirectory() as d:
+    exe = pathlib.Path(d) / 'lr'
+    b = subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', str(root / 'plugin'),
+                        str(root / 'tools/test_link_refs.c'), '-o', str(exe)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    arm('tools/test_link_refs.c builds without a warning', b.returncode == 0)
+    if b.returncode: print(b.stdout[-1500:])
+    elif os.environ.get('NVMTL_TEST_TRANSLATOR') and os.environ.get('NVMTL_TEST_LINK_ENTRIES') and os.environ.get('NVMTL_TEST_LINK_DEPS'):
+        r = subprocess.run([str(exe), os.environ['NVMTL_TEST_TRANSLATOR'], '@' + os.environ['NVMTL_TEST_LINK_ENTRIES'],
+                            '@' + os.environ['NVMTL_TEST_LINK_DEPS']], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        arm('the plugin\'s link of visible-function references is the translator\'s byte for byte: ' +
+            (r.stdout.strip().splitlines() or ['?'])[-1], r.returncode == 0)
+        if r.returncode: print(r.stdout[-1500:])
+
 print('FAILED %d' % fails if fails else 'ok')
 sys.exit(1 if fails else 0)
