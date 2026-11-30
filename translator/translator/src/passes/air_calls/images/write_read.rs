@@ -727,7 +727,7 @@ pub(in crate::passes) fn storage_level_image(
         out.push(Instruction::new(Op::UConvert, Some(uint_ty), Some(hi), vec![Operand::IdRef(shifted)]));
         (lo, hi)
     } else {
-        let mut half = |ctx: &mut Ctx, out: &mut Vec<Instruction>, which: Word| {
+        let half = |ctx: &mut Ctx, out: &mut Vec<Instruction>, which: Word| {
             let wptr = ctx.module.fresh_id();
             out.push(Instruction::new(
                 Op::AccessChain,
@@ -745,7 +745,7 @@ pub(in crate::passes) fn storage_level_image(
     };
     let mask = ctx.const_uint(crate::reflect::BINDLESS_HEAP_SLOTS - 1);
     let bool_ty = ctx.ty_bool();
-    let mut op2 = |ctx: &mut Ctx, out: &mut Vec<Instruction>, op: Op, ty: Word, a: Word, b: Word| {
+    let op2 = |ctx: &mut Ctx, out: &mut Vec<Instruction>, op: Op, ty: Word, a: Word, b: Word| {
         let r = ctx.module.fresh_id();
         out.push(Instruction::new(op, Some(ty), Some(r), vec![Operand::IdRef(a), Operand::IdRef(b)]));
         r
