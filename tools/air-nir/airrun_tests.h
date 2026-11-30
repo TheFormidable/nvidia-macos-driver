@@ -1786,6 +1786,11 @@ vis_k_check(struct run *r)
 
 /* --- vft_k (round 20): a visible function table, three linked functions in four slots ---------------------------
  * out[i] = t[sel[i]](in[i], i) + t[1](in[i], 0): slot 0 vft_a, 1 vft_b, 2 vft_c, 3 vft_b (metal/vft_k.metal, vft_fx.metal) */
+/* the inputs as set up: the checks read these, not the buffers, so PLUGIN_RUN_CORRUPT's flip of an input's byte 3
+ * cannot be followed by the expected value (the flip of a float's top exponent bit commutes with a doubling) */
+static float vft_in[128];
+static uint32_t vft_sel[128];
+
 static void
 vft_k_setup(struct run *r)
 {
@@ -1796,6 +1801,7 @@ vft_k_setup(struct run *r)
    for (unsigned i = 0; i < n; i++) {
       in[i] = (float)(int)(rnd() % 64) * 0.25f - 8.0f;
       sel[i] = (i * 7u + (rnd() & 1u)) % 4u;
+      if (i < 128) { vft_in[i] = in[i]; vft_sel[i] = sel[i]; }
    }
 }
 
@@ -1807,8 +1813,9 @@ static bool
 vft_k_check(struct run *r)
 {
    unsigned n = r->threads;
-   const float *in = S(r, 1);
-   const uint32_t *sel = S(r, 2);
+   const float *in = vft_in;
+   const uint32_t *sel = vft_sel;
+   if (n > 128) { snprintf(r->why, sizeof r->why, "%u threads, the check keeps 128 inputs", n); return false; }
    float *want = calloc(n, 4);
    for (unsigned i = 0; i < n; i++) {
       const float x = in[i];
@@ -1826,8 +1833,9 @@ static bool
 vft_h_check(struct run *r)
 {
    unsigned n = r->threads;
-   const float *in = S(r, 1);
-   const uint32_t *sel = S(r, 2);
+   const float *in = vft_in;
+   const uint32_t *sel = vft_sel;
+   if (n > 128) { snprintf(r->why, sizeof r->why, "%u threads, the check keeps 128 inputs", n); return false; }
    float *want = calloc(n, 4);
    for (unsigned i = 0; i < n; i++) {
       const float x = in[i];
