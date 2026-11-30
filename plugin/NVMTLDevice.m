@@ -3593,12 +3593,28 @@ static NVMTLFunction *nvmtl_mesh_stage_function(NSString *ll, NSString *stage, N
     mode:(uint32_t)mode cap:(uint32_t)cap layout:(uint32_t *)lay kernel:(NVMTLComputePipelineState **)kout object:(NVMTLComputePipelineState **)oout why:(NSString **)why {
     NSString *oll = nil, *kll = nil, *vll = nil;
     BOOL own = NO;
+    // round 21: the mesh function's constants, which decide its outputs gated by a function constant in both lowerings
+    // (mesh_lower.rs lower_mesh_linked_fc, nvmtl_mesh_lower_text_fc); a constant without bytes gives none (gated
+    // outputs are then refused, as before)
+    const size_t fcn = mf->_fc.count, fcs = fcn ? fcn : 1;
+    __attribute__((objc_precise_lifetime)) NSMutableData *fcst = [NSMutableData dataWithLength:fcs * (2 * sizeof(uint32_t) + sizeof(void *))];
+    uint32_t *fcidx = fcst.mutableBytes, *fcsz = fcidx + fcs; const uint8_t **fcpay = (const uint8_t **)(void *)(fcsz + fcs);
+    __attribute__((objc_precise_lifetime)) NSMutableArray *fckeep = [NSMutableArray new];
+    size_t nfc = 0;
+    for (NSString *key in mf->_fc) {
+        NSArray *b = mf->_fc[key];
+        if (![b isKindOfClass:[NSArray class]] || !b.count) { nfc = 0; break; }
+        NSMutableData *d = [NSMutableData dataWithLength:b.count];
+        for (NSUInteger j = 0; j < b.count; j++) ((uint8_t *)d.mutableBytes)[j] = [b[j] unsignedCharValue];
+        [fckeep addObject:d];
+        fcidx[nfc] = (uint32_t)key.integerValue; fcsz[nfc] = (uint32_t)b.count; fcpay[nfc] = d.bytes; nfc++;
+    }
     // round 20: with the road on, the plugin's own lowering (nvmtl_mesh_lower.h, the translator's byte for byte); what it
     // declines, the translator lowers (and gives its message)
     if (nvmtl_air_nir_on()) {
         char *o = NULL, *k = NULL, *v = NULL;
-        if (nvmtl_mesh_lower_text(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
-                                  mode, cap, &o, &k, &v, lay) == NVMTL_MESH_OK) {
+        if (nvmtl_mesh_lower_text_fc(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
+                                     mode, cap, fcidx, fcsz, fcpay, nfc, &o, &k, &v, lay) == NVMTL_MESH_OK) {
             oll = o ? @(o) : nil; kll = k ? @(k) : nil; vll = v ? @(v) : nil;
             own = kll && vll && (mode != 1 || oll);
         }
@@ -3611,8 +3627,12 @@ static NVMTLFunction *nvmtl_mesh_stage_function(NSString *ll, NSString *stage, N
             return nil;
         }
         uint8_t *oo = NULL, *ko = NULL, *vo = NULL; size_t on = 0, kn = 0, vn = 0; char e[1024] = {0};
-        if (xlate_lower_mesh2(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
-                              mode, cap, &oo, &on, &ko, &kn, &vo, &vn, lay, e, sizeof e) != 0 || !ko || !vo || (mode == 1 && !oo)) {
+        const int lr = xlate_lower_mesh3
+            ? xlate_lower_mesh3(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
+                                mode, cap, fcidx, fcsz, fcpay, nfc, &oo, &on, &ko, &kn, &vo, &vn, lay, e, sizeof e)
+            : xlate_lower_mesh2(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
+                                mode, cap, &oo, &on, &ko, &kn, &vo, &vn, lay, e, sizeof e);
+        if (lr != 0 || !ko || !vo || (mode == 1 && !oo)) {
             if (oo) xlate_free(oo, on); if (ko) xlate_free(ko, kn); if (vo) xlate_free(vo, vn);
             *why = [NSString stringWithFormat:@"\"%@\"%@ did not lower (mode %u): %s", mf->_fname, of ? [NSString stringWithFormat:@" behind \"%@\"", of->_fname] : @"", mode, e[0] ? e : "no reason given"];
             return nil;
@@ -3659,7 +3679,9 @@ static NVMTLFunction *nvmtl_mesh_stage_function(NSString *ll, NSString *stage, N
     NVMTLRenderPipelineState *ps = (NVMTLRenderPipelineState *)[self newRenderPipelineStateWithDescriptor:d error:&pe];
     if (!ps) { *why = [NSString stringWithFormat:@"\"%@\" + \"%@\": no render pipeline (%@)", mf->_fname, [ffn name], pe.localizedDescription ?: @"?"]; return nil; }
     *kout = kp;
-    nvlog("mesh pipeline: \"%s\" mode %u -> %skernel + vertex lowered by %s (kernel %s, vertex %s), block %u B (NV %u NP %u k %u) tr %u rs %u cap %u",
+    // round 21: every time (nvlog_every: one line a mesh pipeline variant; the repeat limiter kept 8, and the card
+    // tests read this line for each mesh pipeline)
+    nvlog_every("mesh pipeline: \"%s\" mode %u -> %skernel + vertex lowered by %s (kernel %s, vertex %s), block %u B (NV %u NP %u k %u) tr %u rs %u cap %u",
           mf->_fname.UTF8String, mode, of ? "object + " : "", own ? "the plugin" : "the translator", kp->_road == 1 ? "on the road" : "SPIR-V",
           ps->_road == 1 ? "on the road" : "SPIR-V", lay[6], lay[0], lay[1], lay[2], lay[7], lay[8], cap);
     return ps;

@@ -15,6 +15,7 @@
 #ifndef NVMTL_MESH_LOWER_H
 #define NVMTL_MESH_LOWER_H
 #include "nvmtl_tile_rewrite.h"   /* nvtr_buf, nvtr_s */
+#include "nvmtl_fc_gates.h"       /* round 21: the gates of outputs a function constant decides */
 
 #define NVMTL_MESH_OK 0
 #define NVMTL_MESH_DECLINE 2
@@ -492,6 +493,75 @@ static int nvml_attr_of(struct nvtr_s b, const char *dflt, struct nvml_attr *a)
 struct nvml_layout { uint32_t nv, np, k, vs, ps, idx_off, block; };
 struct nvml_held { int have; uint32_t node; size_t index; char *tn; };
 
+/* Round 21 (lower_mesh_linked_fc): an output gated by a function constant, decided by the pipeline's constants as the
+ * translator's specialize_air_function_constants_unfolded decides it (nvmtl_fc_gates.h): the disabled outputs' slots
+ * (vertex and primitive data) and built-in roles, whose writes are dropped */
+struct nvml_drops { uint32_t v[256], p[256]; size_t nv, np; struct nvtr_s role[512]; size_t nr; };
+static int nvml_is_gated(struct nvtr_s b) { return nvtr_starts(b, "!{!\"air.function_constant\""); }
+/* the body an output is lowered from: 1 and *out (*own malloc'd when rewritten), 0 disabled (recorded in d), -1 decline
+ * (the translator's error) */
+static int nvml_gate_body(struct nvfg *g, struct nvtr_s orig, const char *data_role, int prim, struct nvml_drops *d, struct nvtr_s *out,
+                          char **own)
+{
+    static const char marker[] = "!\"air.function_constant\"";
+    *out = orig; *own = NULL;
+    if (!nvml_is_gated(orig)) return 1;
+    const int v = nvfg_gate(g, nvfg_mk(orig.p, orig.n));
+    const long start = nvml_find(orig, marker);
+    struct nvtr_s after = nvml_sub(orig, (size_t)start + strlen(marker));
+    const long next = nvml_find(after, "!\"air.");
+    if (v == 0) {
+        /* specialize_function_constant_metadata: "air.function_constant_disabled"; its role, and a data output's slot */
+        if (next < 0) return -1;
+        struct nvtr_s role = nvml_sub(after, (size_t)next + 6);
+        const long q = nvtr_chr(role, '"');
+        if (q < 0) return -1;
+        role.n = (size_t)q;
+        if (nvtr_eq(role, data_role)) {
+            uint32_t slot;
+            if (!nvml_first_int(orig, &slot)) return -1;
+            if (prim) { if (d->np == 256) return -1; d->p[d->np++] = slot; }
+            else { if (d->nv == 256) return -1; d->v[d->nv++] = slot; }
+        } else {
+            if (d->nr == 512) return -1;
+            d->role[d->nr++] = role;
+        }
+        return 0;
+    }
+    if (v == 1 && next >= 0) {
+        /* the gate removed: the text before the marker, then from the next role on */
+        struct nvtr_buf b = { 0 };
+        nvtr_put(&b, orig.p, (size_t)start);
+        nvtr_put(&b, after.p + next, after.n - (size_t)next);
+        if (b.oom) { free(b.p); return -1; }
+        *own = b.p;
+        *out = nvtr_mk(b.p, b.n);
+    }
+    return 1;
+}
+/* the write of an output the constants disabled */
+static int nvml_dropped(const struct nvml_drops *d, struct nvtr_s name, const char *slot_arg)
+{
+    uint32_t slot;
+    if (nvtr_starts(name, "air.set_vertex_data_mesh") || nvtr_starts(name, "air.set_primitive_data_mesh")) {
+        const int prim = nvtr_starts(name, "air.set_primitive_data_mesh");
+        if (!slot_arg || !nvml_u32(nvml_cs(slot_arg), &slot)) return 0;
+        for (size_t i = 0; i < (prim ? d->np : d->nv); i++) if ((prim ? d->p : d->v)[i] == slot) return 1;
+        return 0;
+    }
+    for (size_t i = 0; i < d->nr; i++) {
+        struct nvtr_s r = name;
+        if (!nvtr_starts(r, "air.set_")) continue;
+        r = nvml_sub(r, 8);
+        if (r.n < d->role[i].n || memcmp(r.p, d->role[i].p, d->role[i].n)) continue;
+        r = nvml_sub(r, d->role[i].n);
+        if (!nvtr_starts(r, "_mesh")) continue;
+        r = nvml_sub(r, 5);
+        if (!r.n || r.p[0] == '.') return 1;
+    }
+    return 0;
+}
+
 /* round 20's name_numbered_values: the entry's numbered values and blocks named (%N -> %m2v.vN, N: -> m2v.vN:) */
 static void nvml_rename_numbered(struct nvtr_buf *o, struct nvtr_s line)
 {
@@ -540,12 +610,17 @@ static char *nvml_name_numbered(const char *text, const char *entry)
 }
 
 /* lower_mesh_linked; kernel and vertex text (malloc'd), or NVMTL_MESH_DECLINE */
-static int nvml_lower_mesh(const char *ll, const char *entry, enum nvml_link link, uint32_t rs, uint32_t cap, char **kout, char **vout,
+static int nvml_lower_mesh(const char *ll, const char *entry, enum nvml_link link, uint32_t rs, uint32_t cap, const uint32_t *fc_index,
+                           const uint32_t *fc_size, const uint8_t *const *fc_payload, size_t nfc, char **kout, char **vout,
                            struct nvml_layout *lay, uint32_t *tr_out)
 {
     *kout = *vout = NULL;
     const int linked = link != NVML_DIRECT;
     if (linked && (rs < 16 || rs % 16 || cap == 0)) return NVMTL_MESH_DECLINE;
+    struct nvfg gates;
+    memset(&gates, 0, sizeof gates);
+    struct nvml_drops *drops = calloc(1, sizeof *drops);
+    if (!drops) return NVMTL_MESH_DECLINE;
     const int opaque = strstr(ll, "ptr addrspace(7)") != NULL;
     const char *mesh_ty = opaque ? "ptr addrspace(7)" : "%struct._mesh_t addrspace(7)*";
     const char *out_ty = opaque ? "ptr addrspace(1)" : "i8 addrspace(1)*";
@@ -630,26 +705,53 @@ static int nvml_lower_mesh(const char *ll, const char *entry, enum nvml_link lin
     {
         const struct nvtr_s *vl = nvml_node(&nodes, vlist), *pl = nvml_node(&nodes, plist);
         uint32_t r[256]; size_t nr;
+        /* round 21: a gated output reads the constants (the translator's specialization of ll; its error declines) */
+        {
+            uint32_t rv[256], rp[256]; size_t nrv = 0, nrp = 0;
+            int gated = 0;
+            if (vl && nvml_refs(*vl, rv, 256, &nrv))
+                for (size_t i = 0; i < nrv; i++) { const struct nvtr_s *b = nvml_node(&nodes, rv[i]); gated |= b && nvml_is_gated(*b); }
+            if (pl && nvml_refs(*pl, rp, 256, &nrp))
+                for (size_t i = 0; i < nrp; i++) { const struct nvtr_s *b = nvml_node(&nodes, rp[i]); gated |= b && nvml_is_gated(*b); }
+            if (gated) {
+                nvfg_run(&gates, ll, fc_index, fc_size, fc_payload, nfc);
+                if (!gates.run) goto done;
+            }
+        }
         if (!vl || !nvml_refs(*vl, r, 256, &nr)) goto done;
         vattrs = calloc(nr ? nr : 1, sizeof *vattrs);
         if (!vattrs) goto done;
         int have_pos = 0;
         for (size_t i = 0; i < nr; i++) {
-            const struct nvtr_s *b = nvml_node(&nodes, r[i]);
-            if (!b) goto done;
+            const struct nvtr_s *b0 = nvml_node(&nodes, r[i]);
+            if (!b0) goto done;
+            struct nvtr_s bb; char *own = NULL;
+            const int gk = nvml_gate_body(&gates, *b0, "mesh_vertex_data", 0, drops, &bb, &own);
+            if (gk < 0) goto done;
+            if (gk == 0) continue;
+            const struct nvtr_s *b = &bb;
+            int ok = 1;
             if (nvtr_starts(*b, "!{!\"air.position\"")) have_pos = 1;
-            else if (nvtr_starts(*b, "!{!\"air.mesh_vertex_data\"")) { if (!nvml_attr_of(*b, "attr", &vattrs[nva++])) goto done; }
-            else goto done;
+            else if (nvtr_starts(*b, "!{!\"air.mesh_vertex_data\"")) ok = nvml_attr_of(*b, "attr", &vattrs[nva++]);
+            else ok = 0;
+            free(own);
+            if (!ok) goto done;
         }
         if (!have_pos) goto done;
         if (!pl || !nvml_refs(*pl, r, 256, &nr)) goto done;
         pattrs = calloc(nr ? nr : 1, sizeof *pattrs);
         if (!pattrs) goto done;
         for (size_t i = 0; i < nr; i++) {
-            const struct nvtr_s *b = nvml_node(&nodes, r[i]);
-            if (!b) goto done;
-            if (nvtr_starts(*b, "!{!\"air.mesh_primitive_data\"")) { if (!nvml_attr_of(*b, "prim", &pattrs[npa++])) goto done; }
-            else goto done;
+            const struct nvtr_s *b0 = nvml_node(&nodes, r[i]);
+            if (!b0) goto done;
+            struct nvtr_s bb; char *own = NULL;
+            const int gk = nvml_gate_body(&gates, *b0, "mesh_primitive_data", 1, drops, &bb, &own);
+            if (gk < 0) goto done;
+            if (gk == 0) continue;
+            const struct nvtr_s *b = &bb;
+            const int ok = nvtr_starts(*b, "!{!\"air.mesh_primitive_data\"") && nvml_attr_of(*b, "prim", &pattrs[npa++]);
+            free(own);
+            if (!ok) goto done;
         }
     }
     for (size_t i = 0; i < nva; i++) if (!nvml_llvm_type(nvml_cs(vattrs[i].type_name), NULL, NULL)) goto done;
@@ -805,10 +907,12 @@ static int nvml_lower_mesh(const char *ll, const char *entry, enum nvml_link lin
         if (in_entry) {
             if (nvtr_eq(t, "}")) in_entry = 0;
             else {
-                for (int f = 0; f < 2 && l; f++)
+                /* round 21: "captures(none)" too (opaque-pointer text, as the driver hands AIR over) */
+                for (int f = 0; f < 3 && l; f++)
                     for (int e = 0; e < 2 && l; e++) {
                         char from[1024], to[1024];
-                        snprintf(from, sizeof from, f ? "%s nocapture %s%s" : "%s %s%s", out_ty, mesh_value, e ? ")" : ",");
+                        snprintf(from, sizeof from, f == 2 ? "%s captures(none) %s%s" : f ? "%s nocapture %s%s" : "%s %s%s", out_ty, mesh_value,
+                                 e ? ")" : ",");
                         snprintf(to, sizeof to, "%s %%m2v.mesh%s", out_ty, e ? ")" : ",");
                         char *l2 = nvml_replace(l, from, to);
                         free(l); l = l2;
@@ -833,6 +937,12 @@ static int nvml_lower_mesh(const char *ll, const char *entry, enum nvml_link lin
             int bad = ap.oom || ap.n > 8 || ap.n < 1;
             for (size_t i = 0; i < nap; i++) { a[i].ty = a[i].val = NULL; if (!nvml_ty_val(ap.v[i], &a[i].ty, &a[i].val)) bad = 1; }
             free(ap.v);
+            /* round 21: the write of an output the pipeline's constants disabled */
+            if (!bad && nvml_dropped(drops, name, nap >= 2 ? a[1].val : NULL)) {
+                for (size_t i = 0; i < nap; i++) { free(a[i].ty); free(a[i].val); }
+                free(l);
+                continue;
+            }
             c++;
             char cs[32]; snprintf(cs, sizeof cs, "%zu", c);
             char mq[64]; snprintf(mq, sizeof mq, "%%m2v.mq%zu", c);
@@ -1110,6 +1220,7 @@ done:
     free(nodes.v); nvml_attrs_free(vattrs, nva); nvml_attrs_free(pattrs, npa);
     for (int h = 0; h < 2; h++) free(held[h].tn);
     free(retyped); free(mesh_value); free(prologue); free(out.p); free(kernel.p); free(v.p); free(params.v);
+    nvfg_free(&gates); free(drops);
     return rc;
 }
 
@@ -1406,8 +1517,18 @@ static int nvml_plain(const char *s) { for (; s && *s; s++) if ((unsigned char)*
 /* nvmtl_lower_mesh2: mode 0 direct, 1 behind an object stage, 2 an indirect draw; the object kernel (mode 1), the mesh
  * kernel and the vertex function (malloc'd), and the layout the translator gives (nv, np, k, vs, ps, idx_off, block, tr,
  * rs), or NVMTL_MESH_DECLINE */
-static int nvmtl_mesh_lower_text(const char *obj_ll, const char *obj_entry, const char *ll, const char *entry, uint32_t mode, uint32_t cap,
+static int nvmtl_mesh_lower_text_fc(const char *obj_ll, const char *obj_entry, const char *ll, const char *entry, uint32_t mode, uint32_t cap,
+                                    const uint32_t *fc_index, const uint32_t *fc_size, const uint8_t *const *fc_payload, size_t nfc,
+                                    char **oout, char **kout, char **vout, uint32_t lay[9]);
+static inline int nvmtl_mesh_lower_text(const char *obj_ll, const char *obj_entry, const char *ll, const char *entry, uint32_t mode, uint32_t cap,
                                  char **oout, char **kout, char **vout, uint32_t lay[9])
+{
+    return nvmtl_mesh_lower_text_fc(obj_ll, obj_entry, ll, entry, mode, cap, NULL, NULL, NULL, 0, oout, kout, vout, lay);
+}
+/* round 21 (nvmtl_lower_mesh3): with the mesh function's constants, which decide its gated outputs */
+static int nvmtl_mesh_lower_text_fc(const char *obj_ll, const char *obj_entry, const char *ll, const char *entry, uint32_t mode, uint32_t cap,
+                                    const uint32_t *fc_index, const uint32_t *fc_size, const uint8_t *const *fc_payload, size_t nfc,
+                                    char **oout, char **kout, char **vout, uint32_t lay[9])
 {
     *oout = *kout = *vout = NULL;
     if (!ll || !entry || !nvml_plain(ll) || !nvml_plain(entry) || mode > 2) return NVMTL_MESH_DECLINE;
@@ -1426,7 +1547,8 @@ static int nvmtl_mesh_lower_text(const char *obj_ll, const char *obj_entry, cons
     }
     struct nvml_layout L;
     uint32_t tr = 0;
-    if (nvml_lower_mesh(ll, entry, link, rs, cap, kout, vout, &L, &tr) != NVMTL_MESH_OK) return NVMTL_MESH_DECLINE;
+    if (nfc && (!fc_index || !fc_size || !fc_payload)) return NVMTL_MESH_DECLINE;
+    if (nvml_lower_mesh(ll, entry, link, rs, cap, fc_index, fc_size, fc_payload, nfc, kout, vout, &L, &tr) != NVMTL_MESH_OK) return NVMTL_MESH_DECLINE;
     if (link == NVML_OBJECT && nvml_lower_object(obj_ll, obj_entry, &L, tr, rs, oout) != NVMTL_MESH_OK) {
         free(*kout); free(*vout); *kout = *vout = NULL;
         return NVMTL_MESH_DECLINE;

@@ -16,6 +16,11 @@ typedef void (*nvmtl_free_fn)(uint8_t *p, size_t len);
 typedef int (*nvmtl_lower_mesh2_fn)(const char *, const char *, const char *, const char *, uint32_t, uint32_t,
     uint8_t **, size_t *, uint8_t **, size_t *, uint8_t **, size_t *, uint32_t *, char *, size_t);
 static nvmtl_lower_mesh2_fn xlate_lower_mesh2;
+// round 21: nvmtl_lower_mesh2 with the mesh function's constants (indices, sizes, payloads), which decide its gated outputs
+typedef int (*nvmtl_lower_mesh3_fn)(const char *, const char *, const char *, const char *, uint32_t, uint32_t,
+    const uint32_t *, const uint32_t *, const uint8_t *const *, size_t,
+    uint8_t **, size_t *, uint8_t **, size_t *, uint8_t **, size_t *, uint32_t *, char *, size_t);
+static nvmtl_lower_mesh3_fn xlate_lower_mesh3;
 static nvmtl_free_fn xlate_free;
 // associated-object keys
 static char kNVMTLTableFns;

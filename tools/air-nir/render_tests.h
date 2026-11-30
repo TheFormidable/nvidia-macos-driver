@@ -3164,6 +3164,26 @@ rmesh_check(struct rrun *r)
 }
 static const struct rmesh rmesh_direct = { NULL, 2, 4, false }, rmesh_ind = { NULL, 2, 4, true }, rmesh_obj = { "mq_obj", 1, 4, false };
 
+/* r_mesh_fc (round 21): r_meshfc.metal's outputs gated by function constants, the lowering given the pipeline's
+ * constants: with has_vcolor the vertex colour (red left, blue right), without it the primitive colour (the colour's
+ * bgra: blue left, red right); alpha 0.5 from a vertex attribute in both; the clip distance and the layer disabled */
+static const struct fcset fc_meshfc_on = { 3, { { 0, 1, { 1 } }, { 1, 1, { 0 } }, { 2, 1, { 0 } } } };
+static const struct fcset fc_meshfc_off = { 3, { { 0, 1, { 0 } }, { 1, 1, { 0 } }, { 2, 1, { 0 } } } };
+static bool
+rmeshfc_check_side(struct rrun *r, bool red_left)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const bool red = (px < RW / 2) == red_left;
+         const float want[4] = { red ? 1.0f : 0.0f, 0.0f, red ? 0.0f : 1.0f, 0.5f };
+         if (!rwant(r, 0, px, py, want, 4, 0.0f))
+            return false;
+      }
+   return true;
+}
+static bool rmeshfc_check(struct rrun *r) { return rmeshfc_check_side(r, true); }
+static bool rmeshfc2_check(struct rrun *r) { return rmeshfc_check_side(r, false); }
+
 static const struct rtest rtests[] = {
    { "r_stage_in", "r_stage_in", "rs_vs", "rs_fs", { F32, F32, F32, F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      rs_vdesc, rs_setup, rs_check, "1e-4" },
@@ -3208,6 +3228,21 @@ static const struct rtest rtests[] = {
      NULL, rmesh_setup, rmesh_check, "exact; the same drawn with drawMeshThreadgroupsWithIndirectBuffer (round 20)", .road = true, .mesh = &rmesh_ind },
    { "r_mesh_obj", "r_mesh", "mq_mesho", "mq_frag", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 0, 1, 0, NULL,
      NULL, rmesh_setup, rmesh_check, "exact; an object stage's payload and mesh grid (round 20)", .road = true, .mesh = &rmesh_obj },
+   { "r_mesh_inline", "r_meshin", "mi_mesh", "mi_frag", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 0, 1, 0, NULL,
+     NULL, rmesh_setup, rmeshfc_check, "exact; a mesh function writing its outputs in its own body (the handle the driver's text spells captures(none)): each threadgroup its own block (round 21)",
+     .road = true, .mesh = &rmesh_direct },
+   { "r_mesh_inline_ind", "r_meshin", "mi_mesh", "mi_frag", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 0, 1, 0, NULL,
+     NULL, rmesh_setup, rmeshfc_check, "exact; the same drawn with an indirect buffer (round 20's lowering wrote over the draw's header) (round 21)",
+     .road = true, .mesh = &rmesh_ind },
+   { "r_mesh_fc", "r_meshfc", "mf_mesh", "mf_frag", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 0, 1, 0, &fc_meshfc_on,
+     NULL, rmesh_setup, rmeshfc_check, "exact; mesh outputs gated by function constants: the vertex colour on, the primitive colour, clip distance and layer off (round 21)",
+     .fc_both = true, .road = true, .mesh = &rmesh_direct },
+   { "r_mesh_fc2", "r_meshfc", "mf_mesh", "mf_frag", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 0, 1, 0, &fc_meshfc_off,
+     NULL, rmesh_setup, rmeshfc2_check, "exact; the same with the vertex colour off: the primitive colour (a constant the static initializer derives) on (round 21)",
+     .fc_both = true, .road = true, .mesh = &rmesh_direct },
+   { "r_mesh_fc_ind", "r_meshfc", "mf_mesh", "mf_frag", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 0, 1, 0, &fc_meshfc_on,
+     NULL, rmesh_setup, rmeshfc_check, "exact; r_mesh_fc drawn with an indirect buffer (round 21)",
+     .fc_both = true, .road = true, .mesh = &rmesh_ind },
    { "r_amp", "r_amp", "ramp_vs", "ramp_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      NULL, setup_quad, ramp_check, "1e-6; [[amplification_id]] and [[amplification_count]] of a pipeline not amplified: 0 and 1, as the translator reads them (round 13)",
      .road = true },

@@ -436,6 +436,40 @@ pub extern "C" fn nvmtl_lower_mesh2(
     out_k: *mut *mut u8, out_k_len: *mut usize, out_v: *mut *mut u8, out_v_len: *mut usize,
     layout: *mut u32, err: *mut c_char, err_len: usize,
 ) -> i32 {
+    lower_mesh_with(obj_ll, obj_entry, ll, entry, mode, cap, Vec::new(), out_o, out_o_len, out_k, out_k_len, out_v, out_v_len, layout, err, err_len)
+}
+
+/// Round 21: nvmtl_lower_mesh2 with the mesh function's constants (the indices, sizes and payloads nvmtl_translate_fc
+/// takes): an output gated by a function constant is decided by them (mesh_lower.rs lower_mesh_linked_fc).
+#[no_mangle]
+pub extern "C" fn nvmtl_lower_mesh3(
+    obj_ll: *const c_char, obj_entry: *const c_char, ll: *const c_char, entry: *const c_char,
+    mode: u32, cap: u32,
+    indices: *const u32, sizes: *const u32, payloads: *const *const u8, n: usize,
+    out_o: *mut *mut u8, out_o_len: *mut usize,
+    out_k: *mut *mut u8, out_k_len: *mut usize, out_v: *mut *mut u8, out_v_len: *mut usize,
+    layout: *mut u32, err: *mut c_char, err_len: usize,
+) -> i32 {
+    if n > 0 && (indices.is_null() || sizes.is_null() || payloads.is_null()) { return -1; }
+    let mut values: Vec<(u32, Vec<u8>)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let idx = unsafe { *indices.add(i) };
+        let len = unsafe { *sizes.add(i) } as usize;
+        let ptr = unsafe { *payloads.add(i) };
+        if ptr.is_null() { return -1; }
+        values.push((idx, unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()));
+    }
+    lower_mesh_with(obj_ll, obj_entry, ll, entry, mode, cap, values, out_o, out_o_len, out_k, out_k_len, out_v, out_v_len, layout, err, err_len)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_mesh_with(
+    obj_ll: *const c_char, obj_entry: *const c_char, ll: *const c_char, entry: *const c_char,
+    mode: u32, cap: u32, values: Vec<(u32, Vec<u8>)>,
+    out_o: *mut *mut u8, out_o_len: *mut usize,
+    out_k: *mut *mut u8, out_k_len: *mut usize, out_v: *mut *mut u8, out_v_len: *mut usize,
+    layout: *mut u32, err: *mut c_char, err_len: usize,
+) -> i32 {
     use metal2vulkan::mesh_lower::*;
     let set_err = |msg: &str| unsafe {
         if !err.is_null() && err_len > 0 {
@@ -472,7 +506,7 @@ pub extern "C" fn nvmtl_lower_mesh2(
             record_stride(op)
         }
     };
-    let m = match lower_mesh_linked(&ll, &entry, link, rs, cap) { Ok(m) => m, Err(e) => { set_err(&e); return -1; } };
+    let m = match lower_mesh_linked_fc(&ll, &entry, link, rs, cap, &values) { Ok(m) => m, Err(e) => { set_err(&e); return -1; } };
     let o_text = match &obj {
         Some((ol, oe)) => match lower_object(ol, oe, &m.layout, m.tr, rs) { Ok(t) => Some(t), Err(e) => { set_err(&e); return -1; } },
         None => None,
