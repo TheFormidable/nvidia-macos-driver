@@ -340,7 +340,9 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
   BOOL _linkedAir;       /* round 13: _air is nvmtl_link_stage's linked text, whose SPIR-V is nvmtl_translate_link_cached's */
   BOOL _linkTranslator;  /* round 20: ... linked by the translator (a visible function table, or a text nvmtl_link_refs.h declines) */
   BOOL _tileText;        /* round 19: _air is a tile function's rewrite (nvmtl_tile_compute_pipeline), whose SPIR-V is
-                          * nvmtl_tile_kernel_spirv's */ } @end
+                          * nvmtl_tile_kernel_spirv's */
+  BOOL _meshText;        /* round 20: _air is a mesh or object stage's lowering (nvmtlMeshVariant: a kernel, or the generated
+                          * vertex function), whose SPIR-V is nvmtl_mesh_translate(_fc)'s */ } @end
 NSData *nvmtl_function_spirv(NVMTLFunction *f, const char *why);
 static inline BOOL nvmtl_function_has_spirv(NVMTLFunction *f) { return f && (f->_spirv.length || f->_spirvLazy || f->_roadOnly); }
 BOOL nvmtl_air_nir_lazy(NVMTLFunction *f);

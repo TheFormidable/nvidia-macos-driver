@@ -4322,9 +4322,10 @@ uint32_t nvmtl_vk_bindless_put_storage_run(void *const *views, uint32_t n)
     return first;
 }
 // Whether the per-draw table's texture entries carry the level views (NVMTL_AIR_NIR_LEVEL_VIEWS, the translator's
-// capability bit 6): the heap's storage binding, the translator's bindless-all mode (off with NVMTL_NO_BINDLESS_ALL,
-// as the translator reads it), and not NVMTL_NO_LEVEL_VIEWS=1 (both roads then write the bound view at every level,
-// the translator, or refuse, the frontend, as before)
+// capability bit 6): the heap's storage binding (off with the heap's switches NVMTL_NO_ARGBUF_SAMPLERS and
+// NVMTL_NO_HEAP_STORAGE: both roads then write the bound view at every level, the translator, or refuse, the frontend,
+// as before). The table's texture entries are the plugin's whatever the translator's development switch
+// NVMTL_NO_BINDLESS_ALL says, so both roads read the same level views with it too.
 // nvmtl_level_views_wanted reads the switches only (the translator's capability bit 6 and the cache tag are set while
 // the translator loads, before the heap exists); nvmtl_level_views_on also needs the heap made with its storage binding.
 int nvmtl_vk_bindless_heap_bindings(void);
@@ -4332,9 +4333,8 @@ int nvmtl_level_views_wanted(void)
 {
     static int env = -1;
     if (env < 0) {
-        const char *e = getenv("NVMTL_NO_LEVEL_VIEWS"), *b = getenv("NVMTL_NO_BINDLESS_ALL");
         const char *nas = getenv("NVMTL_NO_ARGBUF_SAMPLERS"), *nhs = getenv("NVMTL_NO_HEAP_STORAGE");
-        env = !(e && e[0] == '1') && !(b && b[0] && strcmp(b, "0")) && !(nas && nas[0] == '1') && !(nhs && nhs[0] == '1');
+        env = !(nas && nas[0] == '1') && !(nhs && nhs[0] == '1');
     }
     return env;
 }

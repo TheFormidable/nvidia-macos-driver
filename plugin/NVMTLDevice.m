@@ -39,6 +39,7 @@
 #include "nvmtl_gpu_policy.h"
 #include "nvmtl_card_select.h"
 #include "nvmtl_tile_rewrite.h"
+#include "nvmtl_mesh_lower.h"    // round 20: the mesh lowering without the translator (nvmtlMeshVariant)
 extern uint64_t nvmtl_card_registry_id;   // nvmtl_vk.c
 // The application profile matched for this process (nvmtl_app_profile.h), or NULL. Set once by nvmtl_conf_settle
 // (NVMTLObjects.m), which reads nvrm610.conf and applies the profile before any knob is read.
@@ -3577,16 +3578,47 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     return sm; }
 
 // mesh shaders (formerly the B42Mesh category in NVMTLLibraryLoad.m)
+// A lowered stage of a mesh pipeline (the object or mesh stage's kernel, or the generated vertex function). Round 20:
+// with the AIR-to-NIR road on, it is made as newFunctionWithName: makes one (nvmtl_air_nir_lazy: the frontend's
+// reflection, its SPIR-V made only when something needs it, nvmtl_function_spirv's _meshText branch); with the road off,
+// or a stage the frontend does not reflect, the translator's SPIR-V now, as before.
+static NVMTLFunction *nvmtl_mesh_stage_function(NSString *ll, NSString *stage, NSString *name, NSDictionary *fc, id lib, NSString **why) {
+    NVMTLFunction *f = [NVMTLFunction new];
+    f->_air = ll; f->_stage = stage; f->_fname = name; f->_fc = fc.count ? fc : nil; f->_lib = lib; f->_spirvOnly = NO; f->_meshText = YES;
+    if (nvmtl_air_nir_on() && nvmtl_air_nir_lazy(f)) return f;
+    f->_spirv = [stage isEqualToString:@"vertex"] ? nvmtl_mesh_translate(ll, stage, why) : nvmtl_mesh_translate_fc(ll, stage, fc, why);
+    return f->_spirv ? f : nil;
+}
 - (NVMTLRenderPipelineState *)nvmtlMeshVariant:(NVMTLFunction *)mf object:(NVMTLFunction *)of fragment:(id)ffn desc:(MTLMeshRenderPipelineDescriptor *)md
     mode:(uint32_t)mode cap:(uint32_t)cap layout:(uint32_t *)lay kernel:(NVMTLComputePipelineState **)kout object:(NVMTLComputePipelineState **)oout why:(NSString **)why {
-    uint8_t *oo = NULL, *ko = NULL, *vo = NULL; size_t on = 0, kn = 0, vn = 0; char e[1024] = {0};
-    if (xlate_lower_mesh2(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
-                          mode, cap, &oo, &on, &ko, &kn, &vo, &vn, lay, e, sizeof e) != 0 || !ko || !vo || (mode == 1 && !oo)) {
-        if (oo) xlate_free(oo, on); if (ko) xlate_free(ko, kn); if (vo) xlate_free(vo, vn);
-        *why = [NSString stringWithFormat:@"\"%@\"%@ did not lower (mode %u): %s", mf->_fname, of ? [NSString stringWithFormat:@" behind \"%@\"", of->_fname] : @"", mode, e[0] ? e : "no reason given"];
-        return nil;
+    NSString *oll = nil, *kll = nil, *vll = nil;
+    BOOL own = NO;
+    // round 20: with the road on, the plugin's own lowering (nvmtl_mesh_lower.h, the translator's byte for byte); what it
+    // declines, the translator lowers (and gives its message)
+    if (nvmtl_air_nir_on()) {
+        char *o = NULL, *k = NULL, *v = NULL;
+        if (nvmtl_mesh_lower_text(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
+                                  mode, cap, &o, &k, &v, lay) == NVMTL_MESH_OK) {
+            oll = o ? @(o) : nil; kll = k ? @(k) : nil; vll = v ? @(v) : nil;
+            own = kll && vll && (mode != 1 || oll);
+        }
+        free(o); free(k); free(v);
+        if (!own) nvlog("mesh pipeline: \"%s\" mode %u: the plugin's lowering declines it - the translator lowers it", mf->_fname.UTF8String, mode);
     }
-    NSString *oll = nvmtl_mesh_text(oo, on), *kll = nvmtl_mesh_text(ko, kn), *vll = nvmtl_mesh_text(vo, vn);
+    if (!own) {
+        if (!nvmtl_xlate_ready() || !xlate_lower_mesh2) {
+            *why = @"REFUSED - this translator has no nvmtl_lower_mesh2 (rebuild nvmtl_translate-merge with patch_xl_mesh2.py)";
+            return nil;
+        }
+        uint8_t *oo = NULL, *ko = NULL, *vo = NULL; size_t on = 0, kn = 0, vn = 0; char e[1024] = {0};
+        if (xlate_lower_mesh2(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
+                              mode, cap, &oo, &on, &ko, &kn, &vo, &vn, lay, e, sizeof e) != 0 || !ko || !vo || (mode == 1 && !oo)) {
+            if (oo) xlate_free(oo, on); if (ko) xlate_free(ko, kn); if (vo) xlate_free(vo, vn);
+            *why = [NSString stringWithFormat:@"\"%@\"%@ did not lower (mode %u): %s", mf->_fname, of ? [NSString stringWithFormat:@" behind \"%@\"", of->_fname] : @"", mode, e[0] ? e : "no reason given"];
+            return nil;
+        }
+        oll = nvmtl_mesh_text(oo, on); kll = nvmtl_mesh_text(ko, kn); vll = nvmtl_mesh_text(vo, vn);
+    }
     if (!kll || !vll || (mode == 1 && !oll)) { *why = @"lowered AIR is not UTF-8"; return nil; }
     if (getenv("NVMTL_MESH_DUMP")) {
         NSString *dir = @(getenv("NVMTL_MESH_DUMP"));
@@ -3597,24 +3629,18 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     }
     NSString *w = nil; NSError *pe = nil;
     if (mode == 1) {
-        NSData *ospv = nvmtl_mesh_translate_fc(oll, @"kernel", of->_fc, &w);
-        if (!ospv) { *why = [NSString stringWithFormat:@"object \"%@\" lowered kernel did not translate: %@", of->_fname, w]; return nil; }
-        NVMTLFunction *okf = [NVMTLFunction new];
-        okf->_spirv = ospv; okf->_fname = of->_fname; okf->_stage = @"kernel"; okf->_air = oll; okf->_lib = of->_lib; okf->_spirvOnly = YES;
+        NVMTLFunction *okf = nvmtl_mesh_stage_function(oll, @"kernel", of->_fname, of->_fc, of->_lib, &w);
+        if (!okf) { *why = [NSString stringWithFormat:@"object \"%@\" lowered kernel did not translate: %@", of->_fname, w]; return nil; }
         NVMTLComputePipelineState *op = (NVMTLComputePipelineState *)[self newComputePipelineStateWithFunction:okf error:&pe];
         if (!op) { *why = [NSString stringWithFormat:@"object \"%@\": no compute pipeline (%@)", of->_fname, pe.localizedDescription ?: @"?"]; return nil; }
         *oout = op;
     }
-    NSData *kspv = nvmtl_mesh_translate_fc(kll, @"kernel", mf->_fc, &w);
-    if (!kspv) { *why = [NSString stringWithFormat:@"\"%@\" lowered kernel (mode %u) did not translate: %@", mf->_fname, mode, w]; return nil; }
-    NSData *vspv = nvmtl_mesh_translate(vll, @"vertex", &w);
-    if (!vspv) { *why = [NSString stringWithFormat:@"\"%@\" generated vertex (mode %u) did not translate: %@", mf->_fname, mode, w]; return nil; }
-    NVMTLFunction *kf = [NVMTLFunction new];
-    kf->_spirv = kspv; kf->_fname = mf->_fname; kf->_stage = @"kernel"; kf->_air = kll; kf->_lib = mf->_lib; kf->_spirvOnly = YES;
+    NVMTLFunction *kf = nvmtl_mesh_stage_function(kll, @"kernel", mf->_fname, mf->_fc, mf->_lib, &w);
+    if (!kf) { *why = [NSString stringWithFormat:@"\"%@\" lowered kernel (mode %u) did not translate: %@", mf->_fname, mode, w]; return nil; }
     NVMTLComputePipelineState *kp = (NVMTLComputePipelineState *)[self newComputePipelineStateWithFunction:kf error:&pe];
     if (!kp) { *why = [NSString stringWithFormat:@"\"%@\" lowered kernel: no compute pipeline (%@)", mf->_fname, pe.localizedDescription ?: @"?"]; return nil; }
-    NVMTLFunction *vf = [NVMTLFunction new];
-    vf->_spirv = vspv; vf->_fname = @"m2v_mesh_vs"; vf->_stage = @"vertex"; vf->_air = vll; vf->_lib = mf->_lib;
+    NVMTLFunction *vf = nvmtl_mesh_stage_function(vll, @"vertex", @"m2v_mesh_vs", nil, mf->_lib, &w);
+    if (!vf) { *why = [NSString stringWithFormat:@"\"%@\" generated vertex (mode %u) did not translate: %@", mf->_fname, mode, w]; return nil; }
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     if (md.label) d.label = md.label;
     d.vertexFunction = vf; d.fragmentFunction = ffn;
@@ -3633,9 +3659,9 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     NVMTLRenderPipelineState *ps = (NVMTLRenderPipelineState *)[self newRenderPipelineStateWithDescriptor:d error:&pe];
     if (!ps) { *why = [NSString stringWithFormat:@"\"%@\" + \"%@\": no render pipeline (%@)", mf->_fname, [ffn name], pe.localizedDescription ?: @"?"]; return nil; }
     *kout = kp;
-    nvlog("mesh pipeline: \"%s\" mode %u -> %s%lu B kernel + %lu B vertex SPIR-V, block %u B (NV %u NP %u k %u) tr %u rs %u cap %u",
-          mf->_fname.UTF8String, mode, of ? "object + " : "", (unsigned long)kspv.length, (unsigned long)vspv.length,
-          lay[6], lay[0], lay[1], lay[2], lay[7], lay[8], cap);
+    nvlog("mesh pipeline: \"%s\" mode %u -> %skernel + vertex lowered by %s (kernel %s, vertex %s), block %u B (NV %u NP %u k %u) tr %u rs %u cap %u",
+          mf->_fname.UTF8String, mode, of ? "object + " : "", own ? "the plugin" : "the translator", kp->_road == 1 ? "on the road" : "SPIR-V",
+          ps->_road == 1 ? "on the road" : "SPIR-V", lay[6], lay[0], lay[1], lay[2], lay[7], lay[8], cap);
     return ps;
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)md options:(MTLPipelineOption)o
@@ -3656,8 +3682,6 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     { NSString *tw = nvmtl_tg_mismatch(mf, md.maxTotalThreadsPerMeshThreadgroup, "mesh pipeline");
       if (!tw && of) tw = nvmtl_tg_mismatch(of, md.maxTotalThreadsPerObjectThreadgroup, "object pipeline");
       if (tw) return nvmtl_fail(err, tw); }
-    if (!nvmtl_xlate_ready() || !xlate_lower_mesh2)
-        return nvmtl_mesh_fail(err, @"REFUSED - this translator has no nvmtl_lower_mesh2 (rebuild nvmtl_translate-merge with patch_xl_mesh2.py)");
     uint32_t cap = of ? (uint32_t)(md.maxTotalThreadgroupsPerMeshGrid ?: 1024) : 0;
     NVMTLMeshInfo *mi = [NVMTLMeshInfo new]; mi->_name = mf->_fname; mi->_cap = cap;
     NSString *why = nil; NVMTLComputePipelineState *kp = nil, *op = nil;

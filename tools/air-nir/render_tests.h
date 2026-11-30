@@ -46,6 +46,7 @@ struct rrun {
    id<MTLRenderPipelineState> tile_ps;            /* a tile pipeline dispatched over 16x16 tiles after the draws (r_tile) */
    float tile_g;                                  /* ... its setTileBytes at index 0 */
    float tcp[9 * 8];                              /* r_tess_tri's control points */
+   id<MTLBuffer> mind;                            /* round 20: an indirect mesh draw's threadgroup counts */
    char why[256];
 };
 
@@ -59,6 +60,12 @@ struct rtess {
    bool fractional;                  /* fractional spacing: segments of two lengths, placed symmetrically */
    int front;                        /* what [[front_facing]] reads over the patches: 1 true, -1 false */
 };
+
+/* round 20: a mesh pipeline (MTLMeshRenderPipelineDescriptor): the rtest's vfn is its mesh function, obj its object
+ * function (NULL: none); drawn with drawMeshThreadgroups of `groups` threadgroups of tg threads (with an object stage the
+ * object threadgroups), or with drawMeshThreadgroupsWithIndirectBuffer (indirect); the vertex buffers are bound to the
+ * object and the mesh stage both. With the road on, the driver's log must name neither function on the SPIR-V road. */
+struct rmesh { const char *obj; unsigned groups, tg; bool indirect; };
 
 struct rtest {
    const char *name, *air, *vfn, *ffn;
@@ -88,6 +95,7 @@ struct rtest {
    bool needs_cbuf;                  /* round 13: variant_log only with the GL uniform-buffer promotion on (NVMTL_UNIFORM_CBUF
                                       * not 0) */
    const MTLSamplePosition *spos;    /* round 19: the pass's programmable sample positions (samples of them) */
+   const struct rmesh *mesh;         /* round 20: a mesh pipeline: vfn the mesh function (plugin_run.m) */
    unsigned views;                   /* round 19: vertex amplification into this many views (maxVertexAmplificationCount,
                                       * setVertexAmplificationCount:viewMappings: view i to layer i) of 2D array targets
                                       * of as many layers, each read back after the one before (back[i]) */
@@ -3134,6 +3142,28 @@ static const struct rtess tq_feven = { 2, 4, 1, MTLTessellationPartitionModeFrac
 static const struct rtess tq_ccw = { 2, 4, 1, MTLTessellationPartitionModeInteger, MTLWindingCounterClockwise, 4.0f, 4, false, -1 };
 static const struct rtess tt_kern = { 3, 3, 2, MTLTessellationPartitionModeInteger, MTLWindingClockwise, 0.0f, 0, false, 1 };
 
+/* r_mesh (round 20): two quads, the target's left and right halves, red and blue, from a mesh pipeline */
+static void
+rmesh_setup(struct rrun *r)
+{
+   const float quads[2][4] = { { -1.0f, -1.0f, 0.0f, 1.0f }, { 0.0f, -1.0f, 1.0f, 1.0f } };
+   const uint16_t colors[2][4] = { { 0x3c00, 0, 0, 0x3c00 }, { 0, 0, 0x3c00, 0x3c00 } };   /* half4 (1,0,0,1), (0,0,1,1) */
+   r->vbuf[0] = rbuf(quads, sizeof quads);
+   r->vbuf[1] = rbuf(colors, sizeof colors);
+}
+static bool
+rmesh_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const float want[4] = { px < RW / 2 ? 1.0f : 0.0f, 0.0f, px < RW / 2 ? 0.0f : 1.0f, 1.0f };
+         if (!rwant(r, 0, px, py, want, 4, 0.0f))
+            return false;
+      }
+   return true;
+}
+static const struct rmesh rmesh_direct = { NULL, 2, 4, false }, rmesh_ind = { NULL, 2, 4, true }, rmesh_obj = { "mq_obj", 1, 4, false };
+
 static const struct rtest rtests[] = {
    { "r_stage_in", "r_stage_in", "rs_vs", "rs_fs", { F32, F32, F32, F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      rs_vdesc, rs_setup, rs_check, "1e-4" },
@@ -3172,6 +3202,12 @@ static const struct rtest rtests[] = {
      .needs_cbuf = true },
    { "r_vpidx", "r_vpidx", "rvp_vs", "rvp_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      NULL, setup_quad, rvp_check, "1e-6; a fragment's [[viewport_array_index]] (one viewport: 0) (round 13)", .road = true },
+   { "r_mesh", "r_mesh", "mq_mesh", "mq_frag", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 0, 1, 0, NULL,
+     NULL, rmesh_setup, rmesh_check, "exact; a mesh pipeline drawn with drawMeshThreadgroups (round 20)", .road = true, .mesh = &rmesh_direct },
+   { "r_mesh_ind", "r_mesh", "mq_mesh", "mq_frag", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 0, 1, 0, NULL,
+     NULL, rmesh_setup, rmesh_check, "exact; the same drawn with drawMeshThreadgroupsWithIndirectBuffer (round 20)", .road = true, .mesh = &rmesh_ind },
+   { "r_mesh_obj", "r_mesh", "mq_mesho", "mq_frag", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 0, 1, 0, NULL,
+     NULL, rmesh_setup, rmesh_check, "exact; an object stage's payload and mesh grid (round 20)", .road = true, .mesh = &rmesh_obj },
    { "r_amp", "r_amp", "ramp_vs", "ramp_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      NULL, setup_quad, ramp_check, "1e-6; [[amplification_id]] and [[amplification_count]] of a pipeline not amplified: 0 and 1, as the translator reads them (round 13)",
      .road = true },

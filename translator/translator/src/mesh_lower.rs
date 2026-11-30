@@ -1075,7 +1075,7 @@ pub fn lower_mesh_linked(
         v.push('\n');
     }
     Ok(LoweredMesh {
-        kernel_ll: kernel,
+        kernel_ll: name_numbered_values(&kernel, entry),
         vertex_ll: v,
         layout,
         tr,
@@ -1448,7 +1448,69 @@ pub fn lower_object(
         let at = kernel.find("\n!").map(|i| i + 1).unwrap_or(kernel.len());
         kernel.insert_str(at, atomic_max_decl(opaque));
     }
-    Ok(kernel)
+    Ok(name_numbered_values(&kernel, entry))
+}
+
+/// Round 20: LLVM numbers a function's unnamed values in order, and the lowering defines some of the entry's numbered
+/// values anew after higher ones (a grid builtin narrowed from the <3 x i32> that replaced it, the payload's pointer):
+/// LLVM refuses such text ("instruction expected to be numbered"), and the AIR-to-NIR frontend parses the lowered
+/// kernel with LLVM. Every numbered value and block of the entry becomes a named one: %N is %m2v.vN, the label N: is
+/// m2v.vN:. A numbered value is a '%' and digits, outside a quoted string, not after a name byte.
+fn name_numbered_values(text: &str, entry: &str) -> String {
+    let head = format!("@{entry}(");
+    let mut out = String::with_capacity(text.len() + 4096);
+    let mut inside = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if !inside && t.starts_with("define ") && t.contains(&head) {
+            inside = !t.ends_with('}');
+            out.push_str(&rename_numbered(line));
+            out.push('\n');
+            continue;
+        }
+        if inside {
+            out.push_str(&rename_numbered(line));
+            if t == "}" {
+                inside = false;
+            }
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn rename_numbered(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len() + 32);
+    let lead = line.len() - line.trim_start().len();
+    let digits = b[lead..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let mut i = 0;
+    if digits > 0 && b.get(lead + digits) == Some(&b':') {
+        out.push_str(&line[..lead]);
+        out.push_str("m2v.v");
+        i = lead;
+    }
+    let mut quoted = false;
+    let mut from = i;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' {
+            quoted = !quoted;
+        } else if !quoted
+            && c == b'%'
+            && b.get(i + 1).is_some_and(u8::is_ascii_digit)
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'_' | b'.' | b'$' | b'-' | b'%')))
+        {
+            out.push_str(&line[from..i]);
+            out.push_str("%m2v.v");
+            from = i + 1;
+        }
+        i += 1;
+    }
+    out.push_str(&line[from..]);
+    out
 }
 
 #[cfg(test)]
@@ -1474,7 +1536,7 @@ mod mesh_lower_tests {
         );
         assert!(m
             .kernel_ll
-            .contains("%m2v.mesh = getelementptr inbounds i8, i8 addrspace(1)* %0, i32 %m2v.boff"));
+            .contains("%m2v.mesh = getelementptr inbounds i8, i8 addrspace(1)* %m2v.v0, i32 %m2v.boff"));
         assert!(
             m.kernel_ll.contains("air.threadgroups_per_grid")
                 && m.kernel_ll.contains("i32 30, i32 1, !\"air.read_write\"")
@@ -1708,11 +1770,11 @@ mod mesh_lower_tests {
             "the entry must no longer list the uint gid node: {node}"
         );
         assert!(
-            k.contains("i32 noundef %3, <3 x i32> noundef %m2v.tgp, <3 x i32> noundef %m2v.ntg)"),
+            k.contains("i32 noundef %m2v.v3, <3 x i32> noundef %m2v.tgp, <3 x i32> noundef %m2v.ntg)"),
             "{}",
             k.lines().find(|l| l.contains("@m_cols(")).unwrap()
         );
-        assert!(k.contains("  %4 = extractelement <3 x i32> %m2v.tgp, i32 0\n"));
+        assert!(k.contains("  %m2v.v4 = extractelement <3 x i32> %m2v.tgp, i32 0\n"));
         assert!(
             k.contains("i32, <3 x i32>, <3 x i32>)* @m_cols,"),
             "function type"
@@ -1728,7 +1790,7 @@ mod mesh_lower_tests {
         let m = lower_mesh(M42, "m_2d").expect("lowers");
         assert!(
             m.kernel_ll.contains(
-                "i32 noundef %2, <3 x i32> noundef %m2v.tgp, <3 x i32> noundef %m2v.ntg)"
+                "i32 noundef %m2v.v2, <3 x i32> noundef %m2v.tgp, <3 x i32> noundef %m2v.ntg)"
             ),
             "{}",
             m.kernel_ll
@@ -1737,7 +1799,7 @@ mod mesh_lower_tests {
                 .unwrap_or("")
         );
         assert!(m.kernel_ll.contains(
-            "  %3 = shufflevector <3 x i32> %m2v.tgp, <3 x i32> undef, <2 x i32> <i32 0, i32 1>\n"
+            "  %m2v.v3 = shufflevector <3 x i32> %m2v.tgp, <3 x i32> undef, <2 x i32> <i32 0, i32 1>\n"
         ));
     }
 
@@ -1826,7 +1888,7 @@ mod mesh_lower_tests {
             "PK = mesh<.., 8, 4, triangle>: 4 primitives x 3 corners"
         );
         assert!(
-            o.contains("%m2v.gn1.a = getelementptr inbounds i8, i8 addrspace(1)* %1, i32 16\n"),
+            o.contains("%m2v.gn1.a = getelementptr inbounds i8, i8 addrspace(1)* %m2v.v1, i32 16\n"),
             "draw.vertexCount lives at 16"
         );
         assert!(o.contains("declare i32 @air.atomic.global.max.u.i32("));
@@ -1836,7 +1898,7 @@ mod mesh_lower_tests {
         );
         assert!(o.contains("%struct.Payload addrspace(1)* nocapture noundef writeonly align 4 dereferenceable(16) %m2v.plraw"), "{}", o.lines().find(|l| l.contains("@o_quads(")).unwrap());
         assert!(o.contains(
-            "  %0 = bitcast i8 addrspace(1)* %m2v.pla to %struct.Payload addrspace(1)*\n"
+            "  %m2v.v0 = bitcast i8 addrspace(1)* %m2v.pla to %struct.Payload addrspace(1)*\n"
         ));
     }
 
@@ -1855,7 +1917,7 @@ mod mesh_lower_tests {
         );
         assert!(
             k.contains(
-                "  %1 = bitcast i8 addrspace(1)* %m2v.pla to %struct.Payload addrspace(1)*\n"
+                "  %m2v.v1 = bitcast i8 addrspace(1)* %m2v.pla to %struct.Payload addrspace(1)*\n"
             ),
             "payload = record + 16: {}",
             k.lines()
@@ -1865,7 +1927,7 @@ mod mesh_lower_tests {
         );
         assert!(k.contains("i32 29, i32 1, !\"air.read\""));
         assert!(
-            k.contains("  %4 = extractelement <3 x i32> %m2v.ltgp, i32 0\n"),
+            k.contains("  %m2v.v4 = extractelement <3 x i32> %m2v.ltgp, i32 0\n"),
             "{}",
             &k[..3000.min(k.len())]
         );
@@ -1890,7 +1952,7 @@ mod mesh_lower_tests {
         let m = lower_mesh_linked(M42, "m_cols", Link::Indirect, 16, 4096).expect("lowers");
         let k = &m.kernel_ll;
         assert!(k.contains(&format!(
-            "%m2v.g.a = getelementptr inbounds i8, i8 addrspace(1)* %0, i32 {}",
+            "%m2v.g.a = getelementptr inbounds i8, i8 addrspace(1)* %m2v.v0, i32 {}",
             m.tr
         )));
         assert!(
@@ -1967,12 +2029,12 @@ mod mesh_lower_tests {
     fn an_unlabelled_entry_keeps_its_implicit_number_so_a_phi_can_still_name_it() {
         let m = lower_mesh(M42, "m_cols").unwrap();
         assert!(
-            m.kernel_ll.contains(" {\n5:\n"),
+            m.kernel_ll.contains(" {\nm2v.v5:\n"),
             "mesh kernel entry label not pinned"
         );
         let (_, o) = obj_pair();
         assert!(
-            o.contains(" {\n4:\n"),
+            o.contains(" {\nm2v.v4:\n"),
             "object kernel entry label not pinned"
         );
         assert_eq!(
@@ -1986,6 +2048,34 @@ mod mesh_lower_tests {
     }
 
     #[test]
+    fn the_lowered_entry_names_its_numbered_values_so_llvm_parses_it() {
+        // round 20: the narrowed grid builtin and the payload pointer were numbered values defined after higher ones
+        // ("instruction expected to be numbered"): the AIR-to-NIR frontend's LLVM refused every lowered kernel
+        for k in [
+            lower_mesh(M42, "m_cols").unwrap().kernel_ll,
+            lower_mesh_linked(M42, "m_cols", Link::Indirect, 16, 4096).unwrap().kernel_ll,
+            obj_pair().1,
+        ] {
+            let mut inside = false;
+            for line in k.lines() {
+                let t = line.trim_start();
+                if t.starts_with("define ") && (t.contains("@m_cols(") || t.contains("@o_quads(")) {
+                    inside = true;
+                }
+                if inside {
+                    let numbered = line
+                        .match_indices('%')
+                        .any(|(i, _)| line.as_bytes().get(i + 1).is_some_and(u8::is_ascii_digit));
+                    assert!(!numbered, "a numbered value is left in the lowered entry: {line}");
+                    if t == "}" {
+                        inside = false;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_prologue_lands_after_a_labelled_entry_block_never_above_it() {
         let def = M42
             .lines()
@@ -1995,7 +2085,7 @@ mod mesh_lower_tests {
         let m = lower_mesh(&labelled, "m_cols").unwrap();
         assert!(
             m.kernel_ll
-                .contains("%m2v.ntg) local_unnamed_addr #0 {\nentry:\n  %4 = extractelement"),
+                .contains("%m2v.ntg) local_unnamed_addr #0 {\nentry:\n  %m2v.v4 = extractelement"),
             "{}",
             &m.kernel_ll[..1200.min(m.kernel_ll.len())]
         );
@@ -2003,7 +2093,7 @@ mod mesh_lower_tests {
         assert!(
             plain
                 .kernel_ll
-                .contains("%m2v.ntg) local_unnamed_addr #0 {\n5:\n  %4 = extractelement"),
+                .contains("%m2v.ntg) local_unnamed_addr #0 {\nm2v.v5:\n  %m2v.v4 = extractelement"),
             "an unlabelled entry keeps the prologue first, under its pinned number"
         );
     }

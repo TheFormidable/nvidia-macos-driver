@@ -5,7 +5,7 @@
 # looked up only when the plugin opened NVK directly, all five or none; newComputePipelineState asks the road first and
 # makes the SPIR-V pipeline exactly as before whenever the road gave none, with the reason; the cache key carries the
 # AIR, the entry, the constants, the threadgroup size and lengths, the flags and the identity of NVK and LLVM; a variant
-# of a kernel on the road is a copy of its NIR; the kernels whose AIR is the translator's rewrite stay on SPIR-V; the
+# of a kernel on the road is a copy of its NIR; a stage-in kernel, whose AIR is the translator's rewrite, stays on SPIR-V; the
 # frontend's text-IR parse changes nothing between setjmp and longjmp (it once freed its buffer twice on a refusal); a
 # render pipeline asks the road first and takes the SPIR-V road unchanged otherwise, never with a stage the SPIR-V road
 # rewrites, its stages translated with the device's robustness, ALIGN4 and their linked varyings, both roads linking
@@ -108,10 +108,18 @@ def variants(s):
     return clone and one and early and 'nvmtl_air_nir_release(p);' in destroy and 'nvmtl_air_nir_release(pipeline);' in failed
 
 def rewrites_stay(s):
-    dv, ll = strip_comments(s["plugin/NVMTLDevice.m"]), strip_comments(s["plugin/NVMTLLibraryLoad.m"])
+    ll = strip_comments(s["plugin/NVMTLLibraryLoad.m"])
     an = strip_comments(s["plugin/NVMTLAirNir.m"])
-    return (dv.count('_spirvOnly = YES;') == 2 and 'sf->_spirvOnly = YES;' in ll and
-            'if (f->_spirvOnly) {' in body(an, 'BOOL nvmtl_air_nir_wanted('))
+    return 'sf->_spirvOnly = YES;' in ll and 'if (f->_spirvOnly) {' in body(an, 'BOOL nvmtl_air_nir_wanted(')
+
+# round 20: a mesh pipeline's lowered stages (the object and mesh kernels, the generated vertex function) are made as
+# newFunctionWithName: makes a function, so they may take the road, their SPIR-V on demand (nvmtl_function_spirv)
+def mesh_road(s):
+    dv = strip_comments(s["plugin/NVMTLDevice.m"])
+    f = body(dv, 'static NVMTLFunction *nvmtl_mesh_stage_function(')
+    v = body(dv, '- (NVMTLRenderPipelineState *)nvmtlMeshVariant:')
+    return ('f->_spirvOnly = NO; f->_meshText = YES;' in f and 'nvmtl_air_nir_lazy(f)' in f and '_spirvOnly = YES' not in v and
+            v.count('nvmtl_mesh_stage_function(') == 3)
 
 # round 11: a tile function's rewrite is a compute kernel's AIR, which may take the road; the attachments of the
 # dispatch dispatchThreadsPerTile makes get storage twins whatever their usage (Metal asks only for render-target usage)
@@ -382,8 +390,10 @@ CHECKS = [
      ("plugin/NVMTLAirNir.m", '@"threadgroup": tgLen ?: @{},', '')),
     ("a threadgroup-size variant on the road is a copy of its NIR, and destroy frees the NIR", variants,
      ("plugin/nvmtl_vk.c", 'if (ni.nir) pnvk_air_nir_free(ni.nir);', '')),
-    ("kernels whose AIR is the translator's rewrite (mesh, object, stage-in) stay on SPIR-V", rewrites_stay,
+    ("a stage-in kernel (its AIR the translator's rewrite) stays on SPIR-V", rewrites_stay,
      ("plugin/NVMTLLibraryLoad.m", '    sf->_spirvOnly = YES;', '')),
+    ("a mesh pipeline's lowered stages may take the road", mesh_road,
+     ("plugin/NVMTLDevice.m", 'f->_spirvOnly = NO; f->_meshText = YES;', 'f->_spirvOnly = YES; f->_meshText = YES;')),
     ("a tile function's rewrite (a compute kernel's AIR) may take the road", tile_road,
      ("plugin/NVMTLDevice.m", 'v->_stage = @"kernel"; v->_spirvOnly = NO;', 'v->_stage = @"kernel"; v->_spirvOnly = YES;')),
     ("a tile dispatch's colour attachments get storage twins whatever their usage", tile_twins,
@@ -518,6 +528,26 @@ with tempfile.TemporaryDirectory() as d:
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         arm('the plugin\'s link of a visible function table is the translator\'s byte for byte: ' +
             (r.stdout.strip().splitlines() or ['?'])[-1], r.returncode == 0)
+        if r.returncode: print(r.stdout[-1500:])
+
+# round 20: the plugin's mesh lowering against the translator's (tools/test_mesh_lower.c), with NVMTL_TEST_TRANSLATOR and
+# NVMTL_TEST_MESH_CASES ("mesh.ll<TAB>entry<TAB>mode<TAB>cap[<TAB>object.ll<TAB>object entry]" lines)
+arm("nvmtlMeshVariant lowers with nvmtl_mesh_lower_text on the road, the translator where it declines, its stages made lazily",
+    'nvmtl_mesh_lower_text(of ? of->_air.UTF8String' in src["plugin/NVMTLDevice.m"] and
+    'f->_meshText = YES;' in src["plugin/NVMTLDevice.m"] and
+    'if (nvmtl_air_nir_on() && nvmtl_air_nir_lazy(f)) return f;' in src["plugin/NVMTLDevice.m"] and
+    '} else if (f->_meshText) {' in src["plugin/NVMTLAirNir.m"])
+with tempfile.TemporaryDirectory() as d:
+    exe = pathlib.Path(d) / 'ml'
+    b = subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', str(root / 'plugin'),
+                        str(root / 'tools/test_mesh_lower.c'), '-o', str(exe)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    arm('tools/test_mesh_lower.c builds without a warning', b.returncode == 0)
+    if b.returncode: print(b.stdout[-1500:])
+    elif os.environ.get('NVMTL_TEST_TRANSLATOR') and os.environ.get('NVMTL_TEST_MESH_CASES'):
+        r = subprocess.run([str(exe), os.environ['NVMTL_TEST_TRANSLATOR'], '@' + os.environ['NVMTL_TEST_MESH_CASES']],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        arm('the plugin\'s mesh lowering is the translator\'s byte for byte: ' + (r.stdout.strip().splitlines() or ['?'])[-1],
+            r.returncode == 0)
         if r.returncode: print(r.stdout[-1500:])
 
 print('FAILED %d' % fails if fails else 'ok')

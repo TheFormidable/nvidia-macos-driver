@@ -1154,6 +1154,25 @@ rencode(id<MTLCommandBuffer> cb, const struct rtest *t, struct rrun *r, id<MTLRe
          [re setFragmentSamplerState:r->fsamp[i] atIndex:i];
    if (t->tess)
       [re setTessellationFactorBuffer:r->tfac offset:0 instanceStride:0];
+   if (t->mesh) {
+      /* round 20: the vertex buffers to the object and mesh stages; the draw */
+      for (unsigned i = 0; i < RMAXBUF; i++)
+         if (r->vbuf[i]) {
+            if (t->mesh->obj) [re setObjectBuffer:r->vbuf[i] offset:0 atIndex:i];
+            [re setMeshBuffer:r->vbuf[i] offset:0 atIndex:i];
+         }
+      const MTLSize tg = MTLSizeMake(t->mesh->tg, 1, 1);
+      for (unsigned k = 0; k < n; k++) {
+         if (t->mesh->indirect) {
+            const uint32_t g[3] = { t->mesh->groups, 1, 1 };
+            if (!r->mind) r->mind = rbuf(g, sizeof g);
+            [re drawMeshThreadgroupsWithIndirectBuffer:r->mind indirectBufferOffset:0 threadsPerObjectThreadgroup:tg threadsPerMeshThreadgroup:tg];
+         } else
+            [re drawMeshThreadgroups:MTLSizeMake(t->mesh->groups, 1, 1) threadsPerObjectThreadgroup:tg threadsPerMeshThreadgroup:tg];
+      }
+      [re endEncoding];
+      return;
+   }
    for (unsigned k = 0; k < n; k++) {
       if (t->tess)
          [re drawPatches:t->tess->cps patchStart:0 patchCount:t->tess->patches patchIndexBuffer:nil patchIndexBufferOffset:0
@@ -1280,7 +1299,27 @@ run_render_test(const struct rtest *t)
       d.vertexDescriptor = vd;
    }
    t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-   id<MTLRenderPipelineState> ps = vf && (ff || !t->ffn) ? [dev newRenderPipelineStateWithDescriptor:d error:&e] : nil;
+   id<MTLRenderPipelineState> ps = nil;
+   if (t->mesh) {
+      /* round 20: a mesh pipeline: vf is the mesh function, the object function from the same library */
+      id<MTLFunction> of = t->mesh->obj ? [lib newFunctionWithName:@(t->mesh->obj)] : nil;
+      MTLMeshRenderPipelineDescriptor *md = [MTLMeshRenderPipelineDescriptor new];
+      md.objectFunction = of;
+      md.meshFunction = vf;
+      md.fragmentFunction = ff;
+      for (unsigned i = 0; i < RMAXCOL; i++)
+         md.colorAttachments[i].pixelFormat = t->col[i];
+      md.maxTotalThreadsPerMeshThreadgroup = t->mesh->tg;
+      if (of) {
+         md.maxTotalThreadsPerObjectThreadgroup = t->mesh->tg;
+         md.payloadMemoryLength = 64;
+         md.maxTotalThreadgroupsPerMeshGrid = 16;
+      }
+      if (vf && ff && (of || !t->mesh->obj))
+         ps = [dev newRenderPipelineStateWithMeshDescriptor:md options:MTLPipelineOptionNone reflection:NULL error:&e];
+      [md release]; [of release];
+   } else
+      ps = vf && (ff || !t->ffn) ? [dev newRenderPipelineStateWithDescriptor:d error:&e] : nil;
    const double ps_ms = ms_since(t0);
    [d release];
    const int road = ps && rroad_ivar ? *((const uint8_t *)(__bridge void *)ps + ivar_getOffset(rroad_ivar)) : ps ? 0 : -1;
@@ -1405,6 +1444,39 @@ run_render_test(const struct rtest *t)
       if (!ok)
          snprintf(why, sizeof why, "%s", r.why);
    }
+   /* round 20: a mesh pipeline's lowered kernels (its mesh and object functions) must have taken the road too: the
+    * driver's log names any kernel made on the SPIR-V road */
+   if (ok && t->mesh && t->road && !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0"))) {
+      char lp[2048], line[4096], k1[256], k2[256];
+      snprintf(lp, sizeof lp, "%s/driver.log", out_dir);
+      snprintf(k1, sizeof k1, "SPIR-V road in plugin_run: kernel %s:", t->vfn);
+      snprintf(k2, sizeof k2, "SPIR-V road in plugin_run: kernel %s:", t->mesh->obj ? t->mesh->obj : "-");
+      /* and the plugin lowered it (nvmtl_mesh_lower.h), every stage on the road: each "mesh pipeline: "<fn>" mode" line
+       * says so */
+      char km[256], want[256];
+      snprintf(km, sizeof km, "mesh pipeline: \"%s\" mode ", t->vfn);
+      snprintf(want, sizeof want, "lowered by the plugin (kernel on the road, vertex on the road)");
+      unsigned seen = 0;
+      FILE *lf = fopen(lp, "r");
+      while (lf && ok && fgets(line, sizeof line, lf)) {
+         if (strstr(line, k1) || strstr(line, k2)) {
+            ok = false;
+            snprintf(why, sizeof why, "the driver's log has \"%.200s\" (a lowered kernel took the SPIR-V road)", strstr(line, "SPIR-V road"));
+         } else if (strstr(line, km)) {
+            seen++;
+            if (!strstr(line, want)) {
+               ok = false;
+               snprintf(why, sizeof why, "the driver's log has \"%.300s\", not %s", strstr(line, km), want);
+            }
+         }
+      }
+      if (ok && !seen) {
+         ok = false;
+         snprintf(why, sizeof why, "the driver's log has no \"%s\" line", km);
+      }
+      if (lf)
+         fclose(lf);
+   }
    /* round 13: a pipeline the draw made (a pixel-sampler variant) must have taken the road, as the driver's log says */
    if (ok && t->variant_log && !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0")) &&
        !(t->needs_cbuf && getenv("NVMTL_UNIFORM_CBUF") && !strcmp(getenv("NVMTL_UNIFORM_CBUF"), "0"))) {
@@ -1499,6 +1571,7 @@ run_render_test(const struct rtest *t)
       [r.fbuf[i] release];
    }
    [r.tfac release];
+   [r.mind release];
    [r.tfac_in release];
    [r.tfac_cps release];
    [r.pre_cps release];

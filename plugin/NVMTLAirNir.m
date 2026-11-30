@@ -928,7 +928,7 @@ BOOL nvmtl_air_nir_wanted(NVMTLFunction *f, BOOL replaced, NSString **why)
 {
     if (g_air_nir_force_spirv || !f || !nvmtl_air_nir_on()) return NO;
     if (!f->_air.length) { *why = @"the function has no AIR"; return NO; }
-    if (f->_spirvOnly) { *why = @"its AIR is the translator's rewrite (a mesh, object or stage-in kernel)"; return NO; }
+    if (f->_spirvOnly) { *why = @"its AIR is the translator's rewrite (a stage-in kernel)"; return NO; }
     if (replaced || getenv("NVMTL_BDA_PROBE_FILE")) { *why = @"a replacement module is configured for it (NVMTL_BDA_PROBE_FILE)"; return NO; }
     NSData *sp = g_app_profile ? nvmtl_function_spirv(f, "the application profile reads it") : nil;
     if (g_app_profile && sp.length) {
@@ -1698,6 +1698,9 @@ NSData *nvmtl_function_spirv(NVMTLFunction *f, const char *why)
         NSData *spv = nil; NSString *e = nil;
         if (f->_tileText) {              // round 19: a tile function's rewrite, as its tile pipeline translated it before
             spv = nvmtl_tile_kernel_spirv(f->_air, f->_fc, &e);
+        } else if (f->_meshText) {       // round 20: a mesh pipeline's lowered stage, as nvmtlMeshVariant translated it before
+            spv = [f->_stage isEqualToString:@"vertex"] ? nvmtl_mesh_translate(f->_air, @"vertex", &e)
+                                                        : nvmtl_mesh_translate_fc(f->_air, @"kernel", f->_fc, &e);
         } else if (f->_stageInWords.length) {   // round 13: a stage-in kernel's SPIR-V reads its layout
             NSError *se = nil;
             spv = nvmtl_stage_in_spirv(f, f->_stageInWords, &se);
