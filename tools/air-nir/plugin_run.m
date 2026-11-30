@@ -141,6 +141,8 @@ mtl_format(VkFormat f)
    case VK_FORMAT_R8G8B8A8_SRGB: return MTLPixelFormatRGBA8Unorm_sRGB;   /* round 14 */
    case VK_FORMAT_R8_UNORM: return MTLPixelFormatR8Unorm;
    case VK_FORMAT_R16G16B16A16_SFLOAT: return MTLPixelFormatRGBA16Float;
+   case VK_FORMAT_R32G32B32A32_SFLOAT: return MTLPixelFormatRGBA32Float;   /* round 20 */
+   case VK_FORMAT_R16G16B16A16_UINT: return MTLPixelFormatRGBA16Uint;   /* round 20 */
    case VK_FORMAT_R32_SFLOAT: return MTLPixelFormatR32Float;
    case VK_FORMAT_R32_UINT: return MTLPixelFormatR32Uint;
    case VK_FORMAT_D32_SFLOAT: return MTLPixelFormatDepth32Float;

@@ -6239,6 +6239,108 @@ declare void @air.write_imageblock_slice_to_texture_2d.i16.v4i16(ptr addrspace(1
 }
 
 #[test]
+fn native_kernel_imageblock_whole_slice_without_threads_per_threadgroup_copies_the_threadgroup_block() {
+    // Metal writes the whole imageblock (setImageblockWidth:height:, the threadgroup's extent here) from the one
+    // invocation that calls the write. Without a [[threads_per_threadgroup]] argument the extent was the default
+    // local size's 64x1, a strip of 64 cells written into one texture row; it is the local size's specialization
+    // constants, cell row by cell row.
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%"struct.metal::_imageblock_base" = type { ptr addrspace(4) }
+
+define void @k(%"struct.metal::_imageblock_base" %img_blk, ptr addrspace(1) %dst, <2 x i16> %tid, <2 x i16> %tgid) {
+entry:
+  %ptr = tail call ptr addrspace(4) @air.imageblock_data(<2 x i16> %tid, i32 0, i16 0)
+  store <4 x half> zeroinitializer, ptr addrspace(4) %ptr, align 8
+  tail call void @air.wg.barrier(i32 8, i32 1)
+  %x = extractelement <2 x i16> %tid, i64 0
+  %y = extractelement <2 x i16> %tid, i64 1
+  %xy = or i16 %x, %y
+  %first = icmp eq i16 %xy, 0
+  br i1 %first, label %write, label %done
+
+write:
+  %origin = tail call ptr addrspace(4) @air.imageblock_data(<2 x i16> zeroinitializer, i32 0, i16 0)
+  %at = shl <2 x i16> %tgid, splat (i16 3)
+  tail call void @air.write_imageblock_slice_to_texture_2d.i16.v4f16(ptr addrspace(1) %dst, ptr addrspace(4) %origin, i1 false, <2 x i16> zeroinitializer, <2 x i16> undef, <2 x i16> %at, i16 0, i1 false, i32 2)
+  br label %done
+
+done:
+  ret void
+}
+
+declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16)
+declare void @air.wg.barrier(i32, i32)
+declare void @air.write_imageblock_slice_to_texture_2d.i16.v4f16(ptr addrspace(1), ptr addrspace(4), i1, <2 x i16>, <2 x i16>, <2 x i16>, i16, i1, i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !5, !6, !7}
+!3 = !{i32 0, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 8, !"air.struct_type_info", !4, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"imageblock<Cell, layout_explicit>", !"air.arg_name", !"ib"}
+!4 = !{i32 0, i32 8, i32 0, !"half4", !"c"}
+!5 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<half, write>", !"air.arg_name", !"dst"}
+!6 = !{i32 2, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"tid"}
+!7 = !{i32 3, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"tgid"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_kernel_imageblock_whole_no_tptg_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native_with_options(
+        ll,
+        Stage::Kernel,
+        &tmp,
+        passes::TransformOptions::default(),
+    )
+    .expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    let copy = asm
+        .split_once("OpControlBarrier")
+        .map_or(asm.as_str(), |(_, after)| after);
+    assert_eq!(copy.matches("OpLoopMerge").count(), 1, "{asm}");
+    assert_eq!(asm.matches("OpImageWrite").count(), 1, "{asm}");
+    let defining = |id: &str| {
+        asm.lines()
+            .find(|line| line.trim_start().starts_with(&format!("{id} = ")))
+            .unwrap_or_else(|| panic!("no definition of {id} in {asm}"))
+            .to_string()
+    };
+    let operands = |line: &str| {
+        line.split_whitespace()
+            .skip(4)
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let counted = copy
+        .lines()
+        .find(|line| line.contains("OpULessThan "))
+        .unwrap_or_else(|| panic!("no trip count in {asm}"))
+        .to_string();
+    let total = operands(&counted).last().expect("bound").to_string();
+    let product = defining(&total);
+    assert!(product.contains("OpIMul "), "the trip count must be width x height, not a constant: {asm}");
+    let axes = operands(&product);
+    assert_eq!(axes.len(), 2, "{asm}");
+    let specs = axes.iter().map(|axis| defining(axis)).collect::<Vec<_>>();
+    assert!(
+        specs.iter().all(|def| def.contains("OpSpecConstant ")) && axes[0] != axes[1],
+        "the block is the local size's x and y specialization constants: {specs:?} in {asm}"
+    );
+    assert!(copy.contains("OpUDiv ") && copy.contains("OpUMod "), "one cell row after another: {asm}");
+    assert!(!asm.contains("OpFunctionCall"), "{asm}");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
 fn native_kernel_imageblock_slice_write_retypes_byte_offset_half4() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
@@ -6564,10 +6666,34 @@ declare void @air.write_imageblock_slice_to_texture_2d.v4f16(ptr addrspace(1), p
             .any(|inst| second_operand_constant(inst) == Some(2)),
         "{asm}"
     );
+    // the block copied is the threadgroup's extent times the cell scale in each axis: (x * 2) * (y * 2) of the local
+    // size's specialization constants (2 and 2 by default here), not the defaults folded into 16
+    let def_of = |id: Word| {
+        module
+            .types_global_values
+            .iter()
+            .chain(body.iter().copied())
+            .find(|inst| inst.result_id == Some(id))
+    };
+    let scaled_spec = |id: Word| {
+        def_of(id).is_some_and(|inst| {
+            inst.class.opcode == Op::IMul
+                && second_operand_constant(inst) == Some(2)
+                && inst.operands.first()
+                    .and_then(id_ref_operand)
+                    .and_then(def_of)
+                    .is_some_and(|spec| spec.class.opcode == Op::SpecConstant)
+        })
+    };
     assert!(
         body.iter()
             .filter(|inst| inst.class.opcode == Op::ULessThan)
-            .any(|inst| second_operand_constant(inst) == Some(16)),
+            .filter_map(|inst| inst.operands.get(1).and_then(id_ref_operand))
+            .filter_map(def_of)
+            .any(|total| {
+                total.class.opcode == Op::IMul
+                    && total.operands.iter().all(|operand| id_ref_operand(operand).is_some_and(scaled_spec))
+            }),
         "{asm}"
     );
     if std::process::Command::new("spirv-val")
@@ -6715,11 +6841,21 @@ declare void @air.write_imageblock_slice_to_texture_2d.v4f16(ptr addrspace(1), p
             .find(|line| line.starts_with(&format!("{id} = OpConstant ")))
             .map(|line| line.split_whitespace().last().expect("literal").to_string())
     };
-    assert_eq!(
-        constant(&rhs("OpULessThan ")).as_deref(),
-        Some("6"),
-        "{asm}"
-    );
+    // the whole imageblock is the threadgroup's extent: the local size's specialization constants (3 and 2 by
+    // default here), as air.get_imageblock_width/height read it, not their defaults folded into a constant
+    let spec_default = |id: &str| {
+        asm.lines()
+            .find(|line| line.starts_with(&format!("{id} = OpSpecConstant ")))
+            .map(|line| line.split_whitespace().last().expect("literal").to_string())
+    };
+    let bound = rhs("OpULessThan ");
+    assert_eq!(constant(&bound), None, "{asm}");
+    let product = asm
+        .lines()
+        .find(|line| line.trim_start().starts_with(&format!("{bound} = OpIMul ")))
+        .unwrap_or_else(|| panic!("the trip count must be width x height: {asm}"));
+    let factors = product.split_whitespace().skip(4).map(spec_default).collect::<Vec<_>>();
+    assert_eq!(factors, vec![Some("3".to_string()), Some("2".to_string())], "{asm}");
     let guard = copy
         .lines()
         .filter(|line| line.contains("OpULessThan "))

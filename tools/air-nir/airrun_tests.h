@@ -3945,6 +3945,136 @@ tex_dms_check(struct run *r)
    return true;
 }
 
+
+/* ---- round 20: explicit imageblocks (metal/ib_slice.metal) ----------------------------------------------------------
+ * Every texel computed on the CPU from Metal's semantics: a slice write copies every cell of the slice (the whole
+ * imageblock: here the threadgroup's extent, or the size given) from the one thread that calls it; a texel outside it
+ * keeps the value the setup put there. Cells hold (x, y, threadgroup x, threadgroup y) of their own coordinate. */
+static const uint16_t ib_fill[4] = { 0xbc00, 0xc000, 0xc200, 0xc400 };   /* -1, -2, -3, -4 in half */
+
+static void
+ib_tex_setup(struct run *r, VkFormat fmt, uint32_t texel, uint32_t layers)
+{
+   tex_image(r, 0, layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, fmt, texel, 16, 16, 1, layers, 1, true);
+   if (fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
+      uint16_t *h = r->tex[0].stage.map;
+      for (unsigned k = 0; k < 16 * 16 * layers; k++)
+         memcpy(h + 4 * k, ib_fill, sizeof ib_fill);
+   } else {
+      memset(r->tex[0].stage.map, 0xa5, (size_t)16 * 16 * layers * texel);
+   }
+}
+
+static void ib_half_setup(struct run *r) { ib_tex_setup(r, VK_FORMAT_R16G16B16A16_SFLOAT, 8, 1); }
+static void ib_layer_setup(struct run *r) { ib_tex_setup(r, VK_FORMAT_R16G16B16A16_SFLOAT, 8, 2); }
+static void ib_widen_setup(struct run *r) { ib_tex_setup(r, VK_FORMAT_R32G32B32A32_SFLOAT, 16, 1); }
+static void ib_uint_setup(struct run *r) { ib_tex_setup(r, VK_FORMAT_R16G16B16A16_UINT, 8, 1); }
+
+static void
+ib_rtsize_setup(struct run *r)
+{
+   ib_half_setup(r);
+   uint16_t *sz = slot(r, 0, 16);
+   sz[0] = 5;
+   sz[1] = 6;
+}
+
+/* the 16x16 texture (layer l) against what the slice writes of each 8x8 threadgroup tile put there: the cell (dx, dy)
+ * of the tile at (gx, gy), for the texels (ox + dx, oy + dy) with dx < w, dy < h; the setup's value elsewhere */
+static bool
+ib_check_half(struct run *r, uint32_t layer, uint32_t ox, uint32_t oy, uint32_t w, uint32_t h, int only_gx)
+{
+   for (uint32_t y = 0; y < 16; y++) {
+      for (uint32_t x = 0; x < 16; x++) {
+         const uint32_t gx = x / 8, gy = y / 8, dx = x % 8 - ox, dy = y % 8 - oy;
+         const bool in = x % 8 >= ox && y % 8 >= oy && dx < w && dy < h && (only_gx < 0 || (int)gx == only_gx);
+         uint16_t want[4];
+         if (in) {
+            const float v[4] = { (float)dx, (float)dy, (float)gx, (float)gy };
+            for (unsigned c = 0; c < 4; c++)
+               want[c] = f2h(v[c]);
+         } else {
+            memcpy(want, ib_fill, sizeof want);
+         }
+         const uint16_t *got = tex_at(r, 0, 0, x, y, layer);
+         if (memcmp(got, want, sizeof want))
+            return FAILF(r, "layer %u texel (%u,%u) = %04x %04x %04x %04x, expected %04x %04x %04x %04x", layer, x, y,
+                         got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3]);
+      }
+   }
+   return true;
+}
+
+static bool ib_whole_check(struct run *r) { return ib_check_half(r, 0, 0, 0, 8, 8, -1); }
+static bool ib_region_check(struct run *r) { return ib_check_half(r, 0, 1, 2, 4, 3, -1); }
+static bool ib_rtsize_check(struct run *r) { return ib_check_half(r, 0, 0, 0, 5, 6, -1); }
+static bool ib_layer_check(struct run *r) { return ib_check_half(r, 0, 0, 0, 8, 8, 0) && ib_check_half(r, 1, 0, 0, 8, 8, 1); }
+
+static bool
+ib_widen_check(struct run *r)
+{
+   for (uint32_t y = 0; y < 16; y++)
+      for (uint32_t x = 0; x < 16; x++) {
+         const float v[4] = { (float)(x % 8), (float)(y % 8), (float)(x / 8), (float)(y / 8) };
+         float want[4];
+         for (unsigned c = 0; c < 4; c++)
+            want[c] = h2f(f2h(h2f(f2h(v[c])) * 0.25f)) - 0.5f;   /* half4(...) * 0.25h - 0.5h, each step in half */
+         for (unsigned c = 0; c < 4; c++)
+            want[c] = h2f(f2h(want[c]));
+         const float *got = tex_at(r, 0, 0, x, y, 0);
+         if (memcmp(got, want, sizeof want))
+            return FAILF(r, "texel (%u,%u) = %g %g %g %g, expected %g %g %g %g", x, y, got[0], got[1], got[2], got[3],
+                         want[0], want[1], want[2], want[3]);
+      }
+   return true;
+}
+
+static bool
+ib_uint_check(struct run *r)
+{
+   for (uint32_t y = 0; y < 16; y++)
+      for (uint32_t x = 0; x < 16; x++) {
+         const uint16_t want[4] = { (uint16_t)(x % 8), (uint16_t)(y % 8), (uint16_t)(x / 8), (uint16_t)(y / 8 + 7) };
+         const uint16_t *got = tex_at(r, 0, 0, x, y, 0);
+         if (memcmp(got, want, sizeof want))
+            return FAILF(r, "texel (%u,%u) = %u %u %u %u, expected %u %u %u %u", x, y, got[0], got[1], got[2], got[3],
+                         want[0], want[1], want[2], want[3]);
+      }
+   return true;
+}
+
+static void ib_out_setup(struct run *r) { slot(r, 0, 256 * 16); }
+
+static bool
+ib_cross_check(struct run *r)
+{
+   const float *got = S(r, 0);
+   for (uint32_t y = 0; y < 16; y++)
+      for (uint32_t x = 0; x < 16; x++) {
+         const float want[4] = { (float)((x % 8) ^ 1), (float)(y % 8), (float)(x / 8), (float)(y / 8) };
+         if (memcmp(got + 4 * (y * 16 + x), want, sizeof want))
+            return FAILF(r, "out[%u] = %g %g %g %g, expected %g %g %g %g", y * 16 + x, got[4 * (y * 16 + x)],
+                         got[4 * (y * 16 + x) + 1], got[4 * (y * 16 + x) + 2], got[4 * (y * 16 + x) + 3], want[0], want[1],
+                         want[2], want[3]);
+      }
+   return true;
+}
+
+static bool
+ib_own_check(struct run *r)
+{
+   const float *got = S(r, 0);
+   for (uint32_t y = 0; y < 16; y++)
+      for (uint32_t x = 0; x < 16; x++) {
+         const float want[4] = { (float)x + 1, (float)y + 1, 2, 3 };
+         if (memcmp(got + 4 * (y * 16 + x), want, sizeof want))
+            return FAILF(r, "out[%u] = %g %g %g %g, expected %g %g %g %g", y * 16 + x, got[4 * (y * 16 + x)],
+                         got[4 * (y * 16 + x) + 1], got[4 * (y * 16 + x) + 2], got[4 * (y * 16 + x) + 3], want[0], want[1],
+                         want[2], want[3]);
+      }
+   return true;
+}
+
 static const struct test tests[] = {
    { "fmath", NULL, "fmath", { 64, 1, 1 }, { 64, 1, 1 }, { 0 }, 0, NULL, fmath_setup, fmath_check },
    { "fmath_precise", NULL, "fmath_precise", { 64, 1, 1 }, { 64, 1, 1 }, { 0 }, 0, NULL, fmath_setup, fmath_check },
@@ -3983,6 +4113,16 @@ static const struct test tests[] = {
    { "agg_ops", NULL, "agg_ops", { 64, 1, 1 }, { 64, 1, 1 }, { 0 }, 0, NULL, agg_ops_setup, agg_ops_check },
    { "fc_refuse", NULL, "fc_refuse", { 64, 1, 1 }, { 1, 1, 1 }, { 0 }, MUST_ROAD, NULL, fc_refuse_setup, fc_refuse_check },
    { "ib_refuse", NULL, "ib_refuse", { 16, 16, 1 }, { 1, 1, 1 }, { 0 }, MUST_REFUSE, NULL, NULL, NULL },
+   { "ib_whole_nt", "ib_slice", "ib_whole_nt", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_half_setup, ib_whole_check },
+   { "ib_whole_t", "ib_slice", "ib_whole_t", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_half_setup, ib_whole_check },
+   { "ib_scale2", "ib_slice", "ib_scale2", { 4, 4, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_half_setup, ib_whole_check },
+   { "ib_region", "ib_slice", "ib_region", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_half_setup, ib_region_check },
+   { "ib_rtsize", "ib_slice", "ib_rtsize", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_rtsize_setup, ib_rtsize_check },
+   { "ib_widen", "ib_slice", "ib_widen", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_widen_setup, ib_widen_check },
+   { "ib_layer", "ib_slice", "ib_layer", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_layer_setup, ib_layer_check },
+   { "ib_uint", "ib_slice", "ib_uint", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_uint_setup, ib_uint_check },
+   { "ib_cross", "ib_slice", "ib_cross", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_out_setup, ib_cross_check },
+   { "ib_own", "ib_slice", "ib_own", { 8, 8, 1 }, { 2, 2, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, ib_out_setup, ib_own_check },
    { "fc_kernel_a", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, 0, &fc_a, fc_kernel_setup, fc_kernel_check },
    { "fc_argindex", NULL, "fc_argindex", { 8, 8, 1 }, { 1, 1, 1 }, { 0 }, 0, &fc_argidx, fc_argindex_setup, fc_argindex_check },
    { "fc_kernel_b", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, 0, &fc_b, fc_kernel_setup, fc_kernel_check },

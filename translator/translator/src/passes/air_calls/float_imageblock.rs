@@ -1288,6 +1288,12 @@ pub(in crate::passes) fn static_imageblock_region(ctx: &Ctx, args: &[Word]) -> O
     if imageblock_region_is_explicit(ctx, args) {
         return constant_uvec2_components(ctx, args[4]);
     }
+    // the whole imageblock: its extent is the threadgroup's (air.get_imageblock_width/height, times the cell scale),
+    // a constant only when the dispatch fixes the local size; otherwise the local size is the specialization
+    // constant the pipeline sets, and kernel_local_size only its default, so the extent is not static
+    if !matches!(ctx.kernel_dispatch, crate::reflect::KernelDispatch::Workgroups) {
+        return None;
+    }
     let scale = emitted_tile_cell_scale(ctx, *args.get(1)?)?;
     Some([
         ctx.kernel_local_size[0].checked_mul(scale)?,
@@ -1295,7 +1301,7 @@ pub(in crate::passes) fn static_imageblock_region(ctx: &Ctx, args: &[Word]) -> O
     ])
 }
 
-fn emitted_tile_cell_scale(ctx: &Ctx, cell_pointer: Word) -> Option<u32> {
+pub(in crate::passes) fn emitted_tile_cell_scale(ctx: &Ctx, cell_pointer: Word) -> Option<u32> {
     let (_, cell_index, _) = imageblock_cell_chain(ctx, cell_pointer).ok()?;
     let Some(width) = imageblock_row_stride(ctx, cell_index) else {
         return Some(1);

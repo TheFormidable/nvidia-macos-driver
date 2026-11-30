@@ -390,6 +390,26 @@ struct air_heap_var {
 
 struct air_tx;
 struct air_k18;
+/* round 20: a kernel's explicit imageblock (see air_ib_before_passes) */
+struct air_ib {
+   bool explicit_ib;            /* an explicit imageblock argument */
+   bool shared;                 /* imageblock_shared_cells */
+   bool dims_known;
+   uint32_t dims[2];            /* !apv.imageblock_dimensions */
+   int64_t scale;               /* infer_imageblock_cell_scale (-1: None) */
+   int64_t sxy[2];              /* infer_imageblock_lane_scales (-1: None) */
+   bool scale_static, sxy_static;   /* ... read a static-initializer global's value (meta's statics, not ported here) */
+   LLVMValueRef tptg;           /* the [[threads_per_threadgroup]] parameter */
+   bool cell_float;             /* the cell (imageblock_data_pointee): float, or an integer */
+   unsigned cell_bits, cell_lanes;
+   uint32_t cell_bytes;         /* imageblock_cell_allocation_size */
+   const char *why;             /* what this frontend does not port of the kernel's imageblock */
+   /* the translation: the cells, placed at the first air.imageblock_data */
+   bool placed;
+   uint32_t base, capacity;     /* the shared (or thread) offset of cell 0; the shared array's cells */
+   LLVMValueRef entry;
+   struct set *cells;           /* the air.imageblock_data calls (their results are cell pointers) */
+};
 /* round 18: a use of an air.is_function_constant_defined call air_fc_specialize replaced with its value */
 struct air_k18_def {
    LLVMValueRef user;
@@ -536,6 +556,7 @@ struct air_tr {
    struct { uint32_t buffer, stride, step, rate; } si_layout[31];
    bool tx_ok;
    bool tx_run;                 /* round 18: air_tx_run read the text (with or without the request's constants) */
+   struct air_ib *ib;           /* round 20: a kernel's explicit imageblock as the translator stages it (air_ib_before_passes) */
 };
 
 /* One member of a vertex or fragment function's return value: where it goes. */
@@ -648,7 +669,8 @@ air_type_of(struct air_tr *t, LLVMTypeRef ty)
       r.is_pointer = true;
       r.address_space = L.LLVMGetPointerAddressSpace(ty);
       r.bits = (r.address_space == 1 || r.address_space == 2) ? 64 : 32;
-      if (r.address_space > 3)
+      /* round 20: address space 4, a cell of an explicit imageblock (air_ib_data: a threadgroup or thread offset) */
+      if (r.address_space > 4 || (r.address_space == 4 && !t->ib))
          unsupported(t, "a pointer in address space %u", r.address_space);
       break;
    case TY_DOUBLE: unsupported(t, "a double");
@@ -5416,6 +5438,14 @@ air_bind_arguments(struct air_tr *t, LLVMValueRef args_node)
             air_set(t, a->param, nir_imm_int64(&t->top, 0), AIR_VALUE, 0);   /* the imageblock's handle: read by nothing */
             continue;
          }
+         /* round 20: an explicit one, as the translator stages it (air_ib_before_passes); its handle is read by nothing
+          * (air.imageblock_data and the slice writes take the cells) */
+         if (t->stage == NVMTL_AIR_NIR_STAGE_KERNEL && t->ib && t->ib->explicit_ib && !(layout && !strcmp(layout, "implicit"))) {
+            if (t->ib->why)
+               unsupported(t, "%s", t->ib->why);
+            air_set(t, a->param, nir_imm_int64(&t->top, 0), AIR_VALUE, 0);
+            continue;
+         }
          unsupported(t, "an %s imageblock (%s)", layout && !strcmp(layout, "implicit") ? "implicit" : "explicit",
                      layout && !strcmp(layout, "implicit") ? "a tile function: the plugin runs the translator's rewrite of it, which takes the road" :
                      "the translator's cell staging and slice writer are not ported");
@@ -6069,7 +6099,9 @@ air_barrier(struct air_tr *t, uint64_t flags, mesa_scope exec, mesa_scope scope)
    nir_variable_mode modes = 0;
    if (flags & 1)
       modes |= nir_var_mem_global;
-   if (flags & 2)
+   /* round 20: as the translator orders memory (native/emitter/ops/air_calls.rs air_barrier_memory_semantics):
+    * threadgroup and threadgroup_imageblock memory (2 and 8) are workgroup memory, and so is a barrier that names none */
+   if ((flags & (2 | 8)) || !(flags & (1 | 4)))
       modes |= nir_var_mem_shared;
    if (flags & 4)
       modes |= nir_var_image;
@@ -8201,6 +8233,1018 @@ air_texture_call(struct air_tr *t, const char *name, LLVMValueRef call, unsigned
 #undef ARG
 }
 
+/* ---- explicit imageblocks (round 20) ------------------------------------------------------------------------------ */
+
+/* A kernel's explicit imageblock as the translator stages it. Its IR analysis (native/ir/parse.rs and mod.rs, over the
+ * entry's own instructions as the text has them: here before the passes) decides where the cells live: in a workgroup
+ * array when the cells are shared (imageblock_shared_cells: two coordinates, a slice write, or an imageblock aliased
+ * onto the implicit one), or the APV extent is given; otherwise in a thread's own two-cell array, every
+ * air.imageblock_data its first cell. The shared array holds min(1024 * scale^2, 16384 / cell bytes) cells (the APV
+ * extent's w * h), indexed y * width * scale + x (width: [[threads_per_threadgroup]].x, or the threadgroup's own width;
+ * the APV extent's w), with scale the most threadgroup widths a coordinate spans (infer_imageblock_cell_scale: None
+ * refuses). A slice write (passes/air_calls/imageblock_block_copy.rs, float_imageblock.rs) copies its block of cells,
+ * from cell 0 of the member's plane, to the texture at the coordinate, one texel at a time, each gated by the texture's
+ * size; the whole imageblock (a slice whose size is left undef) is [[threads_per_threadgroup]] times the lane scales
+ * (native/emitter/body/calls.rs whole_imageblock_extent) or, without that argument, the threadgroup's extent times the
+ * cell scale (round 20's translator fix). */
+
+/* ---- the IR analysis, as native/ir/mod.rs reads the entry's TIR ---- */
+
+struct air_ibx {
+   struct air_tr *t;
+   struct air_ib *ib;
+   LLVMValueRef f;
+   bool *statics;               /* set when a value would come from a static-initializer global */
+   bool overflow;
+};
+
+static bool
+air_ib_local(LLVMValueRef v)
+{
+   return v && (L.LLVMIsAInstruction(v) || L.LLVMIsAArgument(v));
+}
+
+/* defs.get(name): an instruction of the entry with a result (an argument or a constant is not one) */
+static bool
+air_ib_def(const struct air_ibx *x, LLVMValueRef v)
+{
+   return v && L.LLVMIsAInstruction(v) && L.LLVMGetBasicBlockParent(L.LLVMGetInstructionParent(v)) == x->f &&
+          L.LLVMGetTypeKind(L.LLVMTypeOf(v)) != TY_VOID;
+}
+
+/* TirInst::visit_uses: the locals it reads (a phi's incoming values, any other's operands), once each, in order, not
+ * itself */
+static unsigned
+air_ib_uses(struct air_ibx *x, LLVMValueRef v, LLVMValueRef *out, unsigned cap)
+{
+   const bool phi = L.LLVMGetInstructionOpcode(v) == OP_PHI;
+   const unsigned c = phi ? L.LLVMCountIncoming(v) : (unsigned)L.LLVMGetNumOperands(v);
+   unsigned n = 0;
+   for (unsigned i = 0; i < c; i++) {
+      LLVMValueRef u = phi ? L.LLVMGetIncomingValue(v, i) : L.LLVMGetOperand(v, i);
+      if (!air_ib_local(u) || u == v)
+         continue;
+      bool seen = false;
+      for (unsigned k = 0; k < n && !seen; k++)
+         seen = out[k] == u;
+      if (seen)
+         continue;
+      if (n == cap) {
+         x->overflow = true;
+         break;
+      }
+      out[n++] = u;
+   }
+   return n;
+}
+
+/* constant_uniform_int: a literal as the text spells it (an integer not below 0, zeroinitializer, a splat or a vector
+ * of one value; not a bool, not undef) */
+static bool
+air_ib_cui(LLVMValueRef v, uint64_t *out)
+{
+   if (!v || air_ib_local(v) || L.LLVMIsAUndefValue(v))
+      return false;
+   if (L.LLVMIsAConstantAggregateZero(v)) {
+      *out = 0;
+      return true;
+   }
+   LLVMTypeRef ty = L.LLVMTypeOf(v);
+   if (L.LLVMGetTypeKind(ty) == TY_VECTOR) {
+      if (!L.LLVMIsAConstantDataVector(v) && !L.LLVMIsAConstantVector(v) && !L.LLVMIsAConstantInt(v))
+         return false;
+      const unsigned n = L.LLVMGetVectorSize(ty);
+      uint64_t first = 0;
+      for (unsigned i = 0; i < n; i++) {
+         uint64_t e;
+         if (!air_ib_cui(L.LLVMGetAggregateElement(v, i), &e) || (i && e != first))
+            return false;
+         first = e;
+      }
+      *out = first;
+      return n > 0;
+   }
+   if (!L.LLVMIsAConstantInt(v) || L.LLVMGetIntTypeWidth(ty) == 1)
+      return false;
+   const int64_t s = L.LLVMConstIntGetSExtValue(v);
+   if (s < 0)
+      return false;
+   *out = (uint64_t)s;
+   return true;
+}
+
+/* const_lanes_max: the largest lane of a literal (undef and zeroinitializer 0) */
+static bool
+air_ib_clmax(LLVMValueRef v, uint64_t *out)
+{
+   if (L.LLVMIsAUndefValue(v) || L.LLVMIsAConstantAggregateZero(v)) {
+      *out = 0;
+      return true;
+   }
+   LLVMTypeRef ty = L.LLVMTypeOf(v);
+   if (L.LLVMGetTypeKind(ty) == TY_VECTOR) {
+      if (!L.LLVMIsAConstantDataVector(v) && !L.LLVMIsAConstantVector(v) && !L.LLVMIsAConstantInt(v))
+         return false;
+      uint64_t m = 0;
+      for (unsigned i = 0; i < L.LLVMGetVectorSize(ty); i++) {
+         uint64_t e;
+         if (!air_ib_clmax(L.LLVMGetAggregateElement(v, i), &e))
+            return false;
+         m = MAX2(m, e);
+      }
+      *out = m;
+      return true;
+   }
+   if (!L.LLVMIsAConstantInt(v) || L.LLVMGetIntTypeWidth(ty) == 1)
+      return false;
+   const int64_t s = L.LLVMConstIntGetSExtValue(v);
+   if (s < 0)
+      return false;
+   *out = (uint64_t)s;
+   return true;
+}
+
+/* reaches_thread_position (one visited set for the whole walk; a local that is not a definition, an argument, does) */
+static bool
+air_ib_reaches(struct air_ibx *x, LLVMValueRef v, struct set *visited)
+{
+   if (_mesa_set_search(visited, v))
+      return false;
+   _mesa_set_add(visited, v);
+   if (!air_ib_def(x, v))
+      return true;
+   LLVMValueRef uses[64];
+   const unsigned n = air_ib_uses(x, v, uses, ARRAY_SIZE(uses));
+   bool reaches = false;
+   for (unsigned i = 0; i < n; i++) {
+      if (air_ib_def(x, uses[i]))
+         reaches |= air_ib_reaches(x, uses[i], visited);
+      else
+         reaches = true;
+   }
+   return reaches;
+}
+
+static bool
+air_ib_reaches_from(struct air_ibx *x, LLVMValueRef v)
+{
+   struct set *visited = _mesa_pointer_set_create(NULL);
+   const bool r = air_ib_reaches(x, v, visited);
+   _mesa_set_destroy(visited, NULL);
+   return r;
+}
+
+static int64_t air_ib_scale(struct air_ibx *x, LLVMValueRef v, unsigned depth);
+static bool air_ib_max_value(struct air_ibx *x, LLVMValueRef v, unsigned depth, uint64_t *out);
+
+/* static_value: a load of a global is read from meta's static-initializer values, which are not ported: the walk is
+ * marked, and what it gives is refused where it is used */
+static bool
+air_ib_static_value(struct air_ibx *x, LLVMValueRef load)
+{
+   LLVMValueRef p = L.LLVMGetOperand(load, 0);
+   if (p && L.LLVMIsAGlobalVariable(p))
+      *x->statics = true;
+   return false;
+}
+
+/* bound_value */
+static bool
+air_ib_bound_value(struct air_ibx *x, LLVMValueRef v, unsigned depth, uint64_t *out)
+{
+   if (!air_ib_local(v))
+      return air_ib_cui(v, out);
+   if (!air_ib_def(x, v))
+      return false;
+   switch (L.LLVMGetInstructionOpcode(v)) {
+   case OP_LOAD:
+      return air_ib_static_value(x, v);
+   case OP_ZEXT: case OP_TRUNC:
+      return depth > 0 && air_ib_bound_value(x, L.LLVMGetOperand(v, 0), depth - 1, out);
+   default:
+      return false;
+   }
+}
+
+/* loop_counter_max: a phi that starts at 0 and steps by 1, bounded by a constant it, or its zero extension, is compared
+ * with (anywhere in the entry) */
+static bool
+air_ib_loop_counter_max(struct air_ibx *x, LLVMValueRef phi, uint64_t *out)
+{
+   bool start = false;
+   LLVMValueRef step = NULL;
+   for (unsigned i = 0; i < L.LLVMCountIncoming(phi); i++) {
+      LLVMValueRef v = L.LLVMGetIncomingValue(phi, i);
+      if (air_ib_local(v))
+         step = v;
+      else if (L.LLVMIsAConstantAggregateZero(v) ||
+               (L.LLVMIsAConstantInt(v) && L.LLVMGetTypeKind(L.LLVMTypeOf(v)) == TY_INTEGER &&
+                L.LLVMGetIntTypeWidth(L.LLVMTypeOf(v)) > 1 && L.LLVMConstIntGetSExtValue(v) == 0))
+         start = true;
+      else
+         return false;
+   }
+   if (!start || !step || !air_ib_def(x, step) || L.LLVMGetInstructionOpcode(step) != OP_ADD ||
+       L.LLVMGetNumOperands(step) != 2)
+      return false;
+   LLVMValueRef a = L.LLVMGetOperand(step, 0), c = L.LLVMGetOperand(step, 1);
+   uint64_t one;
+   bool by_one;
+   if (air_ib_local(a))
+      by_one = a == phi && air_ib_cui(c, &one) && one == 1;
+   else if (air_ib_local(c))
+      by_one = c == phi && air_ib_cui(a, &one) && one == 1;
+   else
+      by_one = false;
+   if (!by_one)
+      return false;
+   LLVMValueRef forms[64];
+   unsigned nforms = 0;
+   forms[nforms++] = step;
+   for (LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(x->f); bb; bb = L.LLVMGetNextBasicBlock(bb))
+      for (LLVMValueRef i = L.LLVMGetFirstInstruction(bb); i; i = L.LLVMGetNextInstruction(i))
+         if (L.LLVMGetInstructionOpcode(i) == OP_ZEXT && L.LLVMGetOperand(i, 0) == step) {
+            if (nforms == ARRAY_SIZE(forms)) {
+               x->overflow = true;
+               return false;
+            }
+            forms[nforms++] = i;
+         }
+   bool have = false;
+   uint64_t bound = 0;
+   for (LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(x->f); bb; bb = L.LLVMGetNextBasicBlock(bb))
+      for (LLVMValueRef i = L.LLVMGetFirstInstruction(bb); i; i = L.LLVMGetNextInstruction(i)) {
+         if (L.LLVMGetInstructionOpcode(i) != OP_ICMP || L.LLVMGetNumOperands(i) != 2)
+            continue;
+         LLVMValueRef p = L.LLVMGetOperand(i, 0), q = L.LLVMGetOperand(i, 1);
+         bool np = false, nq = false;
+         for (unsigned k = 0; k < nforms; k++) {
+            np |= air_ib_local(p) && p == forms[k];
+            nq |= air_ib_local(q) && q == forms[k];
+         }
+         const int pred = L.LLVMGetICmpPredicate(i);
+         uint64_t cand;
+         bool got = false;
+         if ((pred == ICMP_UGT || pred == ICMP_SGT) && nq)
+            got = air_ib_bound_value(x, p, 4, &cand);
+         else if ((pred == ICMP_ULT || pred == ICMP_SLT || pred == ICMP_EQ || pred == ICMP_NE) && np)
+            got = air_ib_bound_value(x, q, 4, &cand);
+         else if ((pred == ICMP_EQ || pred == ICMP_NE) && nq)
+            got = air_ib_bound_value(x, p, 4, &cand);
+         if (got) {
+            bound = have ? MAX2(bound, cand) : cand;
+            have = true;
+         }
+      }
+   if (!have || bound < 1)
+      return false;
+   *out = bound - 1;
+   return true;
+}
+
+static bool
+air_ib_operand_max(struct air_ibx *x, LLVMValueRef v, unsigned depth, uint64_t *out)
+{
+   return air_ib_local(v) ? air_ib_max_value(x, v, depth - 1, out) : air_ib_clmax(v, out);
+}
+
+/* max_value */
+static bool
+air_ib_max_value(struct air_ibx *x, LLVMValueRef v, unsigned depth, uint64_t *out)
+{
+   if (depth == 0 || !air_ib_def(x, v))
+      return false;
+   switch (L.LLVMGetInstructionOpcode(v)) {
+   case OP_INSERTELEMENT: {
+      uint64_t a, e;
+      if (L.LLVMGetNumOperands(v) < 2 || !air_ib_operand_max(x, L.LLVMGetOperand(v, 0), depth, &a) ||
+          !air_ib_operand_max(x, L.LLVMGetOperand(v, 1), depth, &e))
+         return false;
+      *out = MAX2(a, e);
+      return true;
+   }
+   case OP_ZEXT: case OP_TRUNC:
+      return air_ib_operand_max(x, L.LLVMGetOperand(v, 0), depth, out);
+   case OP_LOAD:
+      return air_ib_static_value(x, v);
+   case OP_PHI:
+      return air_ib_loop_counter_max(x, v, out);
+   default:
+      return false;
+   }
+}
+
+/* the counter of `k * threads_per_threadgroup` (both locals, one of them the argument) */
+static LLVMValueRef
+air_ib_strided_counter(struct air_ibx *x, LLVMValueRef a, LLVMValueRef b)
+{
+   if (!x->ib->tptg || !air_ib_local(a) || !air_ib_local(b))
+      return NULL;
+   return a == x->ib->tptg ? b : b == x->ib->tptg ? a : NULL;
+}
+
+static int64_t
+air_ib_operand_scale(struct air_ibx *x, LLVMValueRef v, unsigned depth)
+{
+   return air_ib_local(v) ? air_ib_scale(x, v, depth - 1) : 0;
+}
+
+/* TileCoordinates::scale (-1: None) */
+static int64_t
+air_ib_scale(struct air_ibx *x, LLVMValueRef v, unsigned depth)
+{
+   if (depth == 0)
+      return -1;
+   if (!air_ib_def(x, v))
+      return 1;
+   if (!air_ib_reaches_from(x, v))
+      return 0;
+   const unsigned op = L.LLVMGetInstructionOpcode(v);
+   if (op == OP_SHL || op == OP_MUL) {
+      if (L.LLVMGetNumOperands(v) != 2)
+         return -1;
+      LLVMValueRef lhs = L.LLVMGetOperand(v, 0), rhs = L.LLVMGetOperand(v, 1), value;
+      uint64_t fl, fr, factor;
+      const bool cl = air_ib_cui(lhs, &fl), cr = air_ib_cui(rhs, &fr);
+      if (!cl && cr) {
+         value = lhs;
+         factor = fr;
+      } else if (cl && !cr && op == OP_MUL) {
+         value = rhs;
+         factor = fl;
+      } else if (op == OP_MUL) {
+         /* strided_term: k_max whole threadgroups */
+         LLVMValueRef counter = air_ib_strided_counter(x, lhs, rhs);
+         uint64_t max;
+         if (!counter || !air_ib_max_value(x, counter, depth, &max) || max > UINT32_MAX)
+            return -1;
+         return (int64_t)max;
+      } else {
+         return -1;
+      }
+      if (factor > UINT32_MAX || (op == OP_SHL && factor >= 32))
+         return -1;
+      const uint64_t f = op == OP_SHL ? (1ull << factor) : factor;
+      const int64_t s = air_ib_operand_scale(x, value, depth);
+      if (s < 0 || (uint64_t)s * f > UINT32_MAX)
+         return -1;
+      return (int64_t)((uint64_t)s * f);
+   }
+   if (op == OP_ADD || op == OP_OR || op == OP_SUB) {
+      if (L.LLVMGetNumOperands(v) != 2)
+         return -1;
+      const int64_t a = air_ib_operand_scale(x, L.LLVMGetOperand(v, 0), depth);
+      if (a < 0)
+         return -1;
+      const int64_t c = air_ib_operand_scale(x, L.LLVMGetOperand(v, 1), depth);
+      if (c < 0 || (uint64_t)a + (uint64_t)c > UINT32_MAX)
+         return -1;
+      return a + c;
+   }
+   LLVMValueRef uses[64];
+   const unsigned n = air_ib_uses(x, v, uses, ARRAY_SIZE(uses));
+   int64_t scale = 0;
+   for (unsigned i = 0; i < n; i++) {
+      const int64_t s = air_ib_scale(x, uses[i], depth - 1);
+      scale = ((scale == 0 || scale == 1) && s == 1) ? 1 : (scale == 0 && s == 0) ? 0 : -1;
+   }
+   return scale;
+}
+
+static int64_t air_ib_lane_scale(struct air_ibx *x, LLVMValueRef v, unsigned lane, unsigned depth);
+static bool air_ib_lane_max_value(struct air_ibx *x, LLVMValueRef v, unsigned lane, unsigned depth, uint64_t *out);
+
+static int64_t
+air_ib_operand_lane(struct air_ibx *x, LLVMValueRef v, unsigned lane, unsigned depth)
+{
+   return air_ib_local(v) ? air_ib_lane_scale(x, v, lane, depth - 1) : 0;
+}
+
+/* TileCoordinates::lane_scale */
+static int64_t
+air_ib_lane_scale(struct air_ibx *x, LLVMValueRef v, unsigned lane, unsigned depth)
+{
+   if (depth == 0)
+      return -1;
+   if (!air_ib_def(x, v))
+      return 1;
+   if (!air_ib_reaches_from(x, v))
+      return 0;
+   const unsigned op = L.LLVMGetInstructionOpcode(v);
+   if (op == OP_MUL) {
+      if (L.LLVMGetNumOperands(v) != 2)
+         return -1;
+      LLVMValueRef lhs = L.LLVMGetOperand(v, 0), rhs = L.LLVMGetOperand(v, 1);
+      uint64_t fl, fr;
+      const bool cl = air_ib_cui(lhs, &fl), cr = air_ib_cui(rhs, &fr);
+      if (!cl && cr) {
+         const int64_t s = air_ib_operand_lane(x, lhs, lane, depth);
+         if (s < 0 || fr > UINT32_MAX || (uint64_t)s * fr > UINT32_MAX)
+            return -1;
+         return (int64_t)((uint64_t)s * fr);
+      }
+      if (cl && !cr) {
+         const int64_t s = air_ib_operand_lane(x, rhs, lane, depth);
+         if (s < 0 || fl > UINT32_MAX || (uint64_t)s * fl > UINT32_MAX)
+            return -1;
+         return (int64_t)((uint64_t)s * fl);
+      }
+      if (!x->ib->tptg)
+         return -1;
+      LLVMValueRef counter = air_ib_strided_counter(x, lhs, rhs);
+      uint64_t max;
+      if (!counter || !air_ib_lane_max_value(x, counter, lane, depth - 1, &max) || max > UINT32_MAX)
+         return -1;
+      return (int64_t)max;
+   }
+   if (op == OP_ADD || op == OP_OR) {
+      if (L.LLVMGetNumOperands(v) != 2)
+         return -1;
+      const int64_t a = air_ib_operand_lane(x, L.LLVMGetOperand(v, 0), lane, depth);
+      if (a < 0)
+         return -1;
+      const int64_t c = air_ib_operand_lane(x, L.LLVMGetOperand(v, 1), lane, depth);
+      if (c < 0 || (uint64_t)a + (uint64_t)c > UINT32_MAX)
+         return -1;
+      return a + c;
+   }
+   if (op == OP_INSERTELEMENT) {
+      if (L.LLVMGetNumOperands(v) != 3)
+         return -1;
+      uint64_t index;
+      if (!air_ib_cui(L.LLVMGetOperand(v, 2), &index))
+         return -1;
+      if (index == lane) {
+         LLVMValueRef e = L.LLVMGetOperand(v, 1);
+         return air_ib_local(e) ? air_ib_scale(x, e, depth - 1) : 0;
+      }
+      return air_ib_operand_lane(x, L.LLVMGetOperand(v, 0), lane, depth);
+   }
+   return air_ib_scale(x, v, depth);
+}
+
+/* lane_max_value */
+static bool
+air_ib_lane_max_value(struct air_ibx *x, LLVMValueRef v, unsigned lane, unsigned depth, uint64_t *out)
+{
+   if (depth == 0 || !air_ib_def(x, v))
+      return false;
+   if (L.LLVMGetInstructionOpcode(v) == OP_INSERTELEMENT) {
+      if (L.LLVMGetNumOperands(v) != 3)
+         return false;
+      uint64_t index;
+      if (!air_ib_cui(L.LLVMGetOperand(v, 2), &index))
+         return false;
+      const bool element = index == lane;
+      LLVMValueRef chosen = L.LLVMGetOperand(v, element ? 1 : 0);
+      if (!air_ib_local(chosen))
+         return air_ib_clmax(chosen, out);
+      return element ? air_ib_max_value(x, chosen, depth - 1, out) : air_ib_lane_max_value(x, chosen, lane, depth - 1, out);
+   }
+   return air_ib_max_value(x, v, depth, out);
+}
+
+/* the type of an imageblock member as meta reads air.struct_type_info's name (a scalar or a 1-, 2- or 4-lane vector of
+ * one; ll_type_from_air_scalar: uint and int are both 32-bit integers, uchar and bool bytes) */
+static bool
+air_ib_member_type(const char *name, bool *fl, unsigned *bits, unsigned *lanes)
+{
+   static const struct { const char *n; bool fl; unsigned bits; } scalars[] = {
+      { "float", true, 32 }, { "half", true, 16 }, { "uint", false, 32 }, { "int", false, 32 },
+      { "ulong", false, 64 }, { "long", false, 64 }, { "ushort", false, 16 }, { "short", false, 16 },
+      { "uchar", false, 8 }, { "char", false, 8 }, { "bool", false, 8 },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(scalars); i++) {
+      const size_t n = strlen(scalars[i].n);
+      if (strncmp(name, scalars[i].n, n))
+         continue;
+      const char *rest = name + n;
+      unsigned l = 1;
+      if (*rest) {
+         if (rest[1] || (rest[0] != '2' && rest[0] != '4'))
+            continue;
+         l = (unsigned)(rest[0] - '0');
+      }
+      *fl = scalars[i].fl;
+      *bits = scalars[i].bits;
+      *lanes = l;
+      return true;
+   }
+   return false;
+}
+
+/* infer_imageblock_cell_scale and infer_imageblock_lane_scales over the entry's air.imageblock_data calls */
+static void
+air_ib_infer_scales(struct air_tr *t, struct air_ib *ib, LLVMValueRef f)
+{
+   struct air_ibx x = { .t = t, .ib = ib, .f = f, .statics = &ib->scale_static };
+   int64_t scale = 0;
+   bool none = false;
+   for (LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(f); bb && !none; bb = L.LLVMGetNextBasicBlock(bb))
+      for (LLVMValueRef i = L.LLVMGetFirstInstruction(bb); i && !none; i = L.LLVMGetNextInstruction(i)) {
+         if (L.LLVMGetInstructionOpcode(i) != OP_CALL || L.LLVMGetNumArgOperands(i) < 1)
+            continue;
+         LLVMValueRef callee = L.LLVMGetCalledValue(i);
+         if (!callee || !L.LLVMIsAFunction(callee) || strcmp(air_name(callee, NULL), "air.imageblock_data"))
+            continue;
+         LLVMValueRef c = L.LLVMGetOperand(i, 0);
+         const int64_t s = air_ib_local(c) ? air_ib_scale(&x, c, 16) : 0;
+         if (s < 0)
+            none = true;
+         else
+            scale = MAX2(scale, s);
+      }
+   ib->scale = none ? -1 : MAX2(scale, 1);
+   x.statics = &ib->sxy_static;
+   int64_t lanes[2] = { 0, 0 };
+   none = false;
+   for (LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(f); bb && !none; bb = L.LLVMGetNextBasicBlock(bb))
+      for (LLVMValueRef i = L.LLVMGetFirstInstruction(bb); i && !none; i = L.LLVMGetNextInstruction(i)) {
+         if (L.LLVMGetInstructionOpcode(i) != OP_CALL || L.LLVMGetNumArgOperands(i) < 1)
+            continue;
+         LLVMValueRef callee = L.LLVMGetCalledValue(i);
+         if (!callee || !L.LLVMIsAFunction(callee) || strcmp(air_name(callee, NULL), "air.imageblock_data"))
+            continue;
+         LLVMValueRef c = L.LLVMGetOperand(i, 0);
+         for (unsigned lane = 0; lane < 2 && !none; lane++) {
+            const int64_t s = air_ib_local(c) ? air_ib_lane_scale(&x, c, lane, 16) : 0;
+            if (s < 0)
+               none = true;
+            else
+               lanes[lane] = MAX2(lanes[lane], s);
+         }
+      }
+   ib->sxy[0] = none ? -1 : MAX2(lanes[0], 1);
+   ib->sxy[1] = none ? -1 : MAX2(lanes[1], 1);
+   if (x.overflow)
+      ib->why = "an imageblock coordinate whose definitions read more values than this frontend follows";
+}
+
+/* Before the passes (the entry's instructions as the translator's text has them): what native/ir/parse.rs infers of
+ * the kernel's explicit imageblock. NULL when it has none. */
+static void
+air_ib_before_passes(struct air_tr *t)
+{
+   unsigned n = L.LLVMGetNamedMetadataNumOperands(t->module, "air.kernel");
+   LLVMValueRef *nodes = n ? rzalloc_array(t->mem, LLVMValueRef, n) : NULL;
+   if (n)
+      L.LLVMGetNamedMetadataOperands(t->module, "air.kernel", nodes);
+   LLVMValueRef f = NULL, args_node = NULL;
+   for (unsigned i = 0; i < n && !f; i++) {
+      LLVMValueRef *ops;
+      unsigned c = air_md_operands(nodes[i], &ops, t->mem);
+      if (c < 3 || !ops[0] || !L.LLVMIsAFunction(ops[0]))
+         continue;
+      if (t->req->entry && strcmp(air_name(ops[0], NULL), t->req->entry))
+         continue;
+      f = ops[0];
+      args_node = ops[2];
+   }
+   if (!f || !args_node || !L.LLVMIsAMDNode(args_node))
+      return;
+   struct air_ib *ib = rzalloc(t->mem, struct air_ib);
+   ib->entry = f;
+   ib->cell_float = true;   /* infer_imageblock_data_pointee's default: half4 */
+   ib->cell_bits = 16;
+   ib->cell_lanes = 4;
+   LLVMValueRef *args;
+   const unsigned nargs = air_md_operands(args_node, &args, t->mem);
+   unsigned layouts = 0, tptgs = 0;
+   for (unsigned a = 0; a < nargs; a++) {
+      LLVMValueRef *ops;
+      const unsigned c = args[a] && L.LLVMIsAMDNode(args[a]) ? air_md_operands(args[a], &ops, t->mem) : 0;
+      uint64_t index;
+      if (c < 2 || !air_md_int(ops[0], &index))
+         continue;
+      int kind_at = -1;
+      for (unsigned k = 1; k < c && kind_at < 0; k++) {
+         const char *s = air_md_string(ops[k]);
+         if (s && (!strcmp(s, "air.imageblock") || !strcmp(s, "air.threads_per_threadgroup")))
+            kind_at = (int)k;
+      }
+      if (kind_at < 0)
+         continue;
+      if (!strcmp(air_md_string(ops[kind_at]), "air.threads_per_threadgroup")) {
+         if (tptgs++ == 0 && index < L.LLVMCountParams(f))
+            ib->tptg = L.LLVMGetParam(f, (unsigned)index);
+         continue;
+      }
+      const char *layout = kind_at + 1 < (int)c ? air_md_string(ops[kind_at + 1]) : NULL;
+      if (layout && !strcmp(layout, "explicit"))
+         ib->explicit_ib = true;
+      else
+         ib->why = "an implicit imageblock beside the explicit one";
+      for (unsigned k = 1; k < c; k++) {
+         const char *s = air_md_string(ops[k]);
+         if (s && !strcmp(s, "alias_implicit_imageblock"))
+            ib->why = "an imageblock aliased onto the implicit one (the translator's attachment planes are not ported)";
+         if (!s || strcmp(s, "air.struct_type_info") || k + 1 >= c || !L.LLVMIsAMDNode(ops[k + 1]))
+            continue;
+         /* meta's layout: {offset, size, ?, type name, name} per member; one member, the cell its type */
+         LLVMValueRef *m;
+         const unsigned mc = air_md_operands(ops[k + 1], &m, t->mem);
+         const char *tn = mc == 5 ? air_md_string(m[3]) : NULL;
+         uint64_t off;
+         bool fl;
+         unsigned bits, lanes;
+         if (!tn || !air_md_int(m[0], &off) || off || !air_ib_member_type(tn, &fl, &bits, &lanes)) {
+            ib->why = "an imageblock whose cell is not one scalar or 1-, 2- or 4-lane vector";
+            continue;
+         }
+         if (layouts++ && (fl != ib->cell_float || bits != ib->cell_bits || lanes != ib->cell_lanes))
+            ib->why = "imageblocks of different cells";
+         ib->cell_float = fl;
+         ib->cell_bits = bits;
+         ib->cell_lanes = lanes;
+      }
+   }
+   if (tptgs > 1)
+      ib->why = "two [[threads_per_threadgroup]] arguments";
+   if (!ib->explicit_ib) {
+      t->ib = NULL;
+      return;
+   }
+   ib->cell_bytes = ib->cell_bits / 8 * ib->cell_lanes;
+   /* infer_apv_imageblock_dimensions */
+   if (L.LLVMGetNamedMetadataNumOperands(t->module, "apv.imageblock_dimensions") == 1) {
+      LLVMValueRef dn;
+      L.LLVMGetNamedMetadataOperands(t->module, "apv.imageblock_dimensions", &dn);
+      LLVMValueRef *d;
+      uint64_t w, h;
+      if (dn && L.LLVMIsAMDNode(dn) && air_md_operands(dn, &d, t->mem) == 2 && air_md_int(d[0], &w) && air_md_int(d[1], &h) &&
+          w && h && w <= UINT32_MAX && h <= UINT32_MAX) {
+         ib->dims_known = true;
+         ib->dims[0] = (uint32_t)w;
+         ib->dims[1] = (uint32_t)h;
+      }
+   }
+   /* the cells' calls: all in the entry, one coordinate or more (infer_cross_coordinate_imageblock), a slice write */
+   bool slice = false, cross = false;
+   LLVMValueRef coord = NULL;
+   bool have_coord = false;
+   /* the entry and the functions it calls (other kernels of the module are not read) */
+   struct set *reach = _mesa_pointer_set_create(t->mem);
+   LLVMValueRef work[256];
+   unsigned nwork = 0;
+   _mesa_set_add(reach, f);
+   work[nwork++] = f;
+   while (nwork) {
+      LLVMValueRef g = work[--nwork];
+      for (LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(g); bb; bb = L.LLVMGetNextBasicBlock(bb))
+         for (LLVMValueRef i = L.LLVMGetFirstInstruction(bb); i; i = L.LLVMGetNextInstruction(i)) {
+            LLVMValueRef callee = L.LLVMGetInstructionOpcode(i) == OP_CALL ? L.LLVMGetCalledValue(i) : NULL;
+            if (!callee || !L.LLVMIsAFunction(callee) || L.LLVMIsDeclaration(callee) || _mesa_set_search(reach, callee))
+               continue;
+            if (nwork == ARRAY_SIZE(work)) {
+               ib->why = "an imageblock kernel calling more functions than this frontend follows";
+               break;
+            }
+            _mesa_set_add(reach, callee);
+            work[nwork++] = callee;
+         }
+   }
+   for (LLVMValueRef g = L.LLVMGetFirstFunction(t->module); g; g = L.LLVMGetNextFunction(g)) {
+      if (L.LLVMIsDeclaration(g) || !_mesa_set_search(reach, g))
+         continue;
+      for (LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(g); bb; bb = L.LLVMGetNextBasicBlock(bb))
+         for (LLVMValueRef i = L.LLVMGetFirstInstruction(bb); i; i = L.LLVMGetNextInstruction(i)) {
+            if (L.LLVMGetInstructionOpcode(i) != OP_CALL)
+               continue;
+            LLVMValueRef callee = L.LLVMGetCalledValue(i);
+            if (!callee || !L.LLVMIsAFunction(callee))
+               continue;
+            const char *cn = air_name(callee, NULL);
+            const bool data = !strcmp(cn, "air.imageblock_data");
+            const bool write = air_starts(cn, "air.write_imageblock_slice_to_texture");
+            if (!data && !write && !air_starts(cn, "air.get_imageblock_"))
+               continue;
+            if (g != f) {
+               ib->why = "an imageblock call in a helper function (the translator's analysis reads the entry's)";
+               continue;
+            }
+            slice |= write;
+            if (data && L.LLVMGetNumArgOperands(i) >= 1) {
+               LLVMValueRef c = L.LLVMGetOperand(i, 0);
+               if (have_coord && c != coord)
+                  cross = true;
+               coord = c;
+               have_coord = true;
+            }
+         }
+   }
+   ib->shared = cross || slice;
+   air_ib_infer_scales(t, ib, f);
+   ib->cells = _mesa_pointer_set_create(t->mem);
+   t->ib = ib;
+}
+
+/* ---- the translation ---- */
+
+static nir_def *
+air_ib_tg_width(struct air_tr *t)
+{
+   /* emit_imageblock_threadgroup_width: [[threads_per_threadgroup]]'s first lane (zero-extended), or the threadgroup's
+    * width (air.get_imageblock_width: the local size's specialization constant) */
+   nir_builder *b = &t->b;
+   struct air_ib *ib = t->ib;
+   if (!ib->tptg)
+      return nir_channel(b, nir_load_workgroup_size(b), 0);
+   nir_def *v = air_def(t, ib->tptg);
+   if (v->bit_size > 32 || L.LLVMGetTypeKind(L.LLVMTypeOf(ib->tptg)) == TY_FLOAT)
+      unsupported(t, "native emitter: threads_per_threadgroup has unsupported imageblock width type");
+   return nir_u2u32(b, nir_channel(b, v, 0));
+}
+
+/* air.imageblock_data(coordinate, i32 0, i16 0): a pointer to its cell (emit_imageblock_data_call) */
+static void
+air_ib_data(struct air_tr *t, LLVMValueRef call)
+{
+   nir_builder *b = &t->b;
+   struct air_ib *ib = t->ib;
+   if (!ib)
+      unsupported(t, "air.imageblock_data without an explicit imageblock");
+   if (ib->why)
+      unsupported(t, "%s", ib->why);
+   LLVMTypeRef rty = L.LLVMTypeOf(call);
+   if (L.LLVMGetTypeKind(rty) != TY_POINTER)
+      unsupported(t, "native emitter: imageblock_data returned non-pointer");
+   if (L.LLVMGetPointerAddressSpace(rty) != 4)
+      unsupported(t, "native emitter: imageblock_data returned ptr addrspace(%u)", L.LLVMGetPointerAddressSpace(rty));
+   const uint32_t align = MIN2(MAX2(ib->cell_bytes, 4), 16);
+   if (!ib->dims_known && !ib->shared) {
+      /* a thread's own cells: two, every call the first */
+      if (!ib->placed) {
+         t->scratch_size = ALIGN_POT(t->scratch_size, align);
+         if (t->scratch_size + 2 * ib->cell_bytes > 64 * 1024)
+            unsupported(t, "%u bytes of thread memory", t->scratch_size + 2 * ib->cell_bytes);
+         ib->base = t->scratch_size;
+         t->scratch_size += 2 * ib->cell_bytes;
+         ib->placed = true;
+      }
+      air_set(t, call, nir_imm_int(&t->top, (int)ib->base), AIR_SCRATCH, align);
+      return;
+   }
+   if (ib->scale < 0)
+      unsupported(t, "native emitter: an imageblock cell coordinate is not a linear function of a thread position, so the "
+                     "tile has no row stride that keeps every coordinate inside it and two of its cells would share one "
+                     "linearised index");
+   if (ib->scale_static)
+      unsupported(t, "an imageblock cell scale that a static initializer's global bounds (meta's statics are not ported)");
+   if (!ib->placed) {
+      uint64_t count;
+      if (ib->dims_known) {
+         count = (uint64_t)ib->dims[0] * ib->dims[1];
+         if (count > UINT32_MAX)
+            unsupported(t, "native emitter: imageblock cell count overflows");
+      } else {
+         /* native::imageblock::cell_capacity */
+         const uint64_t s2 = (uint64_t)ib->scale * (uint64_t)ib->scale;
+         count = MIN2(MIN2(1024ull * s2, UINT32_MAX), 16384u / MAX2(ib->cell_bytes, 1));
+         count = MAX2(count, 1);
+      }
+      if (count * ib->cell_bytes > 64 * 1024)
+         unsupported(t, "an imageblock of %llu cells", (unsigned long long)count);
+      t->shared_size = ALIGN_POT(t->shared_size, 16);
+      ib->base = t->shared_size;
+      ib->capacity = (uint32_t)count;
+      t->shared_size += (uint32_t)(count * ib->cell_bytes);
+      ib->placed = true;
+   }
+   nir_def *width = ib->dims_known ? nir_imm_int(b, (int)ib->dims[0])
+                                   : ib->scale == 1 ? air_ib_tg_width(t) : nir_imul_imm(b, air_ib_tg_width(t), ib->scale);
+   LLVMValueRef c = L.LLVMGetOperand(call, 0);
+   LLVMTypeRef cty = L.LLVMTypeOf(c);
+   if (L.LLVMGetTypeKind(cty) != TY_VECTOR)
+      unsupported(t, "native emitter: imageblock_data coordinate is not a vector");
+   if (L.LLVMGetTypeKind(L.LLVMGetElementType(cty)) != TY_INTEGER)
+      unsupported(t, "native emitter: imageblock_data coordinate is not integer");
+   if (L.LLVMGetVectorSize(cty) < 2)
+      unsupported(t, "native emitter: imageblock_data coordinate has fewer than two lanes");
+   nir_def *cv = air_def(t, c);
+   nir_def *x = nir_u2u32(b, nir_channel(b, cv, 0)), *y = nir_u2u32(b, nir_channel(b, cv, 1));
+   nir_def *index = nir_iadd(b, nir_imul(b, y, width), x);
+   _mesa_set_add(ib->cells, call);
+   air_set(t, call, nir_iadd_imm(b, nir_imul_imm(b, index, ib->cell_bytes), ib->base), AIR_SHARED, align);
+}
+
+/* the cell bytes at ptr as the slice write's texel (lower_imageblock_slice_write: the call's texel type, or the cell's
+ * at the other float width converted), then as the texture takes it (lower_imageblock_slice_write_texel: four 32-bit
+ * lanes, float lanes past the texel's 0, an integer texel of four lanes widened as the texture's signedness says) */
+static nir_def *
+air_ib_texel(struct air_tr *t, const char *name, const struct air_texture *x, nir_def *ptr)
+{
+   nir_builder *b = &t->b;
+   struct air_ib *ib = t->ib;
+   const char *suffix = strrchr(name, '.');
+   suffix = suffix ? suffix + 1 : name;
+   unsigned wl = 0, wbits = 0;   /* imageblock_slice_texel_type: none for an integer suffix */
+   {
+      const char *r = suffix;
+      unsigned lanes = 1;
+      if (*r == 'v') {
+         char *end;
+         lanes = (unsigned)strtoul(r + 1, &end, 10);
+         r = end;
+      }
+      if (lanes >= 1 && lanes <= 4 && (!strcmp(r, "f16") || !strcmp(r, "f32"))) {
+         wl = lanes;
+         wbits = !strcmp(r, "f16") ? 16 : 32;
+      }
+   }
+   nir_def *texel;
+   bool tfloat = ib->cell_float;
+   if (!wl || (ib->cell_float && wl == ib->cell_lanes && wbits == ib->cell_bits)) {
+      texel = nir_load_shared(b, ib->cell_lanes, ib->cell_bits, ptr, .base = 0, .align_mul = MIN2(ib->cell_bytes, 16));
+   } else if (ib->cell_float && wl == ib->cell_lanes && ib->cell_bits == (wbits == 32 ? 16 : 32)) {
+      /* the cell at the other float width, converted (MPS Lanczos keeps half4 cells and writes a float texture) */
+      texel = nir_load_shared(b, ib->cell_lanes, ib->cell_bits, ptr, .base = 0, .align_mul = MIN2(ib->cell_bytes, 16));
+      texel = wbits == 32 ? nir_f2f32(b, texel) : nir_f2f16(b, texel);
+   } else {
+      unsupported(t, "air.write_imageblock_slice_to_texture cannot view the cell as the texel type of %s", name);
+   }
+   if (x->base != GLSL_TYPE_FLOAT) {
+      if (texel->num_components != 4)
+         unsupported(t, "air.write_imageblock_slice_to_texture: non-float imageblock write with non-v4 texel");
+      if (tfloat)
+         unsupported(t, "air.write_imageblock_slice_to_texture: a float texel to an integer texture");
+      return texel->bit_size == 32 ? texel : x->base == GLSL_TYPE_INT ? nir_i2i32(b, texel) : nir_u2u32(b, texel);
+   }
+   if (!tfloat)
+      unsupported(t, "air.write_imageblock_slice_to_texture: unsupported texel component");
+   texel = nir_f2f32(b, texel);
+   if (texel->num_components == 4)
+      return texel;
+   nir_def *c[4];
+   for (unsigned i = 0; i < 4; i++)
+      c[i] = i < texel->num_components ? nir_channel(b, texel, i) : nir_imm_float(b, 0.0f);
+   return nir_vec(b, c, 4);
+}
+
+/* One texel of a slice write (lower_imageblock_slice_write_texel): the cell at ptr to coord, gated by the region
+ * (gate_imageblock_region_in_bounds: past the texture's size in x or y, the coordinate is all ones; an empty region
+ * writes the transparent zero) */
+static void
+air_ib_write_texel(struct air_tr *t, const char *name, struct air_texture *x, nir_def *ptr, nir_def *coord32,
+                   nir_def *region_x, nir_def *region_y)
+{
+   nir_builder *b = &t->b;
+   nir_deref_instr *d = air_texture_deref(t, x);
+   const unsigned nc = 2 + (x->array ? 1 : 0);
+   nir_def *dims = nir_image_deref_size(b, nc, 32, &d->def, nir_imm_int(b, 0), .image_dim = x->dim, .image_array = x->array);
+   nir_def *rg[2] = { region_x, region_y };
+   nir_def *fits = NULL, *empty = NULL;
+   for (unsigned axis = 0; axis < 2; axis++) {
+      nir_def *end = nir_iadd(b, nir_channel(b, coord32, axis), rg[axis]);
+      nir_def *ax_empty = nir_ieq_imm(b, rg[axis], 0);
+      nir_def *ax_fits = nir_uge(b, nir_channel(b, dims, axis), end);
+      fits = fits ? nir_iand(b, fits, ax_fits) : ax_fits;
+      empty = empty ? nir_ior(b, empty, ax_empty) : ax_empty;
+   }
+   nir_def *mask = nir_bcsel(b, fits, nir_imm_int(b, 0), nir_imm_int(b, -1));
+   nir_def *gated = nir_ior(b, coord32, nir_replicate(b, mask, nc));
+   nir_def *texel = air_ib_texel(t, name, x, ptr);
+   texel = nir_bcsel(b, empty, nir_imm_zero(b, 4, 32), texel);
+   nir_image_deref_store(b, &d->def, air_pad4(b, gated), nir_undef(b, 1, 32), texel, nir_imm_int(b, 0),
+                         .image_dim = x->dim, .image_array = x->array, .format = PIPE_FORMAT_NONE,
+                         .access = x->access | (x->heap_slot ? ACCESS_NON_UNIFORM : 0), .src_type = air_tex_type(x));
+}
+
+/* static_imageblock_region's constant_uvec2_components: a constant <2 x iN> size */
+static bool
+air_ib_const_uvec2(LLVMValueRef v, uint32_t out[2])
+{
+   if (L.LLVMIsAConstantAggregateZero(v)) {
+      out[0] = out[1] = 0;
+      return true;
+   }
+   if (!L.LLVMIsAConstantDataVector(v) && !L.LLVMIsAConstantVector(v))
+      return false;
+   for (unsigned i = 0; i < 2; i++) {
+      LLVMValueRef e = L.LLVMGetAggregateElement(v, i);
+      if (!e || !L.LLVMIsAConstantInt(e))
+         return false;
+      out[i] = (uint32_t)L.LLVMConstIntGetZExtValue(e);
+   }
+   return true;
+}
+
+/* air.write_imageblock_slice_to_texture_2d[_array](texture, cell, i1 sized, <2 x iN> 0, size, coordinate, [layer,] lod,
+ * i1 implicit, i32 access) */
+static void
+air_ib_slice_write(struct air_tr *t, const char *name, LLVMValueRef call, unsigned nargs)
+{
+   nir_builder *b = &t->b;
+   struct air_ib *ib = t->ib;
+   if (!ib)
+      unsupported(t, "%s without an explicit imageblock", name);
+   if (ib->why)
+      unsupported(t, "%s", ib->why);
+   const bool array = air_starts(name, "air.write_imageblock_slice_to_texture_2d_array.");
+   if (!array && !air_starts(name, "air.write_imageblock_slice_to_texture_2d."))
+      unsupported(t, "%s", name);
+   if (nargs < 6 + (array ? 2 : 1))
+      unsupported(t, "air.write_imageblock_slice_to_texture missing operands");
+   LLVMValueRef cell = L.LLVMGetOperand(call, 1), flag = L.LLVMGetOperand(call, 2), size = L.LLVMGetOperand(call, 4),
+                coord = L.LLVMGetOperand(call, 5), layer = array ? L.LLVMGetOperand(call, 6) : NULL,
+                lod = L.LLVMGetOperand(call, array ? 7 : 6);
+   struct air_texture *x = air_texture_of(t, L.LLVMGetOperand(call, 0), name);
+   if (!x->storage)
+      unsupported(t, "air.write_imageblock_slice_to_texture on a texture that is not access::write or read_write");
+   if (x->dim != GLSL_SAMPLER_DIM_2D || x->array != array)
+      unsupported(t, "%s on a texture of another shape", name);
+   if (!air_is_zero(lod))
+      unsupported(t, "a write to a level other than 0 of a storage texture");
+   if (!L.LLVMIsAConstantInt(flag))
+      unsupported(t, "an imageblock slice whose size is given or not at run time");
+   if (!_mesa_set_search(ib->cells, cell))
+      unsupported(t, "air.write_imageblock_slice_to_texture copies a block of cells, but its pointer does not index a "
+                     "threadgroup imageblock cell array");
+   LLVMTypeRef sty = L.LLVMTypeOf(size);
+   if (L.LLVMGetTypeKind(sty) != TY_VECTOR || L.LLVMGetVectorSize(sty) != 2 ||
+       L.LLVMGetTypeKind(L.LLVMGetElementType(sty)) != TY_INTEGER)
+      unsupported(t, "air.write_imageblock_slice_to_texture size operand is not a 2-lane integer vector");
+   bool sized = L.LLVMConstIntGetZExtValue(flag) != 0;
+   nir_def *rsize = NULL;   /* the region given at run time */
+   uint32_t rconst[2];
+   bool rstatic = false;
+   if (!sized && L.LLVMIsAUndefValue(size) && ib->sxy[0] >= 0 && ib->tptg && L.LLVMTypeOf(ib->tptg) == sty) {
+      /* whole_imageblock_extent: threads_per_threadgroup times the lane scales, in the size's type */
+      if (ib->sxy_static)
+         unsupported(t, "an imageblock lane scale that a static initializer's global bounds (meta's statics are not ported)");
+      nir_def *tp = air_def(t, ib->tptg);
+      nir_def *sc = nir_vec2(b, nir_imm_intN_t(b, ib->sxy[0], tp->bit_size), nir_imm_intN_t(b, ib->sxy[1], tp->bit_size));
+      rsize = nir_u2u32(b, nir_imul(b, tp, sc));
+      sized = true;
+   } else if (sized && !L.LLVMIsAUndefValue(size)) {
+      /* imageblock_region_is_explicit: a constant region is static (static_imageblock_region) */
+      rstatic = air_ib_const_uvec2(size, rconst);
+      if (!rstatic)
+         rsize = nir_u2u32(b, air_def(t, size));
+   }
+   /* else (no size flag, or an undef size): the whole imageblock at the threadgroup's extent (never a static region on
+    * the road: the local size is the pipeline's) */
+   nir_def *coord32 = air_int32(t, coord);
+   if (coord32->num_components < 2)
+      unsupported(t, "air.write_imageblock_slice_to_texture copies a block to a texture whose destination coordinate has "
+                     "%u component(s)", coord32->num_components);
+   coord32 = nir_trim_vector(b, coord32, 2);
+   nir_def *layer32 = array ? air_int32(t, layer) : NULL;
+   if (rstatic && (uint64_t)rconst[0] * rconst[1] <= 1) {
+      /* one texel (imageblock_slice_region_is_one_texel): the cell at the coordinate, gated by the region */
+      nir_def *c = layer32 ? air_append(b, coord32, layer32) : coord32;
+      air_ib_write_texel(t, name, x, air_def(t, cell), c, nir_imm_int(b, (int)rconst[0]), nir_imm_int(b, (int)rconst[1]));
+      return;
+   }
+   /* rewrite_block_copy: the block's cells from cell 0, a row of the block a row of cells, each to its texel */
+   nir_def *width, *total;
+   bool multi_row = true;
+   if (rstatic) {
+      if ((uint64_t)rconst[0] * rconst[1] > ib->capacity)
+         unsupported(t, "air.write_imageblock_slice_to_texture copies a %ux%u block, but the imageblock holds %u cells, so "
+                        "the block names cells that do not exist", rconst[0], rconst[1], ib->capacity);
+      multi_row = rconst[1] > 1;
+      width = nir_imm_int(b, (int)rconst[0]);
+      total = nir_imm_int(b, (int)(rconst[0] * rconst[1]));
+   } else if (rsize) {
+      width = nir_channel(b, rsize, 0);
+      total = nir_imul(b, width, nir_channel(b, rsize, 1));
+   } else {
+      /* the threadgroup's extent times the cell scale the row stride carries (emitted_tile_cell_scale) */
+      const uint32_t s = ib->dims_known ? 1 : (uint32_t)ib->scale;
+      nir_def *ls = nir_load_workgroup_size(b);
+      nir_def *w = nir_channel(b, ls, 0), *h = nir_channel(b, ls, 1);
+      if (s != 1) {
+         w = nir_imul_imm(b, w, s);
+         h = nir_imul_imm(b, h, s);
+      }
+      width = w;
+      total = nir_imul(b, w, h);
+   }
+   nir_def *stride = ib->dims_known ? nir_imm_int(b, (int)ib->dims[0])
+                                    : ib->scale == 1 ? air_ib_tg_width(t) : nir_imul_imm(b, air_ib_tg_width(t), ib->scale);
+   /* the loop as unstructured blocks (nir_lower_goto_ifs structures them) */
+   nir_variable *ctr = nir_local_variable_create(t->impl, glsl_uint_type(), "ib_copy");
+   nir_store_var(b, ctr, nir_imm_int(b, 0), 1);
+   nir_block *head = air_new_block(t), *body = air_new_block(t), *done = air_new_block(t);
+   nir_goto(b, head);
+   b->cursor = nir_after_block(head);
+   nir_def *i = nir_load_var(b, ctr);
+   nir_def *dx = multi_row ? nir_umod(b, i, width) : i;
+   nir_def *dy = multi_row ? nir_udiv(b, i, width) : nir_imm_int(b, 0);
+   nir_def *index = multi_row ? nir_iadd(b, nir_imul(b, dy, stride), dx) : dx;
+   nir_def *in_range = nir_iand(b, nir_ult(b, i, total), nir_ult_imm(b, index, ib->capacity));
+   nir_goto_if(b, body, in_range, done);
+   b->cursor = nir_after_block(body);
+   nir_def *ptr = nir_iadd_imm(b, nir_imul_imm(b, index, ib->cell_bytes), ib->base);
+   nir_def *tc = nir_iadd(b, coord32, nir_vec2(b, dx, dy));
+   if (layer32)
+      tc = air_append(b, tc, layer32);
+   air_ib_write_texel(t, name, x, ptr, tc, nir_imm_int(b, 1), nir_imm_int(b, 1));
+   nir_store_var(b, ctr, nir_iadd_imm(b, i, 1), 1);
+   nir_goto(b, head);
+   b->cursor = nir_after_block(done);
+}
+
 static void
 air_call(struct air_tr *t, LLVMValueRef call)
 {
@@ -8271,6 +9315,26 @@ air_call(struct air_tr *t, LLVMValueRef call)
       nir_def *v = nir_load_push_constant(b, 2, 32, nir_imul_imm(b, safe, 8), .base = 96, .range = 64);
       t->sample_positions = true;
       air_set(t, call, nir_bcsel(b, within, v, nir_imm_zero(b, 2, 32)), AIR_VALUE, 0);
+      return;
+   }
+
+   /* round 20: a kernel's explicit imageblock (air_ib_data, air_ib_slice_write); its extent as the translator gives it
+    * (dispatch_texture.rs lower_get_imageblock_extent: the local size's specialization constant, at the result's width) */
+   if (!strcmp(name, "air.imageblock_data")) {
+      air_ib_data(t, call);
+      return;
+   }
+   if (air_starts(name, "air.write_imageblock_slice_to_texture") && !returns) {
+      air_ib_slice_write(t, name, call, nargs);
+      return;
+   }
+   if ((!strcmp(name, "air.get_imageblock_width") || !strcmp(name, "air.get_imageblock_height")) && returns && !nargs &&
+       t->stage == NVMTL_AIR_NIR_STAGE_KERNEL && !t->ib_zero) {
+      const struct air_type et = air_type_of(t, rlty);
+      if (et.is_float || et.is_pointer || et.components != 1)
+         unsupported(t, "%s that does not give one integer", name);
+      nir_def *e = nir_channel(b, nir_load_workgroup_size(b), name[strlen("air.get_imageblock_")] == 'h');
+      air_set(t, call, air_resize(b, e, et.bits, false), AIR_VALUE, 0);
       return;
    }
 
@@ -14342,7 +15406,7 @@ air_reflect(struct air_tr *t, LLVMValueRef args_node)
          if (!have_inst)
             inst_type = air_rf_string_after(&x, "air.arg_type_name");
          have_inst = true;
-      } else if (kernel && t->ib_zero && !strcmp(role, "imageblock")) {
+      } else if (kernel && (t->ib_zero || t->ib) && !strcmp(role, "imageblock")) {
          /* round 19: a tile function's implicit imageblock binds nothing (the translator reflects it in
           * imageblock_layouts and implicit_imageblock_attachments, which no reader of the plugin's takes) */
       } else if (!strcmp(role, "indirect_buffer") || !strcmp(role, "render_target") || !strcmp(role, "stage_in") ||
@@ -15191,6 +16255,7 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
       if (req->flags & (NVMTL_AIR_NIR_REFLECT | NVMTL_AIR_NIR_ARGBUF))
          air_rf_before_passes(t);
       air_dd_before_passes(t);
+      air_ib_before_passes(t);
       if (req->flags & NVMTL_AIR_NIR_ARGBUF)
          t->ab_texcalls = air_ab_texcalls(t);
       const char *dump_fc = getenv("NVMTL_AIR_NIR_DUMP_FC");   /* the module once the function constants are in */

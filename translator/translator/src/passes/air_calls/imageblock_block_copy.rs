@@ -52,7 +52,8 @@ fn find_block_copy_call(
                     continue
                 }
                 Some(_) => {}
-                None if !imageblock_region_is_explicit(ctx, &args) => continue,
+                // the whole imageblock at a run-time local size: copied as a block too (rewrite_block_copy), where
+                // the one-cell slice writer would write the calling invocation's texel alone
                 None => {}
             }
             return Some(BlockCopySite {
@@ -234,6 +235,38 @@ fn rewrite_block_copy(ctx: &mut Ctx, entry_idx: usize, site: BlockCopySite) -> R
     let one = ctx.const_uint(1);
     let (total, width_id) = match region {
         Some([width, height]) => (ctx.const_uint(width * height), ctx.const_uint(width)),
+        None if !imageblock_region_is_explicit(ctx, &args) => {
+            // the whole imageblock: the threadgroup's extent (the local size's specialization constants, as
+            // air.get_imageblock_width/height read it) times the cell scale its row stride carries
+            let scale = emitted_tile_cell_scale(ctx, args[1]).ok_or_else(|| {
+                "air.write_imageblock_slice_to_texture copies the whole imageblock, but its cell index \
+                 carries no cell scale, so the imageblock's extent is unknown"
+                    .to_string()
+            })?;
+            let local = ctx.kernel_local_size_ids();
+            let mut axes = [local[0], local[1]];
+            if scale != 1 {
+                let scale_id = ctx.const_uint(scale);
+                for axis in &mut axes {
+                    let id = ctx.module.fresh_id();
+                    split.prefix.push(Instruction::new(
+                        Op::IMul,
+                        Some(uint),
+                        Some(id),
+                        vec![Operand::IdRef(*axis), Operand::IdRef(scale_id)],
+                    ));
+                    *axis = id;
+                }
+            }
+            let total = ctx.module.fresh_id();
+            split.prefix.push(Instruction::new(
+                Op::IMul,
+                Some(uint),
+                Some(total),
+                vec![Operand::IdRef(axes[0]), Operand::IdRef(axes[1])],
+            ));
+            (total, axes[0])
+        }
         None => {
             let region32 = if scalar_bit_width(ctx, region_ty) == 32 {
                 args[4]
