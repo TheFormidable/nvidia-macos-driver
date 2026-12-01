@@ -1,5 +1,55 @@
 # Changelog
 
+## 3.0.49
+
+**Plan-2 on the Mac** (not released; packaged and signed for the owner's RTX 5050, not installed). On top of 3.0.48.
+Shared events between processes and framebuffer fetch read directly (also in WindowServer) are on by default, each
+with one way back; Metal's debug layer sees a visible function table as one; the interlock probe measured what the
+card's ordering ticket is. NVK, its ABI (13) and the translator do not change.
+
+### What changed
+
+- **Shared events between processes**: `-newSharedEventHandle` answers a handle over an IOSurfaceSharedEvent (it
+  answered nil) and `-newSharedEventWithHandle:` opens one in another process; a signal from either process, from the
+  CPU or a command buffer, wakes the listeners, CPU waits and waiting command buffers of both. Test:
+  `tools/metal-events/run_shared_event_test.sh` (both roads, the escape, and a build without the wake whose waiting
+  command buffer never completes).
+- **Framebuffer fetch read directly with fetch off** (WindowServer's default): a pipeline whose fragment reads
+  `[[color(n)]]` reads the attachment its pass has written so far, as a sampled image behind a barrier, instead of zeros;
+  small triangle lists are split as with fetch on; a linear attachment beside a tiled one is read through the pass's
+  tiled stand-ins (a pass a reading pipeline joins is begun again through them). Core Animation's in-place functions
+  (InPlaceSover, InPlaceAlphaUnpremultiply, InPlaceColorOrClampEDR), its EDR scale, path blits' coverage masks and
+  backdrop copies read zeros before. Passes and pipelines that do not read are unchanged; fetch by copies is kept.
+  Tests: `tools/fetch-direct` (ten cases on both roads, each reading case failing with the escape; the cost of 200
+  reading draws: about 5 us per draw over zeros, the same as fetch on's input attachments, against 19-69 us with copies).
+- **Metal's debug layer**: a kernel's `visible_function_table` argument is reflected as a table binding (it was the
+  8-byte buffer the library's text reads it through, and a linked kernel was reflected as the linked module: "incorrect
+  Buffer binding at index 3" at every dispatch of `vft_k`, `vft_h`, `vft_tex`). Test: `tools/debug-layer` (vft checks).
+- **Raster order groups, measured, not built** (`tools/vk-interlock`, stage 5): the card's ordering ticket counts per
+  2x2 quad by conflict batches (several primitives per batch, gaps per pixel, arrivals out of ticket order, starting
+  values that persist across renders); no exact wait is built on it, so NVK offers no fragment shader interlock and
+  `areRasterOrderGroupsSupported` stays NO. `docs/notes/plan2-progress.md` has the numbers.
+- New switches: the two ways back below.
+
+### The ways back
+
+| Way back | Kind | What it does |
+|---|---|---|
+| `NVMTL_SHARED_EVENT_HANDLES=0` | settings file | Every shared event stays in its process; both handle calls answer nil, as in 3.0.48 |
+| `NVMTL_FETCH_DIRECT=0` | settings file | With framebuffer fetch off (WindowServer) a `[[color(n)]]` read sees zeros, as in 3.0.48 |
+
+### What ran where
+
+On the card at the round's last code (2026-12-01; the running kernel side 3.0.45; the four fault counters unchanged
+before and after every run of the full set, at 0/2/0/1 since one probe run of the interlock measurement held the GPU
+past its fence and NVRM's watchdog recovered the probe's own channel; WindowServer logged no GPU line): 218 tests on the
+road and 217 on the SPIR-V road, robust compute 115 of 115 on both, 83 render dumps the same, plugin_run's fetch tests
+with fetch read directly, with zeros and with copies on both roads, the WindowServer marker scripts passing;
+`tools/fetch-direct` (ten cases, both roads, each reading case failing with the escape), the shared-event test with its
+control, `tools/debug-layer` 9 of 9 on both roads and `vft_k`, `vft_h`, `vft_tex` under Metal's debug layer with no
+binding message; host tests of the change passing. Sweeps (NVK and the translator unchanged): every summary the same
+as 3.0.47's.
+
 ## 3.0.48
 
 **Plan-1 on the Mac** (not released; packaged for the owner's RTX 5050). On top of 3.0.47: measurements for the

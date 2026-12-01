@@ -3036,6 +3036,21 @@ decided, 31 asking); the desktop's 456 records equal, 1 asking, 49 decided by th
 plugin form 4,652 equal, 57 different (the reflections made without constants), 14 not reflected, 19 refused, 10
 decided; no kept answer different anywhere. The fault counters stayed 0.
 
+## Framebuffer fetch read directly with fetch off (plan-2, 3.0.49)
+
+The road changed in one place. With framebuffer fetch off (WindowServer, or `NVMTL_NO_FBFETCH=1`) and copies off, a
+fragment that reads `[[color(n)]]` used to read the zeroed dummy image (`fetch_zero`) on both roads. Now it reads the
+open pass's own colour attachment (`nvmtl_fetch_direct_on`, plugin/nvmtl_vk.c): the plugin asks the frontend with
+`NVMTL_AIR_NIR_FETCH_COPY` (version 13) as it does for fetch by copies (`nvmtl_vk_fetch_texture_active` in
+`nvmtl_air_nir_flags` and `nvmtl_air_nir_fetch_ok`), so the road's module reads a sampled 2D image at set 3, binding
+192 + n, at the pixel, the same module as the SPIR-V road's rewrite (`nvmtl_spirv_fetch_to_texture`); the pipeline's
+`fetch_direct` mask then makes the draw bind the pass's colour views there (`nvmtl_fdirect_set`, `GENERAL`) behind the
+by-region barrier with a shader read as its destination access, and split small triangle lists. An NVK older than
+version 13 leaves such a pipeline to the SPIR-V road. `NVMTL_FETCH_DIRECT=0` gives the zeros again; NVK, its ABI (13),
+the frontend and the translator do not change. Tests: tools/fetch-direct (both roads), plugin_run's `r_fetch`,
+`r_fetch_mrt`, `r_fetch_noatt` and `r_rog` with `NVMTL_NO_FBFETCH=1` (their references now read the attachments).
+docs/notes/plan2-progress.md has the measurements.
+
 ## Phases
 
 The sections above are the record, round by round, and each keeps the numbers of its day. This is where the phases
