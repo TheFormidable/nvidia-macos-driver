@@ -2125,6 +2125,49 @@ rk23b_check(struct rrun *r)
 /* ---- r_k23c (round 23, piece 3): a disabled texture passed to a helper that samples it under a state bit ---------- */
 static const struct fcset fc_k23c = { 2, { { 0, 1, { 0 } }, { 1, 4, { 0x00, 0x00, 0x00, 0x00 } } } };
 
+/* ---- r_k23e (round 23, piece 5a): a point coordinate under a gate the translator keeps; buffers beside it ------- */
+static const struct fcset fc_k23e = { 4, { { 0, 1, { 0 } }, { 1, 1, { 1 } }, { 2, 1, { 2 } }, { 3, 1, { 0 } } } };
+static uint32_t rk23e_w[4];
+static float rk23e_d[8], rk23e_e[16];
+static void
+rk23e_setup(struct rrun *r)
+{
+   rpt_setup(r);
+   memset(rk23e_w, 0, sizeof rk23e_w);
+   rk23e_w[0] = rnd() % 16;
+   for (unsigned i = 0; i < 8; i++)
+      rk23e_d[i] = (float)(rnd() % 64) * 0.015625f;
+   for (unsigned i = 0; i < 16; i++)
+      rk23e_e[i] = (float)(rnd() % 64) * 0.015625f;
+   r->fbuf[0] = rbuf(rk23e_w, sizeof rk23e_w);
+   r->fbuf[3] = rbuf(rk23e_d, sizeof rk23e_d);
+   r->fbuf[4] = rbuf(rk23e_e, sizeof rk23e_e);
+}
+static bool
+rk23e_check(struct rrun *r)
+{
+   /* the translator's module: the point coordinate an OpUndef (the gate true by the constants: 0, 1, 2, 0), added to z
+    * and w, which are not checked (the dumps of the two roads are compared byte for byte); x and y the buffers' values */
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const float *want = clear_col;
+         unsigned n = 4;
+         float v[4] = { 0, 0, 0, 1 };
+         for (unsigned i = 0; i < 4; i++) {
+            const float x0 = rpt_px[2 * i] - 4, y0 = rpt_px[2 * i + 1] - 4;
+            if (px >= x0 && px < x0 + 8 && py >= y0 && py < y0 + 8) {
+               v[0] = rk23e_d[(2 * i) & 7u];
+               v[1] = rk23e_e[rk23e_w[0] & 15u];
+               want = v;
+               n = 2;
+            }
+         }
+         if (!rwant(r, 0, px, py, want, n, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_k23d (round 23, piece 4): a raw buffer of segments searched through a pointer phi, kept ------------------ */
 static const struct fcset fc_k23d = { 1, { { 0, 4, { 0x00, 0x00, 0x00, 0x00 } } } };
 struct rk23d_seg { int32_t count; float recip_n, p1[2], p2[2], p3[2]; };
@@ -3805,6 +3848,14 @@ static const struct rtest rtests[] = {
      "select recurrence, the reading picked by a bit of a state a function constant gives; the search survives and its "
      "middle's offset is data, so the translator keeps the segments, and with round 23's piece 4 the road decides the "
      "same and reads them through their descriptor (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", .road = true },
+   { "r_k23e", "r_k23e", "rk23e_vs", "rk23e_fs", { F32 }, NOC, MTLPrimitiveTypePoint, 0, 4, 1, 0, &fc_k23e, NULL,
+     rk23e_setup, rk23e_check, "1e-6 (copies); CoreAnimation's fixed_frag_lpf_cpf arguments as a point draw: a "
+     "[[point_coord]] under a function-constant gate the static initializer computes through a phi, which the "
+     "translator keeps and so binds no point coordinate (an OpUndef, the gate true by the constants; z and w, which "
+     "it reaches, not checked: compare the two roads' dumps), and two device "
+     "buffers beside it, one indexed from a varying (not kept), one from the constant buffer (kept): with round 23's "
+     "piece 5a the road reads an undef too and decides both buffers (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)",
+     .road = true },
    { "r_k18c", "r_k18c", "rk18c_vs", "rk18c_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk18c_setup,
      rk18c_check, "1e-6 (exact sums); a device buffer passed, as the entry's argument itself, to a helper with branches "
      "and a loop (not inlined by Apple's compiler) that reads it at the loop's counter and a constant: the emitter passes "

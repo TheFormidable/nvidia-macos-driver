@@ -2348,6 +2348,9 @@ air_amplification_count(struct air_tr *t)
 }
 
 /* A vertex or fragment function's argument that is a stage input or a builtin: true when a is one */
+static int air_k18_gate(struct air_tr *t, LLVMValueRef node);
+static bool air_k23_sysval(const char *kind);
+
 static bool
 air_bind_stage_input(struct air_tr *t, const struct air_arg *a, unsigned i)
 {
@@ -2358,6 +2361,24 @@ air_bind_stage_input(struct air_tr *t, const struct air_arg *a, unsigned i)
    LLVMTypeRef lty = L.LLVMTypeOf(a->param);
    if (vs && t->tess && air_bind_tess_input(t, a))
       return true;
+   /* Round 23, piece 5a: a system value under a function-constant gate is bound only where the translator binds it.
+    * meta/mod.rs present_system_value_role (fragment and vertex parses) drops it unless metadata_enabled_by_default (its
+    * gate global has a static value, not 0); specialize_function_constant_metadata disables one whose value is 0;
+    * stage_input then gives the parameter no role: a ZeroValue, which is const_zero's OpUndef (stage_input/layout.rs).
+    * So with a gate the translator keeps (air_k18_gate -1: a value the static initializer computes through a phi,
+    * CoreAnimation's has_point_coord) or disables, the translator's module reads an undefined value whatever the gate's
+    * value at run time (spirv_to_nir: an undef), and so does this one (it read the system value where the gate's own
+    * value was 1: r_k23e's points, real coordinates on the road and NaN on the SPIR-V road). Where the translator's value
+    * is not known here (-2), as before. The system values are meta's AIR_SYSTEM_VALUE_ROLES and execution-group roles
+    * (air_k23_sysval). */
+   if ((vs || fs) && !t->tess && a->fc_node && air_k23_sysval(k)) {
+      const int tr = air_k18_gate(t, a->fc_node);
+      const struct air_type zt = air_type_of(t, lty);
+      if ((tr == 0 || tr == -1) && !air_is_aggregate(lty) && !zt.is_pointer && zt.components <= 4) {
+         air_set(t, a->param, nir_undef(b, zt.components, zt.bits), AIR_VALUE, 0);
+         return true;
+      }
+   }
    /* Round 13: [[amplification_id]] and [[amplification_count]] of a pipeline that is not amplified, as the translator
     * reads them with its vertex_amplification_count 1 (stage_input/mod.rs: the count the constant 1, the id the constant
     * 0): the plugin takes no amplified pipeline on the road (nvmtl_air_nir_render_wanted; the SPIR-V road's are the
@@ -7184,6 +7205,77 @@ air_k23_resolve_null(struct air_tr *t, struct set *insts, LLVMValueRef entry, LL
    return v && L.LLVMIsAArgument(v) ? v : NULL;
 }
 
+/* an AIR system value as meta/mod.rs reads one (air_role_is_system_value: AIR_SYSTEM_VALUE_ROLES, or an execution-group
+ * role: [dispatch_]thread_index_in_G, G_index_in_threadgroup, Gs_per_threadgroup, threads_per_G for G quadgroup or
+ * simdgroup), its "air." kind */
+static bool
+air_k23_sysval(const char *kind)
+{
+   if (!kind || !air_starts(kind, "air."))
+      return false;
+   static const char *const sysval[] = {
+      "amplification_count", "amplification_id", "barycentric_coord", "base_instance", "base_vertex",
+      "dispatch_threads_per_threadgroup", "front_facing", "instance_id", "patch_id", "point_coord", "position",
+      "position_in_patch", "primitive_id", "render_target_array_index", "sample_id", "sample_mask_in",
+      "thread_index_in_threadgroup", "thread_position_in_grid", "thread_position_in_threadgroup",
+      "threadgroup_position_in_grid", "threadgroups_per_grid", "threads_per_grid", "threads_per_threadgroup", "vertex_id",
+      "viewport_array_index",
+   };
+   const char *role = kind + 4;
+   for (unsigned i = 0; i < ARRAY_SIZE(sysval); i++)
+      if (!strcmp(role, sysval[i]))
+         return true;
+   const char *m = air_starts(role, "dispatch_") ? role + 9 : role;
+   static const char *const groups[] = { "quadgroup", "simdgroup" };
+   for (unsigned g = 0; g < ARRAY_SIZE(groups); g++) {
+      char a[64], b[64], d[64], e[64];
+      snprintf(a, sizeof a, "thread_index_in_%s", groups[g]);
+      snprintf(b, sizeof b, "%s_index_in_threadgroup", groups[g]);
+      snprintf(d, sizeof d, "%ss_per_threadgroup", groups[g]);
+      snprintf(e, sizeof e, "threads_per_%s", groups[g]);
+      if (!strcmp(m, a) || !strcmp(m, b) || !strcmp(m, d) || !strcmp(m, e))
+         return true;
+   }
+   return false;
+}
+
+/* Round 23, piece 5a: a fragment function's argument whose function-constant gate the translator keeps (air_tx_gate -1:
+ * static_init_int_global_values gives its global no value, CoreAnimation's has_dest_2 and has_point_coord, which the
+ * static initializer computes through a phi). specialize_function_constant_metadata then leaves the node as it is
+ * ("air.function_constant" stays), and meta/mod.rs's fragment parse binds it by primary_role, which skips the
+ * "function_constant" marker: the kind after the gate, bound whatever the gate's value at run time, except a system value
+ * (present_system_value_role: AIR_SYSTEM_VALUE_ROLES or an execution-group role, dropped where
+ * metadata_enabled_by_default is false, as it is for a gate global without a value), which no role binds: stage_input's
+ * last arm, ZeroValue (const_zero: an OpUndef) for a value. Returns 1 (bound as its kind), 0 (ZeroValue) or -1 (not
+ * ported: a kind whose binding reads a location this does not read: a texture, sampler or buffer whose location is not a
+ * literal) */
+static int
+air_k23_kept_gate(LLVMValueRef *ops, unsigned c, unsigned first)
+{
+   const char *kind = first > 0 && first - 1 < c ? air_md_string(ops[first - 1]) : NULL;
+   if (!kind || !air_starts(kind, "air."))
+      return -1;
+   if (air_k23_sysval(kind))
+      return 0;
+   if (!strcmp(kind, "air.fragment_input"))
+      return 1;   /* FragRole::Varying */
+   if (!strcmp(kind, "air.render_target") || !strcmp(kind, "air.texture") || !strcmp(kind, "air.sampler") ||
+       !strcmp(kind, "air.buffer")) {
+      /* ColorInput(render_target_location), Texture(variant_texture_slot), Sampler, Buffer(location_index_with_static):
+       * ported where the location is a literal (a global's location is read through static values not followed here) */
+      uint64_t n;
+      if (!strcmp(kind, "air.render_target"))
+         return first < c && air_md_int(ops[first], &n) ? 1 : -1;
+      for (unsigned q = first; q + 1 < c; q++) {
+         const char *key = air_md_string(ops[q]);
+         if (key && !strcmp(key, "air.location_index"))
+            return air_md_int(ops[q + 1], &n) ? 1 : -1;
+      }
+      return -1;
+   }
+   return -1;
+}
+
 /* Round 23, piece 3: the uses of a disabled texture argument the port follows (RenderBox's primitive_image passes its
  * noise texture, under image_dither, to Image::sample, which samples it in a block the shader state decides). The
  * translator binds it as meta's variant_absent_texture (meta/mod.rs: a texture whose function-constant gate
@@ -7378,6 +7470,7 @@ air_dd_before_passes(struct air_tr *t)
          const char *k16_kind = kind;
          unsigned k16_first = 2;
          int k16_present = 1;
+         bool k23_undef = false;   /* round 23, piece 5a: a system value the translator binds to an OpUndef */
          if (!strcmp(kind, "air.function_constant")) {
             k16_present = -1;
             if (c >= 4 && air_md_string(ops[3]) && t->k18) {
@@ -7386,6 +7479,10 @@ air_dd_before_passes(struct air_tr *t)
                const int tr = air_k18_gate(t, ops[2]);
                if (tr >= 0 && tr == air_fc_arg_present(t, &fa))
                   k16_present = tr;
+               else if (tr == -1 && stage == 2) {
+                  k16_present = air_k23_kept_gate(ops, c, 4);   /* round 23, piece 5a: a gate the translator keeps */
+                  k23_undef = k16_present == 0;
+               }
                k16_kind = air_md_string(ops[3]);
                k16_first = 4;
             }
@@ -7412,9 +7509,16 @@ air_dd_before_passes(struct air_tr *t)
                   used = L.LLVMGetIncomingValue(user, q) == kp &&
                          air_k18_incoming(t, L.LLVMGetIncomingBlock(user, q), L.LLVMGetInstructionParent(user));
             }
-         if (k16_present == 0 && value)
+         if (k16_present == 0 && value && !k23_undef)
             air_k18_add_zero(t, kp);
-         if (k16_present < 0 || used) {
+         if (k23_undef && value) {
+            /* round 23, piece 5a: stage_input's ZeroValue is const_zero, an OpUndef (stage_input/layout.rs): a global id,
+             * no data to data_dependent, and no constant to prune_constant_cfg's forward_eval (its constants are the
+             * OpConstant* ones), so not the zero a disabled argument's reads fold with: read as a stage input is (not
+             * data, folded nowhere, its ids counted over: K16_INPUT_IDS for the one id) */
+            _mesa_set_add(k16_inputs, kp);
+            k16_args++;
+         } else if (k16_present < 0 || used) {
             k16_ok = false, t->k18_arg = ralloc_asprintf(t->mem, "%s %u", used ? "a disabled argument used" :
                                                          "a gated argument whose gate is not known", (unsigned)index);
          } else if (k16_present == 0) {
@@ -7423,6 +7527,13 @@ air_dd_before_passes(struct air_tr *t)
                                            !strcmp(k16_kind, "air.patch_id") || !strcmp(k16_kind, "air.position_in_patch")
                                          : stage == 2 && (!strcmp(k16_kind, "air.fragment_input") ||
                                                           !strcmp(k16_kind, "air.position")))) {
+            _mesa_set_add(k16_inputs, kp);
+            k16_args++;
+         } else if (value && stage == 2 && !strcmp(k16_kind, "air.point_coord") &&
+                    L.LLVMGetTypeKind(L.LLVMTypeOf(kp)) == TY_VECTOR && L.LLVMGetVectorSize(L.LLVMTypeOf(kp)) == 2 &&
+                    L.LLVMGetTypeKind(L.LLVMGetElementType(L.LLVMTypeOf(kp))) == TY_FLOAT) {
+            /* round 23, piece 5a: [[point_coord]] as stage_input binds it, a float2 only (another type the translator
+             * refuses): ParamBinding::LoadVar of the PointCoord Input variable, an OpLoad of an Input, not data */
             _mesa_set_add(k16_inputs, kp);
             k16_args++;
          } else if (value && stage == 2 && !strcmp(k16_kind, "air.render_target")) {
@@ -7457,8 +7568,13 @@ air_dd_before_passes(struct air_tr *t)
       if (!strcmp(kind, "air.function_constant") && c >= 4 && air_md_string(ops[3])) {
          struct air_arg fa = { 0 };
          fa.fc_node = ops[2];
-         if (air_fc_arg_present(t, &fa) == 0)
+         if (air_fc_arg_present(t, &fa) == 0) {
+            /* round 23, piece 5a: a [[color(n)]] input whose gate the translator keeps is its ColorInput (an image
+             * read: data) whatever this frontend's own value of the gate (air_k23_kept_gate) */
+            if (stage == 2 && t->k18 && !strcmp(air_md_string(ops[3]), "air.render_target") && air_k18_gate(t, ops[2]) == -1)
+               _mesa_set_add(p.sources, L.LLVMGetParam(f, (unsigned)index));
             continue;
+         }
          kind = air_md_string(ops[3]);
          first = 4;
       }
