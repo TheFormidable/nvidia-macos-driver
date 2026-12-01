@@ -1,5 +1,28 @@
 # Changelog
 
+## 3.0.48
+
+**Plan-1 on the Mac** (not released; packaged for the owner's RTX 5050). On top of 3.0.47: measurements for the
+companion plan (raster order groups, framebuffer fetch in WindowServer, shared events, the IO command queue, Metal's
+debug layer), and the plugin's answers Metal's debug layer found wrong. NVK, its ABI (13) and the translator do not
+change.
+
+### What changed
+
+- **Metal's debug layer** (`MTL_DEBUG_LAYER=1`) runs over the driver: the device sets up `-featureQueries` as Apple's
+  drivers do (`-initFeatureQueries`; it answered nil, and the layer aborted the process at the first texture made from
+  a buffer), a texture answers `-numFaces` (copies to or from slice 0 were "slice(0) must be < (0)"), a texture
+  argument is reflected with its own type (2D arrays, 3D, cube arrays, multisampled, 1D and buffer textures were all
+  reflected as 2D: the texture shape is an object, not a string), and a command buffer answers `-isCommitted`.
+- Tests: `tools/debug-layer` (the four answers, both roads), `tools/metal-events/io_queue_test.m`
+  (`MTLIOCommandQueue`: raw and LZ4 files into buffers and a texture; it already works, through Metal's own
+  implementation over the driver's queue and shared event). `plugin_run` wraps its device in the debug layer with
+  `MTL_DEBUG_LAYER=1` and no longer dispatches a kernel whose argument buffer could not be encoded.
+- Measured, not built: ordering on the card (`tools/vk-interlock`), framebuffer fetch in WindowServer, shared events
+  between processes (an IOSurfaceSharedEvent behind the handle passes a two-process test; whether it ships on by default
+  is the owner's decision, see `docs/notes/plan1-progress.md`).
+- No new switch.
+
 ## 3.0.47
 
 **AIR to NIR, round 23** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.46. The
