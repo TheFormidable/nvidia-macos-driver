@@ -241,6 +241,7 @@ env	NVMTL_FC_FAIL_DUMP	diag	unset	2.9	-	unreviewed
 env	NVMTL_FC_REFUSAL_MEMO	escape	on (NVMTL_FC_REFUSAL_MEMO=0: every request for a function-constant variant goes to the translator, so the re-translate FAILED line and the NVMTL_FC_FAIL_DUMP and NVMTL_FC_DUMP_ALL files come back on every repeat, as in 3.0.5)	3.0.6	3.2	A function-constant variant the translator refused is remembered for the process and answered with the same refusal without being translated again; the rest of the variant cache does not depend on it (NVMTL_FCCACHE_OFF turns the whole cache off, this memory included).
 env	NVMTL_FC_SPEC	dev	unset	2.9	-	unreviewed
 env	NVMTL_FETCH_COPY	dev	unset	2.9	-	unreviewed
+env	NVMTL_FETCH_DIRECT	escape	on (NVMTL_FETCH_DIRECT=0 in the settings file: with framebuffer fetch off, in WindowServer or with NVMTL_NO_FBFETCH=1, a [[color(n)]] read sees zeros, as in 3.0.48)	3.0.49	3.2	With framebuffer fetch off (WindowServer's default) a fragment shader that reads its colour attachments ([[color(n)]]) reads what the earlier draws of its pass wrote, as a sampled image of the pass's own attachment behind a barrier; passes and pipelines that do not read are as before. Core Animation's in-place functions, its EDR scale, path blits' coverage masks and backdrop copies read zeros without it.
 env	NVMTL_FETCH_SPLIT_MAX	dev	unset	2.9	-	unreviewed
 env	NVMTL_FETCH_UNORDERED	dev	unset	2.9	-	unreviewed
 env	NVMTL_FORMAT_TWIN	dev	unset	2.9	-	unreviewed

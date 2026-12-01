@@ -4457,6 +4457,27 @@ static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
     if (cr) { static _Atomic unsigned said; if (atomic_fetch_add(&said, 1) < 4) nvlog("encoder: a fetch copy failed - the draw is skipped"); return NO; }
     return YES;
 }
+// Framebuffer fetch read directly (nvmtl_vk.c, nvmtl_fetch_direct_on): a reading pipeline joined a pass that a pipeline
+// that does not read began, and the pass has a linear colour attachment NVK draws through a hidden tiled shadow (beside a
+// tiled, depth or unaligned attachment), which a read of the linear image would not see. The pass ends (NVK's shadow goes
+// back to the linear image) and begins again with this pipeline, every attachment loaded, through the pass's own tiled
+// stand-ins (nvmtl_vk_cmd_begin_pass), which the draws from here on write and read; the end of the pass copies them back.
+- (BOOL)nvmtlFetchStandIn {
+    if (!_begun) return NO;
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < _passSig.ncol; i++) if (_passSig.cfmts[i]) keep |= NVMTL_LOAD_COLOUR(i);
+    if (_passSig.has_depth) keep |= NVMTL_LOAD_DEPTH;
+    if (_ps && _ps->_p.has_stencil) keep |= NVMTL_LOAD_STENCIL;
+    const BOOL visibility = _visActive || _visPending;
+    [self nvmtlCloseVisibility];
+    nvmtl_vk_cmd_end_render(&_cb->_c);
+    _begun = NO; _pass.load |= keep; _load |= keep; _visPending = visibility;
+    NVMTLRenderPipelineState *resume = _ps;
+    if (resume) [self setRenderPipelineState:resume];
+    if (!_begun) { nvlog("encoder: the render pass could not begin again through tiled stand-ins for a direct framebuffer read - the rest of this encoder is not drawn"); return NO; }
+    static _Atomic unsigned said; if (atomic_fetch_add(&said, 1) < 4) nvlog("encoder: a pipeline reading [[color(n)]] joined a pass with a linear attachment beside a tiled one: begun again through tiled stand-ins");
+    return YES;
+}
 - (void)nvmtlHzRestart:(BOOL)forceFull {
     if (forceFull) _hzFull = YES;
     if (!_begun) return;
@@ -4770,6 +4791,8 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     }
     if(!_cb->_resources)_cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:selected];
     if (selected->_p.fetch_copy && _begun && ![self nvmtlFetchCopy:&selected->_p]) return NO;
+    if (selected->_p.fetch_direct && _begun && !_cb->_c.active_render_shadows && nvmtl_vk_pass_linear_mixed(&_pass) &&
+        ![self nvmtlFetchStandIn]) return NO;
     nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
     nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   (NVMTLFunction *)_ps->_vfn, _vbufAt, _vbufOff);
     nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, (NVMTLFunction *)_ps->_ffn, _fbufAt, _fbufOff);
@@ -5062,7 +5085,7 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
         if (!(k & (k - 1))) nvlog("encoder: pipeline attachment transition #%llu preserves load mask 0x%x (pass %u colour, depth %u, %u samples -> pipeline %s / %s)",
                                  k, keep, _passSig.ncol, _passSig.has_depth, _passSig.samples, p->_vname.UTF8String ?: "?", p->_fname.UTF8String ?: "?");
     }
-    if (_begun && p->_p.fetch_mask && nvmtl_hz_mode()) [self nvmtlHzForceFull];
+    if (_begun && (p->_p.fetch_mask || p->_p.fetch_direct) && nvmtl_hz_mode()) [self nvmtlHzForceFull];
     _ps = p;
     nvmtl_retain_resource(_cb, p);
     if (nvmtl_hz_mode()) nvmtl_hz_render_writes(_cb, p);

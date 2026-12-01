@@ -143,9 +143,12 @@ def tile_own(s):
 # SPIR-V road's module (NVMTL_AIR_NIR_FETCH_COPY) and binds the copies' layout; programmable sample positions take it too
 def fetch_copy_road(s):
     an, vk = strip_comments(s["plugin/NVMTLAirNir.m"]), strip_comments(s["plugin/nvmtl_vk.c"])
-    return ('return g_air_nir_v6 && (!nvmtl_vk_fetch_copy_active() || g_air_nir_v13);' in an and
-            'nvmtl_air_nir_fetch_ok() && nvmtl_vk_fetch_copy_active() ? NVMTL_AIR_NIR_FETCH_COPY : 0' in an and
-            'out->fetch_copy = nvmtl_fetch_copy_on() ? cin : 0;' in vk and 'sl2[3] = g_fcopyLayout; nsl = 4;' in vk)
+    # plan-2: a direct read with fetch off makes the same module (the pass's own views at set 3)
+    return ('return g_air_nir_v6 && (!nvmtl_vk_fetch_texture_active() || g_air_nir_v13);' in an and
+            'nvmtl_air_nir_fetch_ok() && nvmtl_vk_fetch_texture_active() ? NVMTL_AIR_NIR_FETCH_COPY : 0' in an and
+            'out->fetch_copy = nvmtl_fetch_copy_on() ? cin : 0;' in vk and 'out->fetch_direct = nvmtl_fetch_direct_on() ? cin : 0;' in vk and
+            'int nvmtl_vk_fetch_texture_active(void) { return nvmtl_fetch_copy_on() || nvmtl_fetch_direct_on(); }' in vk and
+            'sl2[3] = g_fcopyLayout; nsl = 4;' in vk)
 # round 19 (version 13): an amplified pipeline takes the road first (NVMTL_AIR_NIR_AMPLIFIED, its view mask), the
 # translator's variants only when it does not; amplification with tessellation stays refused as the SPIR-V road's
 def amp_road(s):
@@ -231,9 +234,9 @@ def fetch_road(s):
     fl = body(an, 'static uint32_t nvmtl_air_nir_flags(uint32_t extra, BOOL render)')
     nirp = body(vk, 'static int nvmtl_vk_pipeline_create_nir_layout(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir,\n                                               const struct nvmtl_air_nir_result *fres, const nvk_rt *rt,\n                                               const nvk_vertex_input *vin, uint32_t samples, const nvk_tess_desc *td,\n                                               nvk_pipeline *out_, int uniform_layout)\n{')
     return ('(render && nvmtl_air_nir_fetch_ok() ? NVMTL_AIR_NIR_COLOR_INPUTS : 0)' in fl
-            and 'return g_air_nir_v6 && (!nvmtl_vk_fetch_copy_active() || g_air_nir_v13);' in an
+            and 'return g_air_nir_v6 && (!nvmtl_vk_fetch_texture_active() || g_air_nir_v13);' in an
             and 'out->fetch_mask = nvmtl_fbfetch_on() ? cin : 0;' in nirp and 'out->fetch_zero = nvmtl_fbfetch_on() ? 0 : cin;' in nirp
-            and 'sl2[3] = g_fetchLayout; nsl = 4;' in nirp and 'if (cin && nvmtl_fetch_copy_on() && nvmtl_vk_air_nir_version() < 13)' in nirp)
+            and 'sl2[3] = g_fetchLayout; nsl = 4;' in nirp and 'if (cin && nvmtl_vk_fetch_texture_active() && nvmtl_vk_air_nir_version() < 13)' in nirp)
 
 def heap_arrays(s):
     an, fe = strip_comments(s["plugin/NVMTLAirNir.m"]), strip_comments(s["nvk/air/nvk_air_to_nir.c"])
@@ -422,9 +425,10 @@ CHECKS = [
     ("with the road on, a tile pipeline's rewrite is the plugin's own and its kernel is made without the translator (round 19)",
      tile_own, ("plugin/NVMTLDevice.m", 'road ? nvmtl_tile_rewrite_own(tp->_tileFn->_air, tw, th, samples, &w)',
                 'road ? nvmtl_tile_rewrite(tp->_tileFn->_air, tw, th, samples, &w)')),
-    ("with fetch by copies, a version-13 NVK reads [[color(n)]] through the copies on the road (round 19)", fetch_copy_road,
-     ("plugin/NVMTLAirNir.m", 'return g_air_nir_v6 && (!nvmtl_vk_fetch_copy_active() || g_air_nir_v13);',
-      'return g_air_nir_v6 && !nvmtl_vk_fetch_copy_active();')),
+    ("with fetch by copies or read directly (fetch off), a version-13 NVK reads [[color(n)]] as sampled images on the road "
+     "(round 19, plan-2)", fetch_copy_road,
+     ("plugin/NVMTLAirNir.m", 'return g_air_nir_v6 && (!nvmtl_vk_fetch_texture_active() || g_air_nir_v13);',
+      'return g_air_nir_v6 && !nvmtl_vk_fetch_texture_active();')),
     ("an amplified pipeline takes the road first with a version-13 NVK, the translator's variants only after (round 19)", amp_road,
      ("plugin/NVMTLDevice.m", 'const BOOL onNir = !(ampWant && tess) &&', 'const BOOL onNir =')),
     ("programmable sample positions take the road with a version-13 NVK (round 19)", sample_positions_road,

@@ -73,6 +73,8 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint32_t fetch_mask;   /* colour attachments the fragment shader reads ([[color(n)]], set 3 binding 192+n) */
     uint32_t fetch_zero;   /* framebuffer fetch is off but the fragment shader reads [[color(n)]]: set 3 holds the dummy image */
     uint32_t fetch_copy;   /* the colour attachments it reads through copies (fetch off, NVMTL_FETCH_COPY): nvmtl_fetch_copy.h */
+    uint32_t fetch_direct; /* the colour attachments it reads directly (fetch off, copies off): its module reads them as
+                              fetch_copy's does, and set 3 names the open pass's own colour views (nvmtl_fdirect_set) */
     uint32_t stencil_emu;  /* the fragment shader's stencil export was lowered to a per-bit discard (push constant 160) */
     uint32_t skip_draws;   /* NVMTL_SKIP_FS names this fragment shader: its draws are not recorded (hang bisection) */
     void *gl_uniform_alt; /* optional owned GL-only pipeline; the original remains the draw-time fallback */
@@ -95,6 +97,8 @@ int nvmtl_vk_air_nir_exports(void);
 int nvmtl_vk_air_nir_version(void);
 int nvmtl_vk_bindless_heap(void);       /* set 2 of the pipeline layouts is the bindless heap */
 int nvmtl_vk_fetch_copy_active(void);   /* framebuffer fetch is emulated by copies in this process (NVMTL_FETCH_COPY) */
+/* framebuffer fetch is off and [[color(n)]] is read as a sampled image at set 3 (by copies, or the pass's own views) */
+int nvmtl_vk_fetch_texture_active(void);
 /* 1 when a dispatch of threadgroup size l can run p, a kernel on the AIR-to-NIR road (always 1 on the SPIR-V road) */
 int nvmtl_vk_air_nir_size_ok(const nvk_pipeline *p, const uint32_t l[3]);
 typedef struct { void *pool; nvk_buffer stage; } nvk_queue;
@@ -126,7 +130,11 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  void *fetchview[NVMTL_NCOL];   /* the open pass's colour views, read by [[color(n)]] framebuffer fetch */
                  void *fcopyview[NVMTL_NCOL];   /* copies of the colour attachments, for fetch_copy pipelines */
                  void **fcp; unsigned nfcp, capfcp;   /* copy images this command buffer holds until it retires */
-                 unsigned fetch_draw, topo;   /* the bound pipeline reads [[color(n)]] in this pass; last MTLPrimitiveType set */
+                 unsigned fetch_draw, topo;   /* the bound pipeline reads [[color(n)]] in this pass (1 input attachments, 2
+                                                 directly as sampled images); last MTLPrimitiveType set */
+                 uint32_t fetchok;   /* the open pass's colour views a direct read may name: one sample, one layer, sampled
+                                        usage (others read the dummy image, as with fetch off) */
+                 void *fdirect_last_set; uint32_t fdirect_last_mask, fdirect_last_ok; void *fdirect_last_view[NVMTL_NCOL];
                  /* the last framebuffer fetch set made in this command buffer and what it points at: a draw whose pass
                     and mask are the same reuses it (Core Animation draws hundreds of fetch draws per pass) */
                  void *fetch_last_set; uint32_t fetch_last_mask; void *fetch_last_view[NVMTL_NCOL];
@@ -431,6 +439,9 @@ typedef struct { nvk_image *col[NVMTL_NCOL]; void *colview[NVMTL_NCOL]; uint32_t
     uint32_t ds_level, ds_layer;
     uint32_t colfmt[NVMTL_NCOL], resfmt[NVMTL_NCOL];
     uint32_t col_level[NVMTL_NCOL], col_layer[NVMTL_NCOL];  } nvk_pass;
+/* the pass's linear colour attachments NVK would draw through a hidden tiled shadow (a linear one beside a tiled, depth
+   or unaligned attachment): a direct read of those needs the pass's own tiled stand-ins (0 when it has none) */
+uint32_t nvmtl_vk_pass_linear_mixed(const nvk_pass *ps);
 typedef struct { uint32_t ncol, cfmts[NVMTL_NCOL], has_depth, dfmt, samples, view_mask; } nvk_rtsig;
 /* the most views one multiview pass can run on this device; 0 when vertex amplification is off or the device cannot do it */
 uint32_t nvmtl_vk_multiview_views(void);

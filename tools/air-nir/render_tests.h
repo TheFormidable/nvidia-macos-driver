@@ -1349,15 +1349,16 @@ rpf_check(struct rrun *r)
 
 /* ---- r_fetch, r_fetch_mrt, r_fetch_noatt: framebuffer fetch -------------------------------------------------------- */
 
-/* With NVMTL_NO_FBFETCH=1 (WindowServer's default) the plugin binds the zeroed dummy image for every [[color(n)]] read,
- * on either road: the references then read zeros. With NVMTL_FETCH_COPY=1 too, the reads see copies of the attachments
- * made before the draw (the SPIR-V road's emulation, which the road leaves to it): what the draw's earlier instances
- * wrote is not seen. */
+/* With NVMTL_NO_FBFETCH=1 (WindowServer's default) the plugin reads [[color(n)]] directly (3.0.49: the pass's own
+ * attachment as a sampled image behind a barrier, small draws split one triangle at a time), on either road: the
+ * references then read what fetch on reads. With NVMTL_FETCH_DIRECT=0 too (3.0.48) it binds the zeroed dummy image for
+ * every read: the references read zeros. With NVMTL_FETCH_COPY=1 the reads see copies of the attachments made before
+ * the draw: what the draw's earlier instances wrote is not seen. */
 static int
-rfetch_mode(void)   /* 0 fetch, 1 zeros, 2 copies */
+rfetch_mode(void)   /* 0 fetch (fetch on, or read directly with fetch off), 1 zeros, 2 copies */
 {
-   const char *e = getenv("NVMTL_NO_FBFETCH"), *c = getenv("NVMTL_FETCH_COPY");
-   return !(e && e[0] == '1') ? 0 : c && c[0] == '1' ? 2 : 1;
+   const char *e = getenv("NVMTL_NO_FBFETCH"), *c = getenv("NVMTL_FETCH_COPY"), *d = getenv("NVMTL_FETCH_DIRECT");
+   return !(e && e[0] == '1') ? 0 : c && c[0] == '1' ? 2 : d && d[0] == '0' ? 1 : 0;
 }
 static bool rfetch_off(void) { return rfetch_mode() == 1; }
 

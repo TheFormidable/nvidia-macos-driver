@@ -309,7 +309,9 @@ void nvmtl_air_nir_note(NVMTLFunction *f, int road, BOOL variant, NSString *why,
 // nvfetchcopy=1), which rewrites the SPIR-V road's module (nvmtl_fetch_copy.h), an NVK of version 13 reads them as that
 // rewrite does (NVMTL_AIR_NIR_FETCH_COPY: texel fetches of the copies, round 19); an older one leaves such a pipeline to
 // the SPIR-V road.
-static int nvmtl_air_nir_fetch_ok(void) { return g_air_nir_v6 && (!nvmtl_vk_fetch_copy_active() || g_air_nir_v13); }
+// Plan-2: with fetch off the reads are also sampled images when read directly (nvmtl_vk.c, nvmtl_fetch_direct_on), the same
+// module with the pass's own views at set 3.
+static int nvmtl_air_nir_fetch_ok(void) { return g_air_nir_v6 && (!nvmtl_vk_fetch_texture_active() || g_air_nir_v13); }
 // Round 19: whether an amplified pipeline (multiview) may take the road: an NVK of version 13 (NVMTL_AIR_NIR_AMPLIFIED)
 int nvmtl_air_nir_amp_ok(void) { return nvmtl_air_nir_on() && g_air_nir_v13; }
 
@@ -328,7 +330,7 @@ static uint32_t nvmtl_air_nir_flags(uint32_t extra, BOOL render)
     return NVMTL_AIR_NIR_TEXT_IR | NVMTL_AIR_NIR_FC_VALUES | NVMTL_AIR_NIR_TG_DEFAULT
          | (nvmtl_table_ubo() ? 0 : NVMTL_AIR_NIR_TABLE_SSBO) | (g_compute_unchecked && !render ? NVMTL_AIR_NIR_UNCHECKED : 0)
          | (render ? NVMTL_AIR_NIR_VARYINGS : 0) | (render && nvmtl_air_nir_fetch_ok() ? NVMTL_AIR_NIR_COLOR_INPUTS : 0)
-         | (render && nvmtl_air_nir_fetch_ok() && nvmtl_vk_fetch_copy_active() ? NVMTL_AIR_NIR_FETCH_COPY : 0)
+         | (render && nvmtl_air_nir_fetch_ok() && nvmtl_vk_fetch_texture_active() ? NVMTL_AIR_NIR_FETCH_COPY : 0)
          | (g_air_nir_v6 ? NVMTL_AIR_NIR_TEXTURE_ARRAYS : 0) | (g_air_nir_v6 && nvmtl_vk_bindless_heap() ? NVMTL_AIR_NIR_HEAP : 0)
          | (g_air_nir_v7 && nvmtl_vk_bindless_heap_bindings() == 5 ? NVMTL_AIR_NIR_ARGBUF : 0)
          | (g_air_nir_v7 && nvmtl_typed_dummies_wanted() ? NVMTL_AIR_NIR_TYPED_DUMMIES : 0)
@@ -1131,7 +1133,7 @@ BOOL nvmtl_air_nir_render_wanted(NVMTLFunction *vf, NVMTLFunction *ff, BOOL noFr
     // round 13 (version 11): a GL program takes the road, its uniform-buffer variant the road's too (nvmtl_air_nir_gl_variant)
     if (!g_air_nir_v11 && (nvmtl_gl_uniform_index(vf) < 32 || (!noFrag && nvmtl_gl_uniform_index(ff) < 32))) { *why = @"the GL uniform buffer (this NVK's frontend is older than version 11)"; return NO; }
     if (!ff->_spirvLazy && nvmtl_spirv_fetch_mask(ff->_spirv.bytes, ff->_spirv.length) && !nvmtl_air_nir_fetch_ok()) {
-        *why = g_air_nir_v6 ? @"it reads [[color(n)]] and framebuffer fetch is emulated by copies here (NVMTL_FETCH_COPY)"
+        *why = g_air_nir_v6 ? @"it reads [[color(n)]] as a sampled image here (framebuffer fetch off: copies or a direct read) and this NVK's frontend is older than version 13"
                             : @"it reads [[color(n)]] (framebuffer fetch) and this NVK's frontend is older than version 6"; return NO; }
     if (!g_air_nir_v11 && !ff->_spirvLazy && nvmtl_spirv_stencil_emu(ff->_spirv.bytes, ff->_spirv.length)) { *why = @"it exports stencil (emulated on the SPIR-V road) and this NVK's frontend is older than version 11"; return NO; }
     // round 19 (version 13): the frontend reads programmable sample positions as the translator does (the push range at 96)
