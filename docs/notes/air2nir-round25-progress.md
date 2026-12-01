@@ -73,3 +73,9 @@ nvk-r2d = nvk-end (the frontend's reflection taken; the round's last frontend, c
 - The phi group (the debt's largest, 42 + 8): the planner's verdict for GL helpers past the port.
 - The constant-reference block typing (no-rta) for constant buffers.
 - The base-address check (Isaac 18:03Z point 3), carried from round 24.
+
+## Package
+- 3.0.51 built at 58381e29 (w34/package.sh, w3; 4:11; warnings 0; logs/r25/package-3.0.51-build.log), signed as 3.0.50
+  (w34/sign.sh, AMFIAnchor leaf 42d3da3a, amfi/signing read only) into w34/signed: nullmoth-nvidia-3.0.51-air2nir.tar.gz
+  sha256 ed7c6fb2be24b28323e12ca3c38b4c046a7c8d137ffa9d74b83e2cfeebc2473a (417,225,892 bytes), check_package: 587
+  files. Not installed.
