@@ -3055,8 +3055,9 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     return t;
 }
 - (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)h {
-    nvlog("newSharedEventWithHandle: %p -> nil (cross-process shared events are not built; apps3)", (__bridge void *)h);
-    return nil;
+    id<MTLSharedEvent> e = nvmtl_shared_event_import(self, h);   // nil with NVMTL_SHARED_EVENT_HANDLES=0 (as 3.0.48)
+    if (!e) nvlog("newSharedEventWithHandle: %p -> nil (NVMTL_SHARED_EVENT_HANDLES=0, or the handle names no event port)", (__bridge void *)h);
+    return e;
 }
 
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)dd {

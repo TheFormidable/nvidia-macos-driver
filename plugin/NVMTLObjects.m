@@ -8667,21 +8667,114 @@ static void nvmtl_queue_make_capacity(NVMTLCommandQueue *q) {
 - (uint64_t)signaledValue { return nvmtl_event_read(_condition, &_value); }
 - (void)setSignaledValue:(uint64_t)v { nvmtl_event_signal(self, _condition, &_value, nil, v); }
 @end
+/* Shared events between processes (on by default since 3.0.49; NVMTL_SHARED_EVENT_HANDLES=0 keeps every event in its
+   process, -newSharedEventHandle and -newSharedEventWithHandle: answering nil, as in 3.0.48). The value then lives in an IOSurfaceSharedEvent, IOSurface's kernel
+   event that Metal's own _MTLSharedEvent is built on: a mach port another process opens with -initWithMachPort:, a
+   value both read, and listeners and waits the kernel wakes in either process. MTLSharedEventHandle's
+   -initWithSharedEvent: asks the event for -eventPort, -label and -labelTraceID (measured with a recording proxy), and a
+   handle's -eventPort is that port, so the handle another process decodes from XPC names the same kernel event. An
+   event becomes shared when its first handle is made (the value it has so far is carried over) or is made shared from a
+   handle (nvmtl_shared_event_import). Then -signaledValue reads the shared value, -setSignaledValue: (the CPU's, and a
+   command buffer's signal at completion) sets it there and also signals the local storage (its local listeners, and
+   the pump of this process's waiting command buffers), a listener and a CPU wait go to the shared event, and a command
+   buffer of this process that waits for a value not reached yet asks the shared event for a listener at that value
+   that pumps (-nvmtlWakeWhen:), so a signal from the other process starts it. tools/metal-events/shared_event_test.m is the
+   two-process test (a CPU signal, a GPU wait released by the other process, a GPU signal seen there), and
+   tools/metal-events/run_shared_event_test.sh its runner (both roads, the escape, and a build without the wake, whose
+   command buffer must never complete: the wake is what releases a wait on another process's signal). */
+static int nvmtl_shared_event_handles_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_SHARED_EVENT_HANDLES"); on = !(e && e[0] == '0');
+        if (!on) nvlog("shared events: handles between processes off (NVMTL_SHARED_EVENT_HANDLES=0): newSharedEventHandle and newSharedEventWithHandle: answer nil, as in 3.0.48"); }
+    return on;
+}
+static Class nvmtl_iosurface_shared_event_class(void) { static Class c; if (!c) c = objc_getClass("IOSurfaceSharedEvent"); return c; }
+static MTLSharedEventListener *nvmtl_shared_event_pump_listener(void)
+{
+    static MTLSharedEventListener *l; static dispatch_once_t once;
+    dispatch_once(&once, ^{ l = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_queue_create("nvmtl.sharedevent.pump", DISPATCH_QUEUE_SERIAL)]; });
+    return l;
+}
+id<MTLSharedEvent> nvmtl_shared_event_import(id<MTLDevice> dev, MTLSharedEventHandle *h)
+{
+    if (!nvmtl_shared_event_handles_on() || !h) return nil;
+    Class c = nvmtl_iosurface_shared_event_class();
+    mach_port_t port = [h respondsToSelector:@selector(eventPort)] ? ((mach_port_t(*)(id, SEL))objc_msgSend)(h, @selector(eventPort)) : MACH_PORT_NULL;
+    if (!c || !MACH_PORT_VALID(port)) { nvlog("newSharedEventWithHandle: handle %p has no event port - nil", (__bridge void *)h); return nil; }
+    id shared = ((id(*)(id, SEL, mach_port_t))objc_msgSend)([c alloc], sel_registerName("initWithMachPort:"), port);
+    if (!shared) { nvlog("newSharedEventWithHandle: IOSurfaceSharedEvent refused port %u - nil", port); return nil; }
+    NVMTLSharedEvent *e = [NVMTLSharedEvent new];
+    e->_dev = dev; e->_label = [h.label copy]; e->_shared = shared;
+    e->_value = ((uint64_t(*)(id, SEL))objc_msgSend)(shared, @selector(signaledValue));
+    nvlog("newSharedEventWithHandle: port %u -> shared event at value %llu", port, (unsigned long long)e->_value);
+    return e;
+}
 @implementation NVMTLSharedEvent
 - (instancetype)init { if ((self = [super init])) { _condition = [NSCondition new]; _notifications = [NSMutableArray new]; } return self; }
 - (id<MTLDevice>)device { return _dev; }
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
-- (uint64_t)signaledValue { return nvmtl_event_read(_condition, &_value); }
-- (void)setSignaledValue:(uint64_t)v { nvmtl_event_signal(self, _condition, &_value, _notifications, v); }
+- (uint64_t)labelTraceID { return 0; }
+- (id)nvmtlShared { [_condition lock]; id s = _shared; [_condition unlock]; return s; }
+- (uint64_t)signaledValue {
+    id s = [self nvmtlShared];
+    if (s) return ((uint64_t(*)(id, SEL))objc_msgSend)(s, @selector(signaledValue));
+    return nvmtl_event_read(_condition, &_value);
+}
+- (void)setSignaledValue:(uint64_t)v {
+    id s = [self nvmtlShared];
+    if (s) ((void(*)(id, SEL, uint64_t))objc_msgSend)(s, @selector(setSignaledValue:), v);
+    nvmtl_event_signal(self, _condition, &_value, _notifications, v);
+}
+// The port of the shared event behind this one, made now if there is none: MTLSharedEventHandle asks for it.
+- (mach_port_t)eventPort {
+    if (!nvmtl_shared_event_handles_on()) return MACH_PORT_NULL;
+    Class c = nvmtl_iosurface_shared_event_class();
+    if (!c) return MACH_PORT_NULL;
+    [_condition lock];
+    if (!_shared) {
+        id s = [[c alloc] init];
+        if (s) { ((void(*)(id, SEL, uint64_t))objc_msgSend)(s, @selector(setSignaledValue:), _value); _shared = s; }
+    }
+    id s = _shared;
+    [_condition unlock];
+    return s ? ((mach_port_t(*)(id, SEL))objc_msgSend)(s, sel_registerName("eventPort")) : MACH_PORT_NULL;
+}
 - (MTLSharedEventHandle *)newSharedEventHandle {
-    static int said; if (!said++) nvlog("newSharedEventHandle: -> nil (cross-process event sharing is not built; this event lives in pid %d only)", getpid());
-    return nil; }
+    if (!nvmtl_shared_event_handles_on() || !MACH_PORT_VALID([self eventPort])) {
+        static int said; if (!said++) nvlog("newSharedEventHandle: -> nil (NVMTL_SHARED_EVENT_HANDLES=0, or no IOSurfaceSharedEvent port; this event lives in pid %d only)", getpid());
+        return nil;
+    }
+    MTLSharedEventHandle *h = ((id(*)(id, SEL, id))objc_msgSend)([MTLSharedEventHandle alloc], sel_registerName("initWithSharedEvent:"), self);
+    static int said; if (!said++) nvlog("newSharedEventHandle: %p port %u (IOSurfaceSharedEvent)", (__bridge void *)h, h ? ((mach_port_t(*)(id, SEL))objc_msgSend)(h, @selector(eventPort)) : 0);
+    return h;
+}
 - (void)notifyListener:(MTLSharedEventListener *)l atValue:(uint64_t)v block:(MTLSharedEventNotificationBlock)b {
+    id s = [self nvmtlShared];
+    if (s && l && b) {
+        MTLSharedEventNotificationBlock own = [b copy];
+        ((void(*)(id, SEL, id, uint64_t, id))objc_msgSend)(s, @selector(notifyListener:atValue:block:), l, v,
+            ^(id event, uint64_t value) { (void)event; own(self, value); });
+        return;
+    }
     nvmtl_event_notify(self, _condition, &_value, _notifications, l, v, b);
 }
 - (BOOL)waitUntilSignaledValue:(uint64_t)v timeoutMS:(uint64_t)ms {
+    id s = [self nvmtlShared];
+    if (s) return ((BOOL(*)(id, SEL, uint64_t, uint64_t))objc_msgSend)(s, @selector(waitUntilSignaledValue:timeoutMS:), v, ms);
     return nvmtl_event_wait(_condition, &_value, v, ms);
+}
+// A command buffer of this process waits for v and the value is lower: another process may be the one to signal it,
+// which pumps nothing here, so the shared event's listener pumps once v is reached (one listener per higher value).
+- (void)nvmtlWakeWhen:(uint64_t)v {
+    [_condition lock];
+    id s = _shared; BOOL ask = s && v > _wakeAt;
+    if (ask) _wakeAt = v;
+    [_condition unlock];
+    if (!ask) return;
+    ((void(*)(id, SEL, id, uint64_t, id))objc_msgSend)(s, @selector(notifyListener:atValue:block:), nvmtl_shared_event_pump_listener(), v,
+        ^(id event, uint64_t value) { (void)event; (void)value; nvmtl_pump_buffers(); });
 }
 @end
 

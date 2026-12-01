@@ -174,7 +174,12 @@ extern id gNVMTLMainDevice;
 @interface NVMTLFence : NSObject <MTLFence> { @public id<MTLDevice> _dev; NSString *_label; } @end
 @interface NVMTLResidencySet : NSObject <MTLResidencySet> { @public id<MTLDevice> _dev; NSString *_label; NSMutableArray *_allocs; } @end
 @interface NVMTLEvent : NSObject <MTLEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; } @end
-@interface NVMTLSharedEvent : NSObject <MTLSharedEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; NSMutableArray *_notifications; } @end
+// _shared: the IOSurfaceSharedEvent behind a cross-process event (unless NVMTL_SHARED_EVENT_HANDLES=0): made when the first
+// handle is handed out, or the one a handle names (newSharedEventWithHandle:); nil for an event of this process only.
+// _wakeAt: the highest value a command buffer of this process waits for on it (a listener there pumps them).
+@interface NVMTLSharedEvent : NSObject <MTLSharedEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; NSMutableArray *_notifications;
+  id _shared; uint64_t _wakeAt; } @end
+id<MTLSharedEvent> nvmtl_shared_event_import(id<MTLDevice> dev, MTLSharedEventHandle *h);   /* NVMTLObjects.m */
 @interface NVMTLHeap : NSObject <MTLHeap> {
   @public id<MTLDevice> _dev; NSUInteger _size; NSUInteger _used;
   MTLStorageMode _storage; MTLCPUCacheMode _cache; NSString *_label;
