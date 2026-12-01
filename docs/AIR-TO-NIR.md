@@ -3171,10 +3171,196 @@ fetch-direct, shared events, the debug layer and the visible-function tests unde
 kept tests pass and `r_kept`, `r_kept_mixed`, `r_kept_guarded` ask the translator's module (as above). The four fault
 counters stayed 0 throughout; WindowServer logged no GPU line.
 
+## The debt by cause, the reflection without the translator's inliner, VFX's vector constant and Winograd's typing (round 25)
+
+Round 25 took Isaac's message of 2026-12-01 20:37Z in its order: classify the debt before the log becomes a list of
+tasks, and put the rule that no round raises it without saying why; test the cheaper hypothesis before porting an
+inliner; say whether VFX's constant is a specialization or a run-time value; and Winograd without lengths, where the
+safe default does not apply.
+
+**The debt, classified (Isaac, 2026-12-01 20:37Z: "if they are all one cause it is one fix, not 113").** Each of
+round 24's 113 debt functions (115 buffers) was asked again alone with the translator's module written (`kept_facts.py`
+replays `buffer_addresses.rs` kept_roots) and the frontend's new debug line saying what its pre-pass called data (the
+value `air_pre_data` stopped at). Grouped by the translator's rule that decides "not kept" and the frontend's reason:
+
+| the translator's rule (buffer_addresses.rs) | the frontend's reason | buffers (functions) | who |
+|---|---|---|---|
+| no index reaches data (data_dependent :33-46, :74) | a helper's parameter | 53 (53) | GL `__main` fragment b0 / vertex b10: `gld.tex_info_get_swizzle(info, 0..3)` indexing a texture's record in the uniform buffer |
+| no index reaches data | a helper's parameter and a phi | 16 (16) | GL `__main`, both of the above and below |
+| no index reaches data | a phi | 26 (26) | GL helpers' `switch` on a sampler index choosing a texture-info record (`#sample_lightmap`, `#GetReflection`, ...) |
+| no index reaches data | an `air.convert` call | 6 (5) | RenderBox's `mask_image`, `mask_color`, `accumulator_mesh_gradient` (`(int)` of a coordinate) |
+| no runtime array (:53, holds_runtime_array) | `air.convert`, `air.[fast_]fmax` and a phi, a phi, a load | 12 (12) | `constant T&` references: `variable_blur`, WindowServer's and CoreAnimation's `fixed_frag_*` b7, `primitive_image` b4, VFX's `viewUniforms` b1, `vfx_post_process` b0 |
+| no StorageBuffer at the binding | a phi | 2 (1) | `particle_mesh_vert` b3, b13 (unbound once the translator folds its constants) |
+
+Two rules close what the AIR decides exactly in the translator's "not kept" direction (`air_pre_data`):
+- **a helper's parameter** is data only where an argument a call passes for it is (`air_pre_param_data`): the
+  translator's module splices the helper (the parameter is the argument) or keeps it a function, whose
+  `OpFunctionParameter` `data_dependent` never calls data (no instruction of a block defines it, :37). A helper used
+  other than called, or that no live call reaches, stays data.
+- **an AIR math call the translator lowers to a value instruction** follows its operands (`air_pre_value_intrinsic`):
+  `air.convert.*` (conversions.rs, the conversion opcodes) and `air.[fast_|native_]{fmax,fmin,max,min,clamp,floor,
+  ceil,round,rint,trunc}` (`glsl_extinst`, GLSL.std.450): no call, load, image or atomic op is left of them (:44).
+
+What stays debt, and why:
+- **phis** (42 of the cache's, the rest's): `data_dependent` follows an `OpPhi` to its incoming values (here constants:
+  not data), but the relooper demotes every phi of a function whose plan the planner rejects to a Function variable,
+  whose load is data. Which it is, is the planner's verdict for the function holding the phi: decidable from the AIR
+  (the port's `air_k16_cfg` classes), not ported for GL programs: their named blocks are now read as the planner names
+  them (`%<name>`, tir parse_block_label), and the port stops next at "not one ret, or the plan budget",
+  "more than 128 blocks", a loop shape or a switch bypass.
+- **no runtime array**: the translator's block typing of a `constant T&` (stage_input BufWrap::Direct after the
+  emitter's pointee) is ported for device buffers only (round 23's `air_k23_no_rta`).
+- **no root**: `particle_mesh_vert`'s two buffers are unbound in the translator's module (its function-constant folding
+  drops their uses); the frontend's view of that gate is not ported ("a gated argument whose gate is not known").
+
+### The debt rule (round 25)
+
+The kept-buffer answer is the frontend's own (round 24), with the translator's module as the oracle of the sweeps. Two
+numbers come out of every sweep, by direction:
+
+- **bugs**: a buffer the translator keeps as a bounds-checked storage-buffer descriptor and the frontend reads through
+  its address. The invariant is 0 on every list; a change that makes one is reverted.
+- **debt**: a buffer the frontend keeps and the translator does not (bounds-checked where the SPIR-V road reads through
+  the address). It is safe, and it is the one number that can hide a problem while bugs stay 0.
+
+So the debt is never left as a count. `tools/air-nir/sweep.py --reflect --debt-groups GRAMMAR PREV.json` asks each debt
+function again alone (`tools/air-nir/debt_groups.py`: the translator's module written, `kept_facts.py` replaying
+`buffer_addresses.rs` kept_roots, and the frontend's `NVMTL_AIR_NIR_DEBUG` line saying what its pre-pass called data)
+and prints the debt **by group** (the translator's rule that decides "not kept" | the frontend's reason to keep it),
+each with its change from the last round's groups (the `OUT.tsv.debt.json` the same list's sweep wrote then), and the
+total's change. **No round raises the debt without a written reason in its notes** (docs/notes/air2nir-roundN-progress.md);
+the report prints "THE DEBT ROSE" when it does. A group is closed by a rule the frontend decides from the AIR exactly
+in the translator's "not kept" direction; a group that needs what the AIR does not carry stays debt, with its reason
+written beside it in "What still reads the translator".
+
+**The reflection without the translator's inliner: the experiment first.** Round 24 left 270 functions (the cache's
+191, WindowServer's 4, 75 made without constants) taking the translator's reflection, because a buffer passed only to
+helpers that do not read it is `Unused` in the translator's where its text inliner splices the helpers and not where it
+does not. Before porting an inliner, Isaac's cheaper hypothesis: reflect before any inlining (the buffer's access as
+the entry and its helpers actually use it, followed through the calls: `air_rf_dead_param`, a parameter whose every use
+is an argument of a defined helper whose parameter is itself unused, 8 calls deep) and diff that against the
+translator's, key by key, over every list.
+
+- The hypothesis does not hold: "Unused" matched the translator on 57 functions and differed on 227 (the cache's 203,
+  WindowServer's 4, 20 made without constants; the cache's and the plugin form's counts grew by 12 and 2 with the walk
+  through more than one call). One key differs, `bindings[].access`: the frontend's `Unused` against the translator's
+  `ReadOnly` or `ReadWrite` in the samples read (the attributes' or the metadata's access).
+- The delta, read in the translator, is what the inlining removes: `refine_buffer_access_from_entry`
+  (reflect/mod.rs:2788-2820) says `Unused` only where the parameter's name occurs nowhere in the entry's text, and the
+  only pass before it that splices helpers is `lower_resource_object_fields` (native/mod.rs:157-175): it runs
+  `inline_and_forward_object_fields` (inline.rs:2218, `try_inline(san_ll, None)`: every internal helper, by the word
+  `internal` or a `@gld.` name, parse_def_header:261-290) only when the text names an `air.texture` or `air.sampler`
+  argument and holds `alloca ` and `store ptr`. The 227 are texts that condition leaves alone (MPS's buffer kernels,
+  GL programs without pointer stores, WindowServer's blur downsamplers); the 57 are texts it inlines.
+- Only that is applied (`air_rf_dead_spliced`): a dead parameter is `Unused` where the inliner runs and every helper on
+  the way is internal, and has the attributes' access anywhere else. Diffed again: **284 of 284 equal**, 0 divergences.
+  The frontend's reflection replaces the translator's for them (`NVMTL_AIR_NIR_RES_REFLECT_ACCESS` is no longer set);
+  it stays set only where the inliner runs and a helper on the way is not internal (try_inline leaves that call, and
+  the name, in the entry): not met on any list, so not measured.
+
+**VFX's three: `probe_grid` is a function constant.** `constant int3 probe_grid [[function_constant(5)]]` is a
+specialization constant, not a value read at run time: Apple's compiler makes a vector constant an
+`@_Z10probe_grid.MTL_FC_INIT_5_Dv3_i` global (section `air.fc_initializer`, `air.function_constants` index 5, `int3`)
+that the module's static initializer copies into `@_ZL10probe_grid`, which `vfx_ddgi_border`, `vfx_ddgi_update` and
+`vfx_debug_ddgi` read. Made without constants (VFX's `newFunctionWithName:`), a constant the request does not give
+reads 0 (round 12, as the translator's specialization leaves it); the static-initializer fold then checked every byte
+of the 16-byte global (its ABI size) while the initializer stores 12 (a `vec3`'s), so `probe_grid` was never known and
+the three were refused. The fold now checks the value's store size (the translator's Private `vec3` has no padding);
+the three translate made without constants (probe_grid (0,0,0), as on the SPIR-V road) and their reflections are the
+frontend's. With VFX's constants they took the road already (round 24).
+
+The cache key: a pipeline made with one value is never served for another. The road's shader-cache entries
+(`NVMTLAirNir.m` `nvmtl_air_nir_key_t`, "nir1", and `nvmtl_air_nir_function_reflection`, "nrf1") carry `constants`, the
+function's `_fc` (every given constant's index and bytes, 12 for an `int3`: `nvmtl_fc_width`), with the AIR's digest,
+the entry, the flags, the sizes and this NVK's and LLVM's identity; a threadgroup-memory variant is made from the same
+function object, so from the same constants. Card: plugin_run's new `fc_vec_a`, `fc_vec_b` and `fc_vec_none`
+(`metal/fc_vec.metal`, an `int3` at index 5 in VFX's form) make the same function with (1,2,3), (40,50,60) and no
+constants in one process (the memo and the shader cache shared) and read three different results, each its own value's,
+on the road with no SPIR-V made (MUST_ROAD | NO_SPIRV); `fc_kernel_a/b/c` (three sets of scalar constants) as before.
+plugin_run hands a 12-byte constant as `MTLDataTypeInt3`.
+
+**Winograd without lengths.** The translator's default length of a `void` threadgroup pointer is its typing of it
+(passes/stage_input/mod.rs:1036-1062, `workgroup_array_elements`): raw (`infer_raw_buffer_params`: more than one
+non-wrapper type through its roots, or a vector load through a root whose element is one of those types) is
+`uint[2048]`, 8192 bytes; otherwise its one pointee, min(512, 32768 / its size) of them. `air_tg_before_passes` reads
+the same from the AIR before any pass: the types of the GEPs through the pointer and of the loads through its direct
+aliases (its casts, a live helper's parameter it is passed to), with phis of one root followed, and the vector loads,
+twice (with and without phis). The diff on MPS's 16 (the scratch translator's typing, `NULLMOTH_SCRATCH_TG_DUMP`):
+
+| typing from the AIR | kernels | the translator's | |
+|---|---|---|---|
+| raw by the vector-load rule, both walks: 8192 | 8 (`2x2_3x3_{16x16,16x32,32x16,32x32}`, two cache entries each) | raw 8192 | equal |
+| raw by the vector-load rule, both walks: 8192 | 2 (`8x8_3x3_32x32_256_half_intermediate`) | `half[512]`, 1024 | **different** |
+| the two walks differ (8192 through phis, 2048 without) | 6 (`*_linear`, `8x8_3x3_32x32_256`) | raw 8192 | not decided |
+
+The two that differ load `<4 x half>` and `<2 x half>` through the pointer in the AIR, and the translator's view (its
+native IR after its own text normalizations and inlining of all helpers into the entry) has no vector load there; from
+the AIR they look like the eight that agree. So the vector-load rule is not decided from the AIR: a type set decided only
+where both walks see more than one type (raw) or one type and no vector load. On the 16: 0 decided, 0 different; their
+pipelines without lengths stay on the SPIR-V road and every dispatch that sets the length takes the road (round 24).
+The tg card's two kernels (helpers reading the pointer as float and float2, or half and half2) are decided raw, 8192,
+equal to the translator's (raw, param-connected): their pipelines without lengths take the road now (the card's new
+`-nolen` cases dispatch them without `setThreadgroupMemoryLength:`).
+
+Measured with the round's last NVK (logs/r25/*-end.*; `--debt-groups` against round 24's groups, w34/debt):
+
+| list | functions | bugs | debt, functions (buffers): round 24 -> 25 | debt by group now | the translator's reflection taken: 24 -> 25 | reflections different | asking the translator's module |
+|---|---|---|---|---|---|---|---|
+| the AIR cache | 10,814 | 0 | 97 (97) -> 44 (44) | no data, a phi 42; no runtime array, a phi 2 | 191 -> 0 | 0 | 1 |
+| WindowServer's | 211 | 0 | 0 -> 0 | - | 4 -> 0 | 0 | 0 |
+| WindowServer's constant variants | 26 | 0 | 3 (3) -> 3 (3) | no runtime array, a phi 3 | 0 | 0 | 0 |
+| CoreAnimation's and RenderBox's records | 193 | 0 | 4 (4) -> 2 (2) | no runtime array, a phi 2 | 0 | 0 | 0 |
+| the desktop's records | 456 | 0 | 1 (1) -> 1 (1) | no runtime array, a phi 1 (`fixed_frag_lpf_cpf` b7) | 0 | 0 | 0 |
+| made without constants (plugin form) | 4,742 | 0 | 8 (10) -> 4 (6) | no root, a phi 2; no runtime array, a phi 2; a load 1; - 1 | 75 -> 0 | 0 | 2 |
+| VFX's 13 acceleration-structure kernels (plugin form) | 13 | 0 | 0 | - | 0 | 0 (10 -> 13 reflected) | 0 |
+| MPS's 16 Winograd kernels (plugin form) | 16 | 0 | 0 | - | 0 | refused (no length), as in round 24 | 0 |
+
+In all, the debt went from 113 functions (115 buffers) to 54 (56): 59 functions closed by the two rules, none raised.
+The cache's refusals are round 24's (4,853), its two crashes the same two files; the cache's equal reflections went from
+5,768 to 5,959 and the plugin form's from 4,633 to 4,708 (the 284 that took the translator's).
+
+**What is left of the round's fifth point (not done; what each needs).**
+- `custom_mesh_vert` (made without constants): the translator keeps its buffer 5 (and 4) as descriptors, and the
+  frontend, given that answer, refuses: a pointer into buffer 5 is used as a value (a select, a phi, a compare, a
+  store or a call of it). In the translator's module that pointer is no value any more (kept_roots would mark the root
+  bad otherwise): one of its text normalizations or its emitter rewrites it, which one is not read yet. What it needs:
+  that rewrite found and copied exactly, before the frontend's own kept decision.
+- `textFragment` (and its cache entry `textFragment_watchPreview`): a pointer into a buffer the frontend keeps by its
+  own analysis is used as a value; the translator's module is not made ("logical null buffer pointer requires
+  explicit lowering"), so there is no oracle, and neither road makes the pipeline (as in 3.0.49). What it needs: the
+  translator's answer for a root whose pointer is a value (kept_roots: bad, so not kept) applied by the frontend
+  itself, which reads the buffer through its address there; that is a "not kept" the frontend decides without the
+  oracle, so it waits for Isaac.
+- Own-kept buffers stored to or read as 64-bit values go back to the descriptor retry: the translator's element form
+  (64-bit elements, members of mixed widths, a guarded store at the buffer's end) decides what an access at the end
+  does; what it needs is that typing (round 23's `air_k23_no_rta` reads the block, not yet its element form).
+- Argument buffers indexed with data: the translator keeps an argument buffer's embedded buffers as descriptors where
+  an access chain indexes them with data; the frontend has no kept rule for embedded fields yet (they go to the retry).
+
+### Tested (round 25)
+
+| test | what | tolerance |
+|---|---|---|
+| plugin_run `fc_vec_a`, `fc_vec_b`, `fc_vec_none` | one kernel with an `int3` function constant in VFX's form (`MTL_FC_INIT_`, copied by the static initializer), made with (1,2,3), with (40,50,60) and without constants in one process: three different results, each its own value's; on the road, no SPIR-V made | exact |
+| tools/air-nir/rt `tgcard` `-nolen` | the Winograd shape's two kernels (the tg card's helpers reading the `void` pointer as float and float2, or half and half2) dispatched with no `setThreadgroupMemoryLength:`, their pipelines made without lengths: on the road now (8192 bytes, the translator's typing) | 1e-5 against the CPU; the two roads' outputs byte for byte; maxTotalThreadsPerThreadgroup and staticThreadgroupMemoryLength equal |
+| tools/air-nir/rt `reflect` | MPSNeuralNetwork's functions among the 57 of round 23 (pooling gradients among them), each pipeline's bindings: the road now takes the frontend's reflection | the 24 both roads make: the SPIR-V road's bindings (name, type, index, access, used) exactly; the two pooling gradients (`MPSCNNPoolingGradient_generic_batch`, `_inStateTex_batch`, which the translator cannot translate) made on the road with the frontend's reflection; "its reflection is the translator's" 0 times (26 in round 24) |
+| the sweeps | every list above, the debt by group against round 24's | bugs 0, reflections different 0 |
+
+The full set at the round's last code (NVK at c3beeb66, the dev plugin of round 24's last plugin commit, which this
+round does not change; the translator of 3.0.45 to 3.0.49): 223 plugin tests on the road and 222 on the SPIR-V road
+(this round's three `fc_vec` added), robust compute 118 of 118 on both, 85 render dumps the same on both roads, the
+fetch tests in each mode with the same bytes, the WindowServer marker trio, fetch-direct, shared events, the debug layer
+(9 of 9, the visible-function tests under it with 0 incorrect-binding messages), the ray-query cards 14 of 14 on both
+roads with the same bytes, the Winograd-shape cards 5 of 5 on both (the two `-nolen` on the road, on the SPIR-V road
+with round 24's NVK; max threads 1024 and static threadgroup memory 0 on both roads); with no SPIR-V made, 14 pass and
+`r_kept`, `r_kept_mixed`, `r_kept_guarded` ask the translator's module, as in round 24. The four fault counters stayed
+0 throughout; WindowServer logged no GPU line. The reflection card's log carries four of NAK's `from_nir.rs:4578`
+panic lines on the road, as round 24's run of it did (the same count; not looked into this round).
+
 ## Phases
 
 The sections above are the record, round by round, and each keeps the numbers of its day. This is where the phases
-stand now (2026-12-01, the end of round 24).
+stand now (2026-12-01, the end of round 25).
 
 1. **The frontend and its tests** (rounds 1 and 2): done. `nvk/air/air_to_nir.c` reads compute kernels, vertex,
    fragment and tile functions, with their function constants, and gives their reflection; mesh and object stages
@@ -3205,32 +3391,41 @@ What still reads the translator, and what neither road takes:
   reading of the AIR (Isaac's choice of 2026-12-01): every buffer a render stage indexes with data is kept, bounds-checked,
   unless the rules ported in rounds 16 to 23 prove the translator does not keep it; where those rules decide every
   buffer, the answer is the translator's exactly. Over the AIR cache, WindowServer's functions, CoreAnimation's and the
-  desktop's records, no function keeps less than the translator (bugs 0); the frontend keeps more (debt) in 97 of the
-  cache's functions, 3 of WindowServer's constant variants, 4 of CoreAnimation's, 1 of the desktop's and 8 made without
-  constants. The translator's module is still asked (the descriptor retry) where a buffer so kept is stored to, read as
+  desktop's records, no function keeps less than the translator (bugs 0); the frontend keeps more (debt) in 44 of the
+  cache's functions, 3 of WindowServer's constant variants, 2 of CoreAnimation's, 1 of the desktop's and 4 made without
+  constants (54; 113 in round 24). By cause (round 25, "The debt rule" above): a phi whose incoming values are not data,
+  which the translator keeps an `OpPhi` in a planned function and demotes to a Function variable where its relooper
+  runs (the planner's verdict, not ported for GL programs) 42 buffers; the block typing of a `constant T&` (no runtime
+  array) 12; two unbound buffers the translator's constant folding drops (56 buffers). The translator's module is still asked (the descriptor retry) where a buffer so kept is stored to, read as
   64-bit values or has a pointer into it used as a value (its element form decides what an access at the buffer's end
   does: plugin_run's `r_kept`, `r_kept_mixed`, `r_kept_guarded`) and for argument buffers indexed with data: 1 function
   of the cache (164 before), 2 made without constants (37 before), none of WindowServer's, CoreAnimation's or the
   desktop's.
-- **Reflections.** A function with a buffer passed only to helpers that do not read it takes the translator's reflection
-  (reflection only: its NIR stays the frontend's), because the translator reflects such a buffer `Unused` where its text
-  inliner splices the helper and not where it does not, and that choice is not ported: 191 functions of the cache, 4 of
-  WindowServer's, 75 made without constants. No reflection the frontend gives differs from the translator's (0 on
-  every list; 57 made without constants before).
-- **MPS's 16 `cnnConvWinograd_*` kernels:** their pipelines without threadgroup lengths stay on the SPIR-V road (the
-  translator types the `void` pointer for its default length on its own normalized IR); every dispatch that sets the
-  length takes the road.
+- **Reflections.** None any more (round 25): a buffer passed only to helpers that do not read it is reflected by the
+  frontend as the translator does, `Unused` where the translator's text inliner runs (a texture or sampler argument,
+  `alloca ` and `store ptr` in the text) and splices the internal helpers on the way, its attributes' access anywhere
+  else. The 284 functions that took the translator's reflection in round 24 (the cache's 191 and 12 more, WindowServer's
+  4, 77 made without constants) take the frontend's, equal key by key; no reflection differs on any list. Only a text
+  the inliner runs on where a helper on the way is not internal would still take the translator's (met nowhere).
+- **MPS's 16 `cnnConvWinograd_*` kernels:** their pipelines without threadgroup lengths stay on the SPIR-V road: the
+  translator types the `void` pointer for its default length on its own normalized IR, and its vector-load rule does
+  not follow from the AIR (round 25: two of the 16 would differ); every dispatch that sets the length takes the road.
+  A `void` threadgroup pointer whose typing the AIR decides (more than one type through it, or one type and no vector
+  load) takes the road without a length (the tg card's).
 - **Instance acceleration structures:** on the road since round 24 (NVK's software traversal); a structure loaded from
   memory or an argument buffer, intersection queries (`*_intersection_query.*`), motion, curves (other than the
   intersection's curve data) and intersection functions stay refused, as the translator refuses most of them.
 - **`fixed_frag_lpf_cpf`** (CoreAnimation): its kept answer is the frontend's own now (buffer 7 kept as well as 8:
-  debt); the translator is no longer asked for it, and no function of the desktop's records needs SPIR-V.
+  debt, a `constant T&` the translator types without a runtime array, read at an index from a phi); the translator is
+  no longer asked for it, and no function of the desktop's records needs SPIR-V.
+- **VFX's DDGI kernels made without constants** take the road since round 25 (`probe_grid`, an `int3` function constant
+  read as 0 when not given, as the translator reads it).
 - **Kept buffers' bounds** (Isaac, 2026-12-01 18:03Z): the check on the base address once at the entry, clamped to the
   buffer's static maximum extent, instead of NVK's check per access through the storage-buffer descriptor: not done
   (the extent needs a range analysis of the index the frontend does not have yet). Next.
 - **The translator** stays in the tree, as the test oracle (the sweeps, the cards' SPIR-V road) and the safe start
   (`nvairnir=0`), until the diff is clean on the whole cache and on the functions refused today once they take the
-  direct path (Isaac's condition): the debt above, the three still asking, the translator's reflections and MPS's
-  Winograd pipelines without lengths are what is left of it.
+  direct path (Isaac's condition): the debt above (by group), the three still asking and MPS's Winograd pipelines
+  without lengths are what is left of it; no reflection reads it any more.
 - **Refused on both roads:** none of the 13 acceleration-structure functions any more. (`unpack_unorm565_to_float`, refused
   on both until round 21, is on both: Apple's own AIR runtimes give its layout.)

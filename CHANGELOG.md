@@ -1,5 +1,40 @@
 # Changelog
 
+## 3.0.51
+
+**AIR to NIR, round 25** (not released; packaged and signed for the owner's RTX 5050, not installed). On top of 3.0.50.
+The kept-buffer debt classified by cause and its decidable groups closed, the reflection of buffers passed to helpers
+decided by the frontend, VFX's vector constant, MPS's Winograd typing measured. NVK's ABI stays 14; the plugin and the
+translator do not change (the frontend in NVK and the test tools do).
+
+### What changed
+
+- **The debt, by cause** (Isaac: the debt is the one number that can hide a problem while bugs stay 0). Every debt
+  buffer (a buffer the frontend keeps as a bounds-checked descriptor and the translator does not) is grouped by the
+  translator's rule that decides "not kept" and the frontend's reason to keep it (`tools/air-nir/debt_groups.py`;
+  `sweep.py --debt-groups` prints the groups and their change from the last round; no round raises the debt without a
+  written reason). Two groups are closed where the AIR decides them exactly as the translator: a helper's parameter
+  is data only through the arguments its calls pass (GL's texture-info swizzles), and AIR math calls lowered to plain
+  instructions (`air.convert`, `fmax`, `floor`, ...) follow their operands. Over every list the debt went from 113
+  functions to 54 (115 to 56 buffers); what is left has three causes, each written down (a phi the translator keeps or
+  demotes by its planner, a `constant T&`'s block typing, two buffers its constant folding unbinds). Bugs 0 on every
+  list.
+- **Reflections of buffers passed only to helpers that do not read them** are the frontend's: Isaac's experiment first
+  (reflect before any inlining: equal on 57 functions, different on 227), then only what the translator's text inliner
+  removes (it runs only on a text with a texture or sampler argument, `alloca ` and `store ptr`, and splices internal
+  helpers). The 284 functions that took the translator's reflection in 3.0.50 take the frontend's, equal key by key;
+  no reflection differs on any list. Test: `tools/air-nir/rt` `reflect` on MPSNeuralNetwork's functions.
+- **VFX's DDGI kernels made without constants**: `probe_grid` is a function constant (an `int3`); the fold of the
+  global its static initializer fills checked 16 bytes (the padded size) where 12 are written, and the three kernels
+  were refused. They take the road now, reading 0 as the SPIR-V road does. The road's cache keys carry every
+  constant's bytes; plugin_run's `fc_vec_a`, `fc_vec_b`, `fc_vec_none` make one function with two values and none and
+  read three different results.
+- **MPS's Winograd kernels without lengths**: the frontend types a `void` threadgroup pointer from the AIR as the
+  translator does where the AIR decides it; on MPS's 16 the translator's vector-load rule reads its own normalized IR
+  (two kernels would differ), so those 16 stay on the SPIR-V road without lengths, as in 3.0.50 (every dispatch that
+  sets the length takes the road). The tg card's kernels are decided (8 KiB, as the translator) and take the road
+  without lengths.
+
 ## 3.0.50
 
 **AIR to NIR, round 24** (not released; packaged and signed for the owner's RTX 5050, not installed). On top of 3.0.49.
