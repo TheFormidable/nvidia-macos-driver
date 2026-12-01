@@ -29,7 +29,7 @@
 /* function-constant values a test's request carries (NVMTL_AIR_NIR_FC_VALUES) */
 struct fcval {
    uint32_t index, size;
-   uint8_t bytes[8];
+   uint8_t bytes[16];   /* round 25: 12 for an int3 (fc_vec) */
 };
 struct fcset {
    unsigned n;
@@ -1654,6 +1654,36 @@ fc_kernel_check(struct run *r)
    bool ok = check_f32(r, "out", S(r, 1), want, n, 1, zero, zero) && check_u32(r, "iout", S(r, 3), iwant, n, 1);
    free(want);
    free(iwant);
+   return ok;
+}
+
+/* --- fc_vec (round 25) ----------------------------------------------------------------------------------------- */
+
+/* an int3 constant (MTLDataTypeInt3, 12 bytes): two values and none (reads 0) */
+static const struct fcset fc_vec_a = { 1, { { 5, 12, { 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0 } } } };
+static const struct fcset fc_vec_b = { 1, { { 5, 12, { 40, 0, 0, 0, 50, 0, 0, 0, 60, 0, 0, 0 } } } };
+
+static void
+fc_vec_setup(struct run *r)
+{
+   uint32_t *o = slot(r, 0, r->threads * 4);
+   for (unsigned i = 0; i < r->threads; i++)
+      o[i] = 0xdeadbeefu;
+}
+
+static bool
+fc_vec_check(struct run *r)
+{
+   const uint8_t *p = fc_get(r->t->fc, 5);
+   int32_t g[3] = { 0, 0, 0 };
+   if (p)
+      memcpy(g, p, 12);
+   unsigned n = r->threads;
+   uint32_t *want = calloc(n, 4);
+   for (unsigned i = 0; i < n; i++)
+      want[i] = (uint32_t)(g[0] * 10000 + g[1] * 100 + g[2] + (int32_t)i * (g[0] + g[1] + g[2]));
+   bool ok = check_u32(r, "out", S(r, 0), want, n, 1);
+   free(want);
    return ok;
 }
 
@@ -4579,6 +4609,12 @@ static const struct test tests[] = {
    { "fc_kernel_none", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, MUST_ROAD, NULL, fc_kernel_setup, fc_kernel_check },
    { "stage_in_k", NULL, "stage_in_k", { 8, 4, 1 }, { 1, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, stage_in_setup,
      stage_in_check, .stage_in = 1 },
+   { "fc_vec_a", "fc_vec", "fc_vec", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, &fc_vec_a, fc_vec_setup,
+     fc_vec_check },
+   { "fc_vec_b", "fc_vec", "fc_vec", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, &fc_vec_b, fc_vec_setup,
+     fc_vec_check },
+   { "fc_vec_none", "fc_vec", "fc_vec", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, fc_vec_setup,
+     fc_vec_check },
    { "fc_gate_on", "fc_gate", "fc_gate", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, &fc_gate_on, fc_gate_setup,
      fc_gate_check },
    { "fc_gate_off", "fc_gate", "fc_gate", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, &fc_gate_off, fc_gate_setup,

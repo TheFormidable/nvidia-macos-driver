@@ -213,6 +213,7 @@ enum {
    X(unsigned, LLVMGetNumIndices, (LLVMValueRef))                                                                \
    X(const unsigned *, LLVMGetIndices, (LLVMValueRef))                                                           \
    X(int, LLVMIsGlobalConstant, (LLVMValueRef))                                                                  \
+   X(int, LLVMGetLinkage, (LLVMValueRef))                                                                        \
    X(int, LLVMIsExternallyInitialized, (LLVMValueRef))                                                           \
    X(LLVMValueRef, LLVMGetFirstGlobal, (LLVMModuleRef))                                                          \
    X(LLVMValueRef, LLVMGetNextGlobal, (LLVMValueRef))                                                            \
@@ -565,7 +566,12 @@ struct air_tr {
    struct hash_table *rt_accel;  /* parameter -> its buffer slot + 1 */
    bool rt_slot31;
    bool tg_unsized;             /* round 24: refused at a void [[threadgroup(n)]] argument with no length */
-   bool rf_access_unsure;       /* round 24: a buffer's reflected access is the translator's inliner's (AIR_RF_UNSURE) */
+   uint32_t tg_default[NVMTL_AIR_NIR_MAX_BUFFERS];   /* round 25: a void [[threadgroup(n)]] pointer's default length as
+                                                       * the translator types it, 0 where not decided (air_tg_before_passes) */
+   const char *tg_default_why[NVMTL_AIR_NIR_MAX_BUFFERS];
+   bool rf_access_unsure;       /* round 24: a buffer's reflected access is the translator's inliner's (AIR_RF_UNSURE);
+                                 * round 25: only where that inliner runs and does not splice every helper on the way */
+   bool rf_inliner;             /* round 25: the translator's text inliner runs on this text (air_rf_before_passes) */
    bool ib_zero;                /* round 19: a tile function's implicit imageblock, read as 0 and written nowhere, for the
                                  * reflection only (NVMTL_AIR_NIR_REFLECT_ONLY) */
    nir_variable *vpidx_var;     /* round 13: a fragment's [[viewport_array_index]] input */
@@ -2945,6 +2951,8 @@ struct air_pre {
    struct set *sources;          /* entry parameters the translator reads from memory */
    struct hash_table *ptr;       /* a pointer value -> the buffers (by index) it may point into, a uint32_t mask */
    struct hash_table *held;      /* an alloca -> the buffers of the pointers stored in it */
+   LLVMValueRef leaf;            /* round 25 (debug): the value air_pre_data last called data, NULL for its budget */
+   struct hash_table *param_fn;  /* round 25: a helper's parameter -> its function */
 };
 
 static uint32_t
@@ -2981,6 +2989,68 @@ air_pre_alloca(struct air_pre *p, LLVMValueRef v)
    return NULL;
 }
 
+/* Round 25 (the debt's groups, w34/debt): what the translator's wrapper (buffer_addresses.rs data_dependent) follows
+ * where the pre-pass called a value data at once.
+ * - An AIR math call the translator lowers to a value instruction (air_intrinsics.rs: Lowered; air.convert.* to the
+ *   conversion opcodes, passes/air_calls/conversions.rs lower_convert; air.[fast_|native_]fmax/fmin/max/min/clamp/
+ *   floor/ceil/round/rint/trunc to GLSL.std.450 NMax/NMin/NClamp/FMax/FMin/FClamp/Floor/Ceil/Round/RoundEven/Trunc,
+ *   bfloat_glsl.rs glsl_extinst): no OpFunctionCall, load, image or atomic op is left of it in the module the wrapper
+ *   reads, so data_dependent follows its operands (buffer_addresses.rs:44). RenderBox's (int)coordinate indices,
+ *   WindowServer's fixed_frag fmax. */
+static bool
+air_pre_value_intrinsic(const char *n)
+{
+   if (air_starts(n, "air.convert."))
+      return true;
+   /* is_air_math's stems (air.<stem>., air.fast_<stem>., air.native_<stem>.) glsl_extinst maps one to one */
+   const char *r = air_starts(n, "air.fast_") ? n + 9 : air_starts(n, "air.native_") ? n + 11 :
+                   air_starts(n, "air.") ? n + 4 : NULL;
+   static const char *const stem[] = { "fmax.", "fmin.", "max.", "min.", "clamp.", "floor.", "ceil.", "round.", "rint.",
+                                        "trunc." };
+   for (unsigned i = 0; r && i < ARRAY_SIZE(stem); i++)
+      if (air_starts(r, stem[i]))
+         return true;
+   return false;
+}
+
+static bool air_pre_data(struct air_pre *p, LLVMValueRef v, unsigned *budget);
+
+/* - A helper's parameter: the translator's module either splices the helper into its caller (native/inline.rs, the
+ *   emitter's inline_all_emitted_helpers), where the parameter is the call's argument, or keeps it a function, where
+ *   it is an OpFunctionParameter, which data_dependent never calls data (no instruction of a block defines it:
+ *   buffer_addresses.rs:37). So it is data only where an argument a call passes for it is: GL's
+ *   gld.tex_info_get_swizzle(info, 0..3) indexing its texture-info record in the uniform buffer. A helper used other
+ *   than called directly (its address taken), or one no live call reaches, stays data. */
+static bool
+air_pre_param_data(struct air_pre *p, LLVMValueRef v, unsigned *budget)
+{
+   LLVMValueRef fn = NULL;
+   unsigned idx = 0;
+   struct hash_entry *he = p->param_fn ? _mesa_hash_table_search(p->param_fn, v) : NULL;
+   if (he) {
+      fn = (LLVMValueRef)he->data;
+      while (idx < L.LLVMCountParams(fn) && L.LLVMGetParam(fn, idx) != v)
+         idx++;
+   }
+   if (!fn || idx >= L.LLVMCountParams(fn))
+      return p->leaf = v, true;
+   bool any = false;
+   for (LLVMUseRef u = L.LLVMGetFirstUse(fn); u; u = L.LLVMGetNextUse(u)) {
+      LLVMValueRef c = L.LLVMGetUser(u);
+      if (!L.LLVMIsAInstruction(c) || L.LLVMGetInstructionOpcode(c) != OP_CALL || L.LLVMGetCalledValue(c) != fn ||
+          idx >= L.LLVMGetNumArgOperands(c))
+         return p->leaf = v, true;
+      if (!_mesa_set_search(p->insts, c))
+         continue;   /* a call in a block or function the translator drops (round 18's view) */
+      any = true;
+      if (air_pre_data(p, L.LLVMGetOperand(c, idx), budget))
+         return true;
+   }
+   if (!any)
+      return p->leaf = v, true;
+   return false;
+}
+
 static bool
 air_pre_data(struct air_pre *p, LLVMValueRef v, unsigned *budget)
 {
@@ -2989,19 +3059,22 @@ air_pre_data(struct air_pre *p, LLVMValueRef v, unsigned *budget)
    if (!v)
       return false;
    if (!*budget)
-      return true;
+      return p->leaf = NULL, true;
    (*budget)--;
-   if (_mesa_set_search(p->sources, v) || _mesa_hash_table_search(p->params, v))
-      return true;
+   if (_mesa_set_search(p->sources, v))
+      return p->leaf = v, true;
+   if (_mesa_hash_table_search(p->params, v))
+      return air_pre_param_data(p, v, budget);
    if (!_mesa_set_search(p->insts, v))
       return false;   /* a constant, or an entry argument */
    switch (L.LLVMGetInstructionOpcode(v)) {
    case OP_LOAD: case OP_PHI:
-      return true;
+      return p->leaf = v, true;
    case OP_CALL: {
       LLVMValueRef callee = L.LLVMGetCalledValue(v);
-      if (!callee || !L.LLVMIsAFunction(callee) || !air_starts(air_name(callee, NULL), "llvm."))
-         return true;
+      if (!callee || !L.LLVMIsAFunction(callee) ||
+          (!air_starts(air_name(callee, NULL), "llvm.") && !air_pre_value_intrinsic(air_name(callee, NULL))))
+         return p->leaf = v, true;
       for (unsigned i = 0; i < L.LLVMGetNumArgOperands(v); i++)
          if (air_pre_data(p, L.LLVMGetOperand(v, i), budget))
             return true;
@@ -4220,12 +4293,22 @@ air_k16_graph(struct air_tr *t, LLVMValueRef fn, struct k16_graph *g)
       if (n == K16_MAX_BLOCKS)
          K16_NO("more than 128 blocks");
       const char *bn = L.LLVMGetBasicBlockName(b);
-      if (bn && *bn)
-         K16_NO("a named block");   /* the text's label (and the planner's order by it) is not ported */
+      /* round 25: a named block is the planner's "%<name>" (tir parse_block_label: the text's label with its %), a GL
+       * program's helpers' allocaBlock/globalBlock/block/case/afterSwitch; its label takes no number. A name the text
+       * quotes (another character than [A-Za-z0-9_.]) is not ported */
+      bool named = bn && *bn;
+      for (const char *c = named ? bn : ""; *c; c++)
+         if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '_' || *c == '.'))
+            K16_NO("a named block the text quotes");
+      if (named && strlen(bn) > 20)
+         K16_NO("a block name longer than 20");
       _mesa_hash_table_insert(index, b, (void *)(uintptr_t)(n + 1));
       bb[n] = b;
       char name[24];
-      snprintf(name, sizeof name, "%%%ld", slot++);
+      if (named)
+         snprintf(name, sizeof name, "%%%s", bn);
+      else
+         snprintf(name, sizeof name, "%%%ld", slot++);
       air_k16_add_node(g, name);
       for (LLVMValueRef ins = L.LLVMGetFirstInstruction(b); ins; ins = L.LLVMGetNextInstruction(ins)) {
          size_t len = 0;
@@ -7436,6 +7519,56 @@ air_k21_zero_uses(struct air_tr *t, struct set *insts, struct set *done, LLVMVal
    return true;
 }
 
+/* round 25 (NVMTL_AIR_NIR_DEBUG): why the pre-pass calls a buffer's GEP index data: the value air_pre_data stopped at
+ * (a helper's parameter, a load from a local variable, a load through a buffer, a phi, a call), for the debt's
+ * classification (w34/debt) */
+static void
+air_pre_want_dbg(struct air_pre *p, LLVMValueRef gep, int k, uint32_t m)
+{
+   LLVMValueRef v = p->leaf;
+   LLVMValueRef fn = L.LLVMGetBasicBlockParent(L.LLVMGetInstructionParent(gep));
+   const char *kind = "budget";
+   char extra[256] = "";
+   if (v && L.LLVMIsAArgument(v)) {
+      kind = _mesa_set_search(p->sources, v) ? "entry-source" : "param";
+      LLVMValueRef pf = NULL;
+      unsigned idx = 0;
+      for (LLVMValueRef g = L.LLVMGetFirstFunction(p->t->module); g && !pf; g = L.LLVMGetNextFunction(g))
+         for (unsigned q = 0; q < L.LLVMCountParams(g) && !pf; q++)
+            if (L.LLVMGetParam(g, q) == v)
+               pf = g, idx = q;
+      if (!pf)
+         return;
+      unsigned calls = 0, cconst = 0;
+      for (LLVMUseRef u = L.LLVMGetFirstUse(pf); u; u = L.LLVMGetNextUse(u)) {
+         LLVMValueRef c = L.LLVMGetUser(u);
+         if (!L.LLVMIsAInstruction(c) || L.LLVMGetInstructionOpcode(c) != OP_CALL || idx >= L.LLVMGetNumArgOperands(c))
+            continue;
+         calls++;
+         cconst += L.LLVMIsAConstantInt(L.LLVMGetOperand(c, idx)) ? 1 : 0;
+      }
+      snprintf(extra, sizeof extra, " %s#%u calls %u constant %u", air_name(pf, NULL), idx, calls, cconst);
+   } else if (v && L.LLVMIsAInstruction(v)) {
+      const int op = L.LLVMGetInstructionOpcode(v);
+      if (op == OP_LOAD) {
+         LLVMValueRef a = L.LLVMGetOperand(v, 0);
+         kind = air_pre_alloca(p, a) ? "load-local" : air_pre_mask(p->ptr, a) ? "load-buffer" :
+                L.LLVMIsAGlobalVariable(a) || (L.LLVMIsAConstantExpr(a)) ? "load-global" : "load-other";
+         if (L.LLVMIsAArgument(a) || (L.LLVMIsAInstruction(a) && L.LLVMIsAArgument(L.LLVMGetOperand(a, 0))))
+            kind = air_pre_mask(p->ptr, a) ? "load-buffer" : "load-param-ptr";
+      } else if (op == OP_PHI) {
+         kind = "phi";
+      } else if (op == OP_CALL) {
+         kind = "call";
+         LLVMValueRef c = L.LLVMGetCalledValue(v);
+         snprintf(extra, sizeof extra, " %s", c && L.LLVMIsAFunction(c) ? air_name(c, NULL) : "?");
+      } else {
+         kind = "other";
+      }
+   }
+   fprintf(stderr, "air-nir: k25 want %#x in %s index %d: %s%s\n", m, air_name(fn, NULL), k, kind, extra);
+}
+
 static void
 air_dd_before_passes(struct air_tr *t)
 {
@@ -7471,13 +7604,15 @@ air_dd_before_passes(struct air_tr *t)
       t->k18 = air_k18_build(t, f);
    struct air_pre p = { t, _mesa_pointer_set_create(t->mem), _mesa_pointer_hash_table_create(t->mem),
                         _mesa_pointer_set_create(t->mem), _mesa_pointer_hash_table_create(t->mem),
-                        _mesa_pointer_hash_table_create(t->mem) };
+                        _mesa_pointer_hash_table_create(t->mem), NULL, _mesa_pointer_hash_table_create(t->mem) };
    for (LLVMValueRef g = L.LLVMGetFirstFunction(t->module); g; g = L.LLVMGetNextFunction(g)) {
       if (L.LLVMIsDeclaration(g) || !air_k18_live_fn(t, g))
          continue;
       if (g != f)
-         for (unsigned k = 0; k < L.LLVMCountParams(g); k++)
+         for (unsigned k = 0; k < L.LLVMCountParams(g); k++) {
             _mesa_hash_table_insert(p.params, L.LLVMGetParam(g, k), (void *)1);
+            _mesa_hash_table_insert(p.param_fn, L.LLVMGetParam(g, k), g);
+         }
       for (LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(g); bb; bb = L.LLVMGetNextBasicBlock(bb)) {
          if (!air_k18_live_block(t, bb))
             continue;
@@ -7710,17 +7845,20 @@ air_dd_before_passes(struct air_tr *t)
       /* round 18: a pointer select the fold folded to one of the entry's arguments is that argument */
       changed |= air_k18_alias_masks(t, p.ptr);
    }
+   const bool want_dbg = getenv("NVMTL_AIR_NIR_DEBUG") != NULL;
    set_foreach(p.insts, e) {
       LLVMValueRef gep = (LLVMValueRef)e->key;
       if (L.LLVMGetInstructionOpcode(gep) != OP_GEP)
          continue;
       const uint32_t m = air_pre_mask(p.ptr, L.LLVMGetOperand(gep, 0));
-      if (!m || (t->pre_wanted & m) == m)
+      if (!m || ((t->pre_wanted & m) == m && !want_dbg))
          continue;
       for (int k = 1; k < L.LLVMGetNumOperands(gep); k++) {
          unsigned budget = 24;
          if (air_pre_data(&p, L.LLVMGetOperand(gep, k), &budget)) {
             t->pre_wanted |= m;
+            if (want_dbg)
+               air_pre_want_dbg(&p, gep, k, m);
             break;
          }
       }
@@ -8756,12 +8894,19 @@ air_bind_arguments(struct air_tr *t, LLVMValueRef args_node)
           * argument's type, as many as fit in 32 KB, at least one */
          if (!len && (t->req->flags & NVMTL_AIR_NIR_TG_DEFAULT) && a->size && a->size <= 32768)
             len = (uint32_t)(MAX2(MIN2(512ull, 32768ull / a->size), 1ull) * a->size);
+         /* round 25: a void pointer (no air.arg_type_size) as the translator types it, where the frontend decides it
+          * from the AIR (air_tg_before_passes) */
+         if (!len && (t->req->flags & NVMTL_AIR_NIR_TG_DEFAULT) && !a->size)
+            len = t->tg_default[a->location];
          if (!len) {
             /* round 24: a void pointer (no air.arg_type_size): its default length is the translator's typing of it,
              * the native IR's view after its own normalizations and inlining (passes/stage_input/mod.rs:1036-1062:
              * raw (ir/raw_buffer.rs: more than one GEP source type through its roots) uint[2048], else the pointee
              * ir/pointer_pointees.rs votes, 512 of them); the plugin asks again with the lengths at a dispatch */
             t->tg_unsized = !a->size;
+            if (!a->size && t->tg_default_why[a->location])
+               unsupported(t, "threadgroup argument %llu has no length in the request (its typing: %s)",
+                           (unsigned long long)a->location, t->tg_default_why[a->location]);
             unsupported(t, "threadgroup argument %llu has no length in the request",
                         (unsigned long long)a->location);
          }
@@ -14707,8 +14852,12 @@ air_fc_specialize(struct air_tr *t, LLVMContextRef ctx)
       struct air_mem *m = he->data;
       if (!m->stored)
          continue;
+      /* round 25: the value's own bytes (its store size): a <3 x i32> global (VFX's probe_grid, an int3 function
+       * constant's MTL_FC_INIT_ copy) is 16 bytes with alignment, and its initializer stores 12; the translator's
+       * Private variable of it is a vec3, with no padding to read */
+      const uint64_t vsize = MIN2(m->size, L.LLVMStoreSizeOfType(t->layout, L.LLVMGlobalGetValueType(m->global)));
       bool known = true;
-      for (uint64_t i = 0; i < m->size && known; i++)
+      for (uint64_t i = 0; i < vsize && known; i++)
          known = m->known[i];
       if (!known)
          continue;
@@ -14840,6 +14989,8 @@ air_run_passes(struct air_tr *t, LLVMContextRef ctx, bool fold)
 #define AIR_RF_READONLY  4u
 #define AIR_RF_WRITEONLY 8u
 #define AIR_RF_UNSURE    16u  /* round 24: used only as an argument of helpers that do not read it (air_rf_before_passes) */
+#define AIR_RF_DEAD      32u  /* round 25: no instruction reads it, followed through the calls (air_rf_dead_param) */
+#define AIR_RF_SPLICED   64u  /* round 25: ... and the translator's text inliner splices every helper it passes through */
 
 struct air_rf_node {
    LLVMValueRef *ops;
@@ -19259,6 +19410,62 @@ air_ab_texcalls(struct air_tr *t)
    return false;
 }
 
+/* Round 25 (the reflection before any inlining): a parameter no instruction actually uses, followed through the calls:
+ * every use of it is an argument of a defined function whose parameter is itself such a parameter (no use at all, or
+ * only passed on the same way), at most 8 calls deep. Where the translator's text inliner splices those helpers into
+ * the entry, its reflection reads the parameter's name nowhere in the entry (refine_buffer_access_from_entry:
+ * "Unused"); the frontend's own reading, before any inlining, is the same: nothing reads the buffer */
+static bool
+air_rf_dead_param(LLVMValueRef v, unsigned depth)
+{
+   if (!depth)
+      return false;
+   for (LLVMUseRef u = L.LLVMGetFirstUse(v); u; u = L.LLVMGetNextUse(u)) {
+      LLVMValueRef user = L.LLVMGetUser(u);
+      LLVMValueRef callee = L.LLVMIsAInstruction(user) && L.LLVMGetInstructionOpcode(user) == OP_CALL
+                            ? L.LLVMGetCalledValue(user) : NULL;
+      if (!callee || !L.LLVMIsAFunction(callee) || L.LLVMIsDeclaration(callee))
+         return false;
+      for (unsigned a = 0; a < L.LLVMGetNumArgOperands(user); a++)
+         if (L.LLVMGetOperand(user, a) == v &&
+             (a >= L.LLVMCountParams(callee) || !air_rf_dead_param(L.LLVMGetParam(callee, a), depth - 1)))
+            return false;
+      if (L.LLVMGetCalledValue(user) == v)
+         return false;
+   }
+   return true;
+}
+
+/* Round 25, the delta of the experiment (reflect before any inlining, w34/refl): where the translator's reflection
+ * differs from the frontend's "Unused" for such a parameter, the translator's text inliner did not run or did not
+ * splice the helper, and the parameter's name is still in the entry's text (refine_buffer_access_from_entry,
+ * reflect/mod.rs:2814: "Unused" only where the name occurs nowhere in the body). What the inlining removes, read in
+ * the translator: native/mod.rs lower_resource_object_fields runs inline.rs inline_and_forward_object_fields, whose
+ * try_inline(san_ll, None) splices every internal helper (parse_def_header: the word "internal" before the name, or a
+ * @gld. name), only when the text names an air.texture or air.sampler argument and holds "alloca " and "store ptr".
+ * So a dead parameter is "Unused" where that inliner runs and every helper it is passed through is internal; anywhere
+ * else its access is the attributes' or the metadata's, as for a used one. */
+static bool
+air_rf_dead_spliced(LLVMValueRef v, unsigned depth)
+{
+   if (!depth)
+      return false;
+   for (LLVMUseRef u = L.LLVMGetFirstUse(v); u; u = L.LLVMGetNextUse(u)) {
+      LLVMValueRef user = L.LLVMGetUser(u);
+      LLVMValueRef callee = L.LLVMIsAInstruction(user) && L.LLVMGetInstructionOpcode(user) == OP_CALL
+                            ? L.LLVMGetCalledValue(user) : NULL;
+      if (!callee || !L.LLVMIsAFunction(callee) || L.LLVMIsDeclaration(callee))
+         return false;
+      if (L.LLVMGetLinkage(callee) != 8 /* LLVMInternalLinkage */ && !air_starts(air_name(callee, NULL), "gld."))
+         return false;
+      for (unsigned a = 0; a < L.LLVMGetNumArgOperands(user); a++)
+         if (L.LLVMGetOperand(user, a) == v &&
+             (a >= L.LLVMCountParams(callee) || !air_rf_dead_spliced(L.LLVMGetParam(callee, a), depth - 1)))
+            return false;
+   }
+   return true;
+}
+
 static void
 air_rf_before_passes(struct air_tr *t)
 {
@@ -19278,6 +19485,10 @@ air_rf_before_passes(struct air_tr *t)
                   kw = L.LLVMGetEnumAttributeKindForName("writeonly", 9);
    t->rf_param = rzalloc_array(t->mem, uint8_t, n + 1);
    t->rf_params = n;
+   /* round 25: whether the translator's text inliner runs on this text (lower_resource_object_fields' condition) */
+   const bool inliner = (air_rt_text_has(t, "!\"air.texture\"") > 0 || air_rt_text_has(t, "!\"air.sampler\"") > 0) &&
+                        air_rt_text_has(t, "alloca ") > 0 && air_rt_text_has(t, "store ptr") > 0;
+   t->rf_inliner = inliner;
    for (unsigned p = 0; p < n; p++) {
       LLVMValueRef v = L.LLVMGetParam(f, p);
       uint8_t m = L.LLVMGetFirstUse(v) ? AIR_RF_USED : 0;
@@ -19305,7 +19516,269 @@ air_rf_before_passes(struct air_tr *t)
       }
       if (only_dead_args)
          m |= AIR_RF_UNSURE;
+      if (L.LLVMGetFirstUse(v) && air_rf_dead_param(v, 8)) {
+         m |= AIR_RF_DEAD;
+         if (inliner && air_rf_dead_spliced(v, 8))
+            m |= AIR_RF_SPLICED;
+      }
       t->rf_param[p] = m;
+   }
+}
+
+/* Round 25 (Winograd without lengths): the default length of a void [[threadgroup(n)]] pointer (no air.arg_type_size)
+ * as the translator types it when the request gives no length, read from the AIR before any pass. The translator's
+ * rule (passes/stage_input/mod.rs:1036-1062 and workgroup_array_elements:34-62): a raw parameter
+ * (ir/raw_buffer.rs infer_raw_buffer_params:31-391: more than one non-wrapper type among the GEP source types through
+ * its roots and the load types through its direct aliases, or a vector load through a root whose element a source
+ * type is or holds) is uint[2048] (emitter/helpers.rs raw_workgroup_array_type), 8192 bytes; another its one pointee
+ * T, min(512, 32768 / sizeof T) of them. The roots: the parameter, its casts, GEPs, phis of one root and, the
+ * translator's inliner splicing the helpers into the entry, a live helper's parameter a call passes it to. Decided
+ * only where the walk through phis and the walk without them give the same answer (the translator's normalizations
+ * rewrite loop pointer phis, which this does not copy) and nothing else reaches the pointer (a select, a store of it,
+ * a byte GEP, a memcpy, a declaration's argument, a pointer compared or converted); elsewhere not decided (the
+ * pipeline without lengths stays on the SPIR-V road, as in round 24). */
+#define TG_ROOT 1u
+#define TG_DIRECT 2u
+#define TG_PHI 4u
+
+struct air_tg_walk {
+   LLVMTypeRef src_all[8], src_direct[8], vec_all[8], vec_direct[8];
+   unsigned n_all, n_direct, nv_all, nv_direct;
+   const char *why;
+};
+
+static void
+air_tg_add(LLVMTypeRef *set, unsigned *n, LLVMTypeRef ty, struct air_tg_walk *w)
+{
+   for (unsigned i = 0; i < *n; i++)
+      if (set[i] == ty)
+         return;
+   if (*n == 8) {
+      w->why = "more than 8 types through the pointer";
+      return;
+   }
+   set[(*n)++] = ty;
+}
+
+static bool
+air_tg_vector_match(LLVMTypeRef source, LLVMTypeRef elem)
+{
+   if (L.LLVMGetTypeKind(source) == TY_VECTOR && L.LLVMGetVectorSize(source) > 1)
+      return L.LLVMGetElementType(source) == elem;
+   return source == elem;
+}
+
+/* the decided length of one walk's types, 0 and *why where none */
+static uint32_t
+air_tg_decide(struct air_tr *t, LLVMTypeRef *src, unsigned n, LLVMTypeRef *vec, unsigned nv, const char **why)
+{
+   for (unsigned i = 0; i < n; i++) {
+      const int k = L.LLVMGetTypeKind(src[i]);
+      if (k == TY_STRUCT || k == TY_ARRAY || k == TY_POINTER) {
+         *why = "a structure, array or pointer type through the pointer";
+         return 0;
+      }
+      if (k == TY_INTEGER && L.LLVMGetIntTypeWidth(src[i]) == 8) {
+         *why = "a byte GEP through the pointer";
+         return 0;
+      }
+   }
+   if (n > 1)
+      return 2048u * 4u;
+   /* The translator's vector-load rule (raw_buffer.rs:357-366: a vector load through a root whose element is a source
+    * type, or a source vector's element) is not decided here: the diff on MPS's 16 Winograd kernels (w34/wino) found
+    * its view of vector loads is the native IR after its text normalizations, not the AIR's (the two
+    * cnnConvWinograd_8x8_..._half_intermediate load <4 x half> and <2 x half> through the pointer in the AIR, and the
+    * translator's view has no vector load there: half[512]; the AIR's rule would say raw, uint[2048]) */
+   bool vec_rule = false;
+   for (unsigned v = 0; v < nv && !vec_rule; v++)
+      for (unsigned i = 0; i < n && !vec_rule; i++)
+         vec_rule = air_tg_vector_match(src[i], vec[v]);
+   if (vec_rule) {
+      *why = "a vector load through the pointer of its one element type (the translator's vector-load rule reads its "
+             "normalized IR, not ported)";
+      return 0;
+   }
+   if (n != 1) {
+      *why = "no access through the pointer";
+      return 0;
+   }
+   const uint64_t size = air_size(t, src[0]);
+   if (!size || size > 32768) {
+      *why = "an element of no size or past 32 KB";
+      return 0;
+   }
+   return (uint32_t)(MAX2(MIN2(512ull, 32768ull / size), 1ull) * size);
+}
+
+static void
+air_tg_before_passes(struct air_tr *t)
+{
+   if (!(t->req->flags & NVMTL_AIR_NIR_TG_DEFAULT))
+      return;
+   if (!t->layout)
+      t->layout = L.LLVMGetModuleDataLayout(t->module);   /* set by air_fc_specialize only with constants given */
+   unsigned nk = L.LLVMGetNamedMetadataNumOperands(t->module, "air.kernel");
+   if (!nk)
+      return;
+   LLVMValueRef *nodes = rzalloc_array(t->mem, LLVMValueRef, nk);
+   L.LLVMGetNamedMetadataOperands(t->module, "air.kernel", nodes);
+   LLVMValueRef f = NULL, args = NULL;
+   for (unsigned i = 0; i < nk && !f; i++) {
+      LLVMValueRef *ops;
+      unsigned c = air_md_operands(nodes[i], &ops, t->mem);
+      if (c < 3 || !ops[0] || !L.LLVMIsAFunction(ops[0]))
+         continue;
+      if (t->req->entry && strcmp(air_name(ops[0], NULL), t->req->entry))
+         continue;
+      f = ops[0], args = ops[2];
+   }
+   if (!f || !args || !L.LLVMIsAMDNode(args))
+      return;
+   LLVMValueRef *an;
+   const unsigned na = air_md_operands(args, &an, t->mem);
+   for (unsigned i = 0; i < na; i++) {
+      LLVMValueRef *ops;
+      unsigned c = air_md_operands(an[i], &ops, t->mem);
+      uint64_t index, loc = ~0ull;
+      const char *kind = c >= 2 ? air_md_string(ops[1]) : NULL;
+      if (!kind || (strcmp(kind, "air.threadgroup") && strcmp(kind, "air.buffer")) || !air_md_int(ops[0], &index) ||
+          index >= L.LLVMCountParams(f))
+         continue;
+      bool sized = false;
+      uint64_t space = ~0ull;
+      for (unsigned k = 2; k + 1 < c; k++) {
+         const char *key = air_md_string(ops[k]);
+         if (key && !strcmp(key, "air.arg_type_size"))
+            sized = true;
+         if (key && !strcmp(key, "air.location_index"))
+            air_md_int(ops[k + 1], &loc);
+         if (key && !strcmp(key, "air.address_space"))
+            air_md_int(ops[k + 1], &space);
+      }
+      /* a threadgroup argument: air.threadgroup, or a buffer in address space 3 (air_read_arg) */
+      if (strcmp(kind, "air.threadgroup") && space != 3)
+         continue;
+      if (sized || loc >= NVMTL_AIR_NIR_MAX_BUFFERS)
+         continue;
+      struct air_tg_walk w = { 0 };
+      struct hash_table *root = _mesa_pointer_hash_table_create(t->mem);
+      LLVMValueRef param = L.LLVMGetParam(f, (unsigned)index);
+      _mesa_hash_table_insert(root, param, (void *)(uintptr_t)(TG_ROOT | TG_DIRECT));
+      struct util_dynarray work;
+      util_dynarray_init(&work, t->mem);
+      util_dynarray_append_typed(&work, LLVMValueRef, param);
+      unsigned steps = 0;
+      while (util_dynarray_num_elements(&work, LLVMValueRef) && !w.why) {
+         LLVMValueRef v = util_dynarray_pop(&work, LLVMValueRef);
+         const uintptr_t fl = (uintptr_t)_mesa_hash_table_search(root, v)->data;
+         for (LLVMUseRef u = L.LLVMGetFirstUse(v); u && !w.why; u = L.LLVMGetNextUse(u)) {
+            if (++steps > 200000) {
+               w.why = "a walk past its budget";
+               break;
+            }
+            LLVMValueRef user = L.LLVMGetUser(u);
+            if (!L.LLVMIsAInstruction(user)) {
+               w.why = "a constant use of the pointer";
+               break;
+            }
+            LLVMBasicBlockRef ub = L.LLVMGetInstructionParent(user);
+            if (!air_k18_live_block(t, ub) || !air_k18_live_fn(t, L.LLVMGetBasicBlockParent(ub)))
+               continue;   /* a block or function the translator's function-constant folding drops */
+            const int op = L.LLVMGetInstructionOpcode(user);
+            uintptr_t nf = 0;
+            LLVMValueRef next = NULL;
+            switch (op) {
+            case OP_BITCAST: case OP_ADDRSPACECAST:
+               next = user, nf = fl;
+               break;
+            case OP_GEP:
+               if (L.LLVMGetOperand(user, 0) != v) {
+                  w.why = "the pointer as a GEP index";
+                  break;
+               }
+               air_tg_add(w.src_all, &w.n_all, L.LLVMGetGEPSourceElementType(user), &w);
+               if (!(fl & TG_PHI))
+                  air_tg_add(w.src_direct, &w.n_direct, L.LLVMGetGEPSourceElementType(user), &w);
+               next = user, nf = TG_ROOT | (fl & TG_PHI);
+               break;
+            case OP_LOAD: {
+               LLVMTypeRef lt = L.LLVMTypeOf(user);
+               if ((fl & TG_DIRECT)) {
+                  air_tg_add(w.src_all, &w.n_all, lt, &w);
+                  if (!(fl & TG_PHI))
+                     air_tg_add(w.src_direct, &w.n_direct, lt, &w);
+               }
+               if (L.LLVMGetTypeKind(lt) == TY_VECTOR && L.LLVMGetVectorSize(lt) > 1) {
+                  air_tg_add(w.vec_all, &w.nv_all, L.LLVMGetElementType(lt), &w);
+                  if (!(fl & TG_PHI))
+                     air_tg_add(w.vec_direct, &w.nv_direct, L.LLVMGetElementType(lt), &w);
+               }
+               break;
+            }
+            case OP_STORE:
+               if (L.LLVMGetOperand(user, 0) == v)
+                  w.why = "the pointer stored";
+               else if (L.LLVMGetTypeKind(L.LLVMTypeOf(L.LLVMGetOperand(user, 0))) == TY_POINTER)
+                  w.why = "a pointer stored through the pointer";
+               break;
+            case OP_PHI:
+               next = user, nf = TG_ROOT | TG_PHI;
+               break;
+            case OP_CALL: {
+               LLVMValueRef callee = L.LLVMGetCalledValue(user);
+               if (!callee || !L.LLVMIsAFunction(callee) || L.LLVMIsDeclaration(callee) || callee == v) {
+                  w.why = "the pointer passed to a declaration";
+                  break;
+               }
+               for (unsigned a = 0; a < L.LLVMGetNumArgOperands(user) && !w.why; a++) {
+                  if (L.LLVMGetOperand(user, a) != v)
+                     continue;
+                  if (a >= L.LLVMCountParams(callee)) {
+                     w.why = "the pointer passed past a helper's parameters";
+                     break;
+                  }
+                  LLVMValueRef cp = L.LLVMGetParam(callee, a);
+                  struct hash_entry *ce = _mesa_hash_table_search(root, cp);
+                  const uintptr_t cf = fl;
+                  if (!ce || (((uintptr_t)ce->data | cf) != (uintptr_t)ce->data)) {
+                     _mesa_hash_table_insert(root, cp, (void *)((ce ? (uintptr_t)ce->data : 0) | cf));
+                     util_dynarray_append_typed(&work, LLVMValueRef, cp);
+                  }
+               }
+               break;
+            }
+            default:
+               w.why = "the pointer selected, compared or converted";
+               break;
+            }
+            if (next) {
+               struct hash_entry *ne = _mesa_hash_table_search(root, next);
+               if (!ne || (((uintptr_t)ne->data | nf) != (uintptr_t)ne->data)) {
+                  _mesa_hash_table_insert(root, next, (void *)((ne ? (uintptr_t)ne->data : 0) | nf));
+                  util_dynarray_append_typed(&work, LLVMValueRef, next);
+               }
+            }
+         }
+      }
+      const char *why_all = NULL, *why_direct = NULL;
+      uint32_t all = 0, direct = 0;
+      if (!w.why) {
+         all = air_tg_decide(t, w.src_all, w.n_all, w.vec_all, w.nv_all, &why_all);
+         direct = air_tg_decide(t, w.src_direct, w.n_direct, w.vec_direct, w.nv_direct, &why_direct);
+      }
+      /* raw by its types decided only where both walks see more than one (the walk without phis is the AIR as the
+       * translator's normalizations of loop pointer phis may leave it) */
+      if (!w.why && all && all == direct)
+         t->tg_default[loc] = all;
+      else
+         t->tg_default_why[loc] = w.why ? w.why : why_all ? why_all : why_direct ? why_direct :
+                                  "the walk through phis and the walk without them type it differently (the translator's "
+                                  "normalizations of loop pointer phis decide it)";
+      if (getenv("NVMTL_AIR_NIR_DEBUG"))
+         fprintf(stderr, "air-nir: k25 threadgroup %llu: %u bytes (through phis %u, without %u; %u/%u types, %u/%u vector "
+                 "loads)%s%s\n", (unsigned long long)loc, t->tg_default[loc], all, direct, w.n_all, w.n_direct, w.nv_all,
+                 w.nv_direct, t->tg_default_why[loc] ? ": " : "", t->tg_default_why[loc] ? t->tg_default_why[loc] : "");
    }
 }
 
@@ -19316,9 +19789,16 @@ air_rf_refined_access(struct air_tr *t, uint32_t param, const char *access)
    if (param >= t->rf_params)
       return access;
    const uint8_t m = t->rf_param[param];
-   if ((m & AIR_RF_UNSURE) && !(m & AIR_RF_READNONE))
-      t->rf_access_unsure = true;   /* the result says so (NVMTL_AIR_NIR_RES_REFLECT_ACCESS) */
-   if (!(m & AIR_RF_USED) || (m & AIR_RF_READNONE))
+   /* round 25: the experiment (w34/refl): the frontend's reading below equals the translator's reflection on every
+    * function that took the translator's (the cache's 203, WindowServer's 4, 77 made without constants: 284 of 284),
+    * so the plugin takes the frontend's. Not measured: a text the inliner runs on where a helper on the way is not
+    * internal (try_inline leaves that call, and the name, in the entry); that one still takes the translator's
+    * reflection (NVMTL_AIR_NIR_RES_REFLECT_ACCESS) */
+   if ((m & AIR_RF_DEAD) && !(m & AIR_RF_READNONE) && t->rf_inliner && !(m & AIR_RF_SPLICED))
+      t->rf_access_unsure = true;
+   /* round 25: the frontend's own reading (air_rf_dead_param), "Unused" where the translator's inliner splices the
+    * helpers it is passed through (air_rf_dead_spliced) */
+   if (!(m & AIR_RF_USED) || (m & AIR_RF_READNONE) || ((m & AIR_RF_DEAD) && (m & AIR_RF_SPLICED)))
       return "Unused";
    if (m & AIR_RF_READONLY)
       return "ReadOnly";
@@ -20889,6 +21369,7 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
       if (req->flags & (NVMTL_AIR_NIR_REFLECT | NVMTL_AIR_NIR_ARGBUF))
          air_rf_before_passes(t);
       air_dd_before_passes(t);
+      air_tg_before_passes(t);   /* round 25: after the function-constant view (air_dd_before_passes builds it) */
       air_ib_before_passes(t);
       if (req->flags & NVMTL_AIR_NIR_ARGBUF)
          t->ab_texcalls = air_ab_texcalls(t);

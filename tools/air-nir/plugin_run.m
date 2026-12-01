@@ -687,8 +687,8 @@ run_test(const struct test *t)
    id<MTLFunction> fn = nil;
    if (t->fc) {
       MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
-      for (unsigned i = 0; i < t->fc->n; i++)   /* the plugin hands over the bytes; only their width follows the type */
-         [cv setConstantValue:t->fc->v[i].bytes type:t->fc->v[i].size == 1 ? MTLDataTypeBool : MTLDataTypeUInt atIndex:t->fc->v[i].index];
+      for (unsigned i = 0; i < t->fc->n; i++)   /* the plugin hands over the bytes; only their width follows the type (round 25: 12, an int3) */
+         [cv setConstantValue:t->fc->v[i].bytes type:t->fc->v[i].size == 1 ? MTLDataTypeBool : t->fc->v[i].size == 12 ? MTLDataTypeInt3 : MTLDataTypeUInt atIndex:t->fc->v[i].index];
       fn = [lib newFunctionWithName:@(t->entry) constantValues:cv error:&e];
       [cv release];
    } else
@@ -1299,7 +1299,7 @@ run_render_test(const struct rtest *t)
    if (t->fc) {
       MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
       for (unsigned i = 0; i < t->fc->n; i++)
-         [cv setConstantValue:t->fc->v[i].bytes type:t->fc->v[i].size == 1 ? MTLDataTypeBool : MTLDataTypeUInt atIndex:t->fc->v[i].index];
+         [cv setConstantValue:t->fc->v[i].bytes type:t->fc->v[i].size == 1 ? MTLDataTypeBool : t->fc->v[i].size == 12 ? MTLDataTypeInt3 : MTLDataTypeUInt atIndex:t->fc->v[i].index];
       if (t->fc_both)
          vf = [lib newFunctionWithName:@(t->vfn) constantValues:cv error:&e];
       ff = t->ffn ? [lib newFunctionWithName:@(t->ffn) constantValues:cv error:&e] : nil;

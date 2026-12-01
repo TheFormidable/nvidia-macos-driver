@@ -5,11 +5,17 @@
 // Winograd shape: a void threadgroup pointer). Each case is dispatched with 4096 bytes of threadgroup memory at index 0,
 // its output checked against the CPU's and written to OUTDIR/<case>.bin. The road its threadgroup-memory variant took is
 // in driver.log ("compute pixel sampler variant built: <kernel> (AIR to NIR|SPIR-V)").
-struct tg_case { const char *name, *kernel; uint32_t mode; };
+// Round 25: the -nolen cases dispatch the pipeline made without lengths, with no setThreadgroupMemoryLength: (the
+// translator's default typing of the void pointer, 8192 bytes here, which the frontend now derives from the AIR where it
+// decides it); the line also gives the pipeline's maxTotalThreadsPerThreadgroup and staticThreadgroupMemoryLength, for
+// the two roads' lines to be compared.
+struct tg_case { const char *name, *kernel; uint32_t mode, nolen; };
 static const struct tg_case tg_cases[] = {
-   { "tg-mixed-float", "tg_mixed", 0 },
-   { "tg-mixed-half", "tg_mixed", 1 },
-   { "tg-half", "tg_half", 1 },
+   { "tg-mixed-float", "tg_mixed", 0, 0 },
+   { "tg-mixed-half", "tg_mixed", 1, 0 },
+   { "tg-half", "tg_half", 1, 0 },
+   { "tg-mixed-float-nolen", "tg_mixed", 0, 1 },
+   { "tg-half-nolen", "tg_half", 1, 1 },
 };
 
 static float
@@ -52,7 +58,8 @@ tgcard(const char *path, const int64_t *c0)
       [ce setComputePipelineState:ps];
       [ce setBuffer:out offset:0 atIndex:0];
       [ce setBytes:params length:sizeof params atIndex:1];
-      [ce setThreadgroupMemoryLength:4096 atIndex:0];
+      if (!k->nolen)
+         [ce setThreadgroupMemoryLength:4096 atIndex:0];
       [ce dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
       [ce endEncoding];
       [cb commit];
@@ -91,7 +98,8 @@ tgcard(const char *path, const int64_t *c0)
          if (fabsf(got[gid] - want) > 1e-5f * fmaxf(1.0f, fabsf(want)) && bad++ < 4)
             printf("  %s: thread %u: %g, the reference %g\n", k->name, gid, got[gid], want);
       }
-      printf("%-16s %s  pipeline road %s\n", k->name, bad ? "FAIL" : "PASS", road_of(ps));
+      printf("%-16s %s  pipeline road %s  max threads %lu static tg %lu\n", k->name, bad ? "FAIL" : "PASS", road_of(ps),
+             (unsigned long)ps.maxTotalThreadsPerThreadgroup, (unsigned long)ps.staticThreadgroupMemoryLength);
       failed += bad != 0;
       [out release];
       [ps release];

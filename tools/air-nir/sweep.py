@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # usage: tools/air-nir/sweep.py AIRSWEEP NVK.dylib LLVM.dylib OUT.tsv FILE|@LIST...
-#        tools/air-nir/sweep.py --reflect AIRSWEEP NVK.dylib LLVM.dylib TRANSLATOR.dylib OUT.tsv FILE|@LIST...
+#        tools/air-nir/sweep.py --reflect [--debt-groups GRAMMAR.json PREV.json|-] AIRSWEEP NVK.dylib LLVM.dylib
+#                                   TRANSLATOR.dylib OUT.tsv FILE|@LIST...
 # (a LIST line may be "path<TAB>entry<TAB>index=hex,...": one kernel with function-constant values, airsweep.c)
 #
 # Runs airsweep (airsweep.c) over the files, restarting it after the file it was in when it crashed (that file's
@@ -13,6 +14,7 @@
 # translator's (compare() below: the bindings matched as a set, the translator's BufferAddressTable left out, which no
 # reader of the plugin's takes); prints equal, different by key, not reflected by the frontend (why) and refused.
 import json, os, re, subprocess, sys, tempfile, collections
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 def bkey(b):
     d = b.get("descriptor") or {}
@@ -56,6 +58,10 @@ def compare(fe, tr, path, out):
         out.append(path)
 
 def reflect_main(args):
+    debt_groups = None
+    if args and args[0] == "--debt-groups":
+        debt_groups = (args[1], args[2])
+        args = args[3:]
     exe, nvk, llvm, xlate, out = args[:5]
     files = []
     for a in args[5:]:
@@ -134,10 +140,23 @@ def reflect_main(args):
                 continue
             if msg == "REFLECT_ACCESS" and fej != "-":
                 # round 24: the plugin takes the translator's reflection for it (a buffer passed only to helpers that do
-                # not read it, whose access the translator's inliner decides); the frontend's is not what the app sees
+                # not read it, whose access the translator's inliner decides); the frontend's is not what the app sees.
+                # Round 25: the frontend's own reflection of it (before any inlining) compared all the same
                 counts["reflection taken from the translator (a buffer's access)"] += 1
                 by_stage["translator's reflection " + stage] += 1
-                o.write("TRREFL\t%s\t%s\t%s\n" % (path, name, stage))
+                own = "-"
+                if not trj.startswith("ERR:"):
+                    try:
+                        d2 = []
+                        compare(json.loads(fej), json.loads(trj), "", d2)
+                        own = "OWN-EQUAL" if not d2 else "OWN-DIFF " + " ".join(sorted(set(d2)))
+                    except ValueError:
+                        own = "OWN-BADJSON"
+                    counts["... the frontend's own reflection of it " + own.split(" ")[0]] += 1
+                    if own.startswith("OWN-DIFF"):
+                        for k in sorted(set(d2)):
+                            keys["(translator's reflection, the frontend's own) " + k] += 1
+                o.write("TRREFL\t%s\t%s\t%s\t%s\n" % (path, name, stage, own))
                 continue
             if fej == "-":
                 counts["not reflected by the frontend"] += 1
@@ -190,6 +209,19 @@ def reflect_main(args):
     for k, n in refused.most_common(15):
         print("%6d  %s" % (n, k))
     print("descriptor buffers: " + (", ".join("%s %d" % kv for kv in sorted(descs.items())) or "none asked for"))
+    if debt_groups:
+        import debt_groups as dg
+        grammar, prev = debt_groups
+        lines = []
+        for a in args[5:]:
+            lines += [l.rstrip("\n") for l in open(a[1:]) if l.strip()] if a.startswith("@") else [a]
+        rows = dg.run(exe, nvk, llvm, xlate, grammar, out, lines)
+        with open(out + ".debt.tsv", "w") as o:
+            for r in rows:
+                o.write("DEBT\t%s\t%s\t%s\tb%d\t%s\t%s\n" % r)
+        gr = dg.groups(rows)
+        json.dump(gr, open(out + ".debt.json", "w"), indent=1, sort_keys=True)
+        dg.report(gr, json.load(open(prev)) if prev != "-" else None)
 
 def main():
     if sys.argv[1] == "--reflect":
