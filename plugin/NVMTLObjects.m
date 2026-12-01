@@ -2305,6 +2305,9 @@ static int nvmtl_surface_out_planes(NSArray<NVMTLTexture *> *roots)
 - (NSUInteger)parentRelativeSlice { return _relativeSlice; }
 - (NSUInteger)arrayLength { uint32_t l = _parent ? _viewSlices : ([self nvi]->layers ?: 1), t = (uint32_t)[self textureType]; return t == 6 ? l / 6 : (t == 1 || t == 3 || t == 8) ? l : 1; }
 - (NSUInteger)sampleCount { return [self nvi]->samples > 1 ? [self nvi]->samples : 1; }
+// Metal's own textures answer numFaces (6 for a cube or cube array, 1 otherwise); the debug layer bounds a copy's
+// slice by arrayLength * numFaces, and without it every copy to or from slice 0 was "slice(0) must be < (0)" (plan-1).
+- (NSUInteger)numFaces { const MTLTextureType t = [self textureType]; return t == MTLTextureTypeCube || t == MTLTextureTypeCubeArray ? 6 : 1; }
 - (MTLTextureType)textureType { return (MTLTextureType)(_parent ? _viewType : [self nvi]->mtl_type); }
 - (MTLPixelFormat)pixelFormat { return _fmt ? _fmt : MTLPixelFormatRGBA8Unorm; }
 - (IOSurfaceRef)iosurface { return _shareable ? NULL : _surf; }
@@ -3141,6 +3144,21 @@ static MTLBindingAccess nvmtl_access_for(id a) {
     return MTLBindingAccessReadOnly;
 }
 static MTLTextureType nvmtl_textype_for_shape(id shape) {
+    // The reflection's texture_shape is an object (the frontend's and the translator's TextureShape: dimension D1, D2,
+    // D3, Cube or Buffer, arrayed, multisampled). Its description was searched for "Array" and "3D", which it never
+    // holds ("arrayed = 1", "D3"), so every 2D array, 3D, cube array, multisampled and buffer texture argument was
+    // reflected as 2D; Metal's debug layer then reports each binding of the right texture as the wrong type (plan-1).
+    if ([shape isKindOfClass:[NSDictionary class]]) {
+        id d = shape[@"dimension"];
+        const BOOL arr = [shape[@"arrayed"] respondsToSelector:@selector(boolValue)] && [shape[@"arrayed"] boolValue];
+        const BOOL ms = [shape[@"multisampled"] respondsToSelector:@selector(boolValue)] && [shape[@"multisampled"] boolValue];
+        if ([d isEqual:@"Buffer"]) return MTLTextureTypeTextureBuffer;
+        if ([d isEqual:@"D1"]) return arr ? MTLTextureType1DArray : MTLTextureType1D;
+        if ([d isEqual:@"D3"]) return MTLTextureType3D;
+        if ([d isEqual:@"Cube"]) return arr ? MTLTextureTypeCubeArray : MTLTextureTypeCube;
+        if (ms) return arr ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample;
+        return arr ? MTLTextureType2DArray : MTLTextureType2D;
+    }
     NSString *s = [shape isKindOfClass:[NSString class]] ? shape : [shape description];
     if (!s.length) return MTLTextureType2D;
     if ([s rangeOfString:@"CubeArray"].location != NSNotFound) return MTLTextureTypeCubeArray;
@@ -8503,6 +8521,9 @@ static void nvmtl_late_present(void) {
     if (nvmtl_cb_group_wait_due(handlersGroup)) dispatch_group_wait(_scheduledGroup, DISPATCH_TIME_FOREVER);
 }
 - (MTLCommandBufferStatus)status { [_completionCondition lock]; MTLCommandBufferStatus s = _cbstatus; [_completionCondition unlock]; return s; }
+// Metal's own command buffers answer isCommitted (SPI); the forwarding net answered NO, so Metal's debug layer reported
+// every -waitUntilCompleted after -commit as "waitUntilCompleted on uncommitted command buffer" (plan-1).
+- (BOOL)isCommitted { [_completionCondition lock]; const BOOL c = _cbstatus >= MTLCommandBufferStatusCommitted; [_completionCondition unlock]; return c; }
 - (NSError *)error { return _cbError; }
 - (id<MTLCommandQueue>)commandQueue { return _queue; }
 - (id<MTLDevice>)device { return _queue ? [_queue device] : nil; }

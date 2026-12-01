@@ -26,7 +26,7 @@ fb_log_has(const char *needle)
 static int
 fb_road(id ps)
 {
-   return ps && rroad_ivar ? *((const uint8_t *)(__bridge void *)ps + ivar_getOffset(rroad_ivar)) : -1;
+   return ps && rroad_ivar ? *((const uint8_t *)(__bridge void *)plugin_object(ps) + ivar_getOffset(rroad_ivar)) : -1;
 }
 
 /* one draw of t with ps into a fresh target, read back into r->back[0]; *dropped: the command buffer did not run (the
@@ -234,7 +234,7 @@ run_ws_test(int phase)
    id<MTLLibrary> clib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&e];
    id<MTLFunction> kf = [clib newFunctionWithName:@"conv_edge"];
    id<MTLComputePipelineState> cps = kf ? [dev newComputePipelineStateWithFunction:kf error:&e] : nil;
-   const int road = cps && road_ivar ? *((const uint8_t *)(__bridge void *)cps + ivar_getOffset(road_ivar)) : -1;
+   const int road = cps && road_ivar ? *((const uint8_t *)(__bridge void *)plugin_object(cps) + ivar_getOffset(road_ivar)) : -1;
    bool ok = cps != nil;
    if (!ok)
       snprintf(why, sizeof why, "no pipeline: %s", e.localizedDescription.UTF8String ?: "?");

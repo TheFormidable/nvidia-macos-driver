@@ -1052,6 +1052,17 @@ static void nvmtl_plane_selftest_early(void);
               NVMTL_U("featureProfile"), NVMTL_U("maxTextureWidth2D"), NVMTL_U("maxComputeTextures"), NVMTL_U("maxComputeBuffers"));
         #undef NVMTL_U
     } else nvlog("limits: -initLimits not found - every table-served limit stays 0 (CoreImage will refuse renders)");
+    // _MTLDevice's -featureQueries (MTLDeviceFeatureQueries, made from this device's own supports* answers) is set by
+    // -initFeatureQueries, which Apple's drivers run in their init and this one did not: it answered nil, and Metal's
+    // debug layer (MTL_DEBUG_LAYER=1) then failed every feature check, aborting at the first texture made from a buffer
+    // ("(null) is not supported on this device", plan-1). For a BOOL query the object answers as nil did for every
+    // feature this device does not claim itself.
+    SEL fq = sel_registerName("initFeatureQueries");
+    if ([self respondsToSelector:fq]) {
+        ((void (*)(id, SEL))objc_msgSend)(self, fq);
+        id q = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("featureQueries"));
+        nvlog("features: -initFeatureQueries -> %s", q ? object_getClassName(q) : "nil");
+    }
     return self;
 }
 

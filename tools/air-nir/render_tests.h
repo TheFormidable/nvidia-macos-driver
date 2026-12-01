@@ -3260,7 +3260,7 @@ rtile_road(struct rrun *r)
 {
    Class c = objc_getClass("NVMTLRenderPipelineState");
    Ivar iv = c ? class_getInstanceVariable(c, "_tileCps") : NULL;
-   NSDictionary *cps = iv && r->tile_ps ? object_getIvar(r->tile_ps, iv) : nil;
+   NSDictionary *cps = iv && r->tile_ps ? object_getIvar(plugin_object(r->tile_ps), iv) : nil;
    int road = -1;
    for (id k in cps) {
       id p = cps[k];
@@ -3285,10 +3285,10 @@ rtile_spirv(struct rrun *r)
    Ivar kf = fc ? class_getInstanceVariable(fc, "_function") : NULL;
    if (!tf || !iv || !kf || !r->tile_ps)
       return "the plugin's tile pipeline has no _tileFn, _tileCps or _function";
-   const char *m = spirv_made(object_getIvar(r->tile_ps, tf));
+   const char *m = spirv_made(object_getIvar(plugin_object(r->tile_ps), tf));
    if (m)
       return "the tile function's SPIR-V was made: the translator ran for it at newFunctionWithName:";
-   NSDictionary *cps = object_getIvar(r->tile_ps, iv);
+   NSDictionary *cps = object_getIvar(plugin_object(r->tile_ps), iv);
    for (id k in cps) {
       id p = cps[k];
       if (p != [NSNull null] && (m = spirv_made(object_getIvar(p, kf))))

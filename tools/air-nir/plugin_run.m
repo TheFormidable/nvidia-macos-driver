@@ -83,6 +83,7 @@ struct run {
     * (useResource:usage:) and not bound (ab_addr, ab_tex, ab_samp); enc is the argument encoder ab_enc_begin made */
    uint32_t ab_slots, ab_texs, ab_samps;
    id<MTLArgumentEncoder> enc;
+   bool ab_unmade;   /* plan-1: an argument encoder the setup asked for was not made (the argument buffer is unwritten) */
    id<MTLVisibleFunctionTable> vft;   /* round 20: the test's visible function table (vft_fns) */
 };
 
@@ -396,8 +397,10 @@ ab_enc_begin(struct run *r, unsigned index, int nested, unsigned dst, size_t off
                                          : [r->enc newArgumentEncoderForBufferAtIndex:(NSUInteger)nested];
    [r->enc release];
    r->enc = e;
-   if (!e)
+   if (!e) {
+      r->ab_unmade = true;
       return 0;
+   }
    [e setArgumentBuffer:r->slot[dst].b offset:off];
    return (unsigned)e.encodedLength;
 }
@@ -568,6 +571,17 @@ static char disptime[1024];
 static FILE *tsv;
 static Ivar road_ivar;
 
+/* MTL_DEBUG_LAYER=1 (plan-1): the device is wrapped in Metal's MTLDebugDevice as MTLCreateSystemDefaultDevice wraps
+ * it, so every object the tests make is the layer's; the plugin's own object behind one (its ivars are read below) is
+ * the end of its -baseObject chain */
+static id
+plugin_object(id o)
+{
+   while (o && [o respondsToSelector:@selector(baseObject)])
+      o = [o performSelector:@selector(baseObject)];
+   return o;
+}
+
 enum outcome { PASS, FAIL, SKIPPED };
 
 /* round 13: PLUGIN_RUN_NO_SPIRV=1 checks every pipeline on the road: none of its functions' SPIR-V was made (their
@@ -577,6 +591,7 @@ enum outcome { PASS, FAIL, SKIPPED };
 static const char *
 spirv_made(id fn)
 {
+   fn = plugin_object(fn);
    if (!fn)
       return NULL;
    Ivar lazy = class_getInstanceVariable(object_getClass(fn), "_spirvLazy");
@@ -601,6 +616,8 @@ spirv_made(id fn)
 static id
 stage_made(id ps, id fn, const char *ivar)
 {
+   ps = plugin_object(ps);
+   fn = plugin_object(fn);
    if (!ps || !fn)
       return fn;
    Ivar nl = class_getInstanceVariable(object_getClass(fn), "_needsLink");
@@ -626,6 +643,7 @@ static const char *
 spirv_made_stage(id fn, bool mesh)
 {
    const char *m = spirv_made(fn);
+   fn = plugin_object(fn);
    if (!m || !mesh || !fn)
       return m;
    Ivar sp = class_getInstanceVariable(object_getClass(fn), "_spirv");
@@ -756,7 +774,7 @@ run_test(const struct test *t)
       ps = [dev newComputePipelineStateWithFunction:fn error:&e];
       ps_ms = ms_since(t0);
    }
-   const int road = ps && road_ivar ? *((const uint8_t *)(__bridge void *)ps + ivar_getOffset(road_ivar)) : ps ? 0 : -1;
+   const int road = ps && road_ivar ? *((const uint8_t *)(__bridge void *)plugin_object(ps) + ivar_getOffset(road_ivar)) : ps ? 0 : -1;
    const char *road_name = road == 1 ? "nir" : road == 0 ? "spirv" : "none";
    if (t->flags & MUST_REFUSE) {
       const bool ok = road != 1;
@@ -783,6 +801,7 @@ run_test(const struct test *t)
       /* a kernel that calls visible functions: the pipeline's linked function (its _function), the descriptor's own
        * one deferred to the link and never translated */
       id cfn = ps ? stage_made(ps, fn, "_function") : fn;
+      cfn = plugin_object(cfn);
       Ivar lazy = cfn ? class_getInstanceVariable(object_getClass(cfn), "_spirvLazy") : NULL;
       const bool none = lazy && *((const BOOL *)(__bridge void *)cfn + ivar_getOffset(lazy));
       const char *made = none ? spirv_made(cfn) : NULL;   /* round 20: with PLUGIN_RUN_NO_LINK_XL=1, the link's maker too */
@@ -811,6 +830,24 @@ run_test(const struct test *t)
    t->setup(&r);
    [r.enc release];
    r.enc = nil;
+   /* plan-1: a kernel whose argument buffer could not be encoded is not dispatched: it would read the pointers of an
+    * unwritten argument buffer (behind Metal's debug layer, which makes no encoder of this plugin's reflection, that
+    * was a GPU fault on this process's channel) */
+   if (r.ab_unmade) {
+      printf("%-16s FAIL     an argument encoder was not made (not dispatched)\n", name);
+      fprintf(tsv, "%s\t%s\tFAIL\t%.3f\t%.3f\t%.3f\t\t\t0\tno argument encoder\n", name, road_name, lib_ms, fn_ms, ps_ms);
+      for (unsigned i = 0; i < NVMTL_AIR_NIR_MAX_BUFFERS; i++)
+         [r.slot[i].b release];
+      for (unsigned i = 0; i < 16; i++) {
+         [r.tex[i].tex release];
+         [r.tex[i].stage.b release];
+      }
+      for (unsigned i = 0; i < 32; i++)
+         [r.samp[i] release];
+      [r.vft release];
+      [ps release]; [fn release]; [lib release];
+      return FAIL;
+   }
    id<MTLBuffer> ind = nil;
    if (t->flags & GRID_INDIRECT) {
       ind = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
@@ -985,7 +1022,7 @@ run_align_test(void)
    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&e];
    id<MTLFunction> fn = [lib newFunctionWithName:@"align_copy"];
    id<MTLComputePipelineState> ps = fn ? [dev newComputePipelineStateWithFunction:fn error:&e] : nil;
-   const int road = ps && road_ivar ? *((const uint8_t *)(__bridge void *)ps + ivar_getOffset(road_ivar)) : ps ? 0 : -1;
+   const int road = ps && road_ivar ? *((const uint8_t *)(__bridge void *)plugin_object(ps) + ivar_getOffset(road_ivar)) : ps ? 0 : -1;
    const char *road_name = road == 1 ? "nir" : road == 0 ? "spirv" : "none";
    bool ok = ps != nil;
    if (!ok)
@@ -1341,7 +1378,7 @@ run_render_test(const struct rtest *t)
       ps = vf && (ff || !t->ffn) ? [dev newRenderPipelineStateWithDescriptor:d error:&e] : nil;
    const double ps_ms = ms_since(t0);
    [d release];
-   const int road = ps && rroad_ivar ? *((const uint8_t *)(__bridge void *)ps + ivar_getOffset(rroad_ivar)) : ps ? 0 : -1;
+   const int road = ps && rroad_ivar ? *((const uint8_t *)(__bridge void *)plugin_object(ps) + ivar_getOffset(rroad_ivar)) : ps ? 0 : -1;
    const char *road_name = road == 1 ? "nir" : road == 0 ? "spirv" : "none";
    /* a stage that calls visible functions is the pipeline's linked function (its _linkedVert, _linkedFrag), the
     * descriptor's own one deferred to the link and never translated (_needsLink, no SPIR-V) */
@@ -1723,6 +1760,19 @@ main(int argc, char **argv)
    if (!dev) {
       fprintf(stderr, "plugin_run: the plugin made no device\n");
       return 2;
+   }
+   if (getenv("MTL_DEBUG_LAYER") && !strcmp(getenv("MTL_DEBUG_LAYER"), "1")) {
+      Class dbg = objc_lookUpClass("MTLDebugDevice");
+      SEL init = sel_registerName("initWithBaseObject:parent:");
+      id wrapped = dbg && class_getInstanceMethod(dbg, init) ? ((id(*)(id, SEL, id, id))objc_msgSend)([dbg alloc], init, dev, nil) : nil;
+      if (!wrapped) {
+         fprintf(stderr, "plugin_run: MTL_DEBUG_LAYER=1 but Metal's MTLDebugDevice did not wrap the device\n");
+         return 2;
+      }
+      dev = wrapped;
+      printf("debug layer: the device is a %s over %s (MTL_DEBUG_LAYER_ERROR_MODE=%s, MTL_DEBUG_LAYER_WARNING_MODE=%s)\n",
+             object_getClassName(dev), object_getClassName(plugin_object(dev)),
+             getenv("MTL_DEBUG_LAYER_ERROR_MODE") ?: "unset", getenv("MTL_DEBUG_LAYER_WARNING_MODE") ?: "unset");
    }
    queue = [dev newCommandQueue];
    printf("device %s, NVMTL_AIR_NIR=%s, corrupt %d\n", dev.name.UTF8String, getenv("NVMTL_AIR_NIR") ?: "unset", corrupt);
