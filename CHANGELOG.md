@@ -1,6 +1,46 @@
 # Changelog
 
-## After 3.0.49 (in the tree, not packaged)
+## 3.0.50
+
+**AIR to NIR, round 24** (not released; packaged and signed for the owner's RTX 5050, not installed). On top of 3.0.49.
+The frontend is built for macOS from `src/compiler/air` for the first time; ray queries take the road; MPS's Winograd
+convolutions run on the road at their dispatches; kept buffers are decided by the frontend's own analysis. NVK's ABI is
+14; the translator does not change.
+
+### What changed
+
+- **The AIR-to-NIR frontend leaves NVK's directory** (below, in the tree since 3.0.49): this package is the first built
+  that way. `libvulkan_nouveau.dylib` exports the same six functions; the plugin set gives what 3.0.49 gave (218 tests on
+  the road, 217 on the SPIR-V road, robust compute 115 of 115, 83 render dumps equal; with this round's two render tests,
+  220 and 219, and 85 dumps equal at the end of the round).
+- **Ray queries on the road**: a kernel with an instance acceleration structure (VFX's DDGI and ray-traced lighting) is
+  translated as the translator's `ray_query.rs` lowers `air.intersect.*`: the structure bound at its buffer slot, NVK's
+  software traversal, the committed hit's fields and user instance ID. 10 of VFX's 13 such kernels take the road when
+  made without constants (the other 3 read a constant VFX gives). The docs' "refused on both roads" was stale: the
+  SPIR-V road made them. Test: `tools/air-nir/rt` (`card`: 14 cases against the CPU's reference, both roads, the same
+  bytes; NVK_HWRT_QUERY unset).
+- **MPS's Winograd convolutions**: `llvm.agx2.*matmad*` (Apple's GPU's 2-lane matrix multiply-add) is lowered as the
+  translator lowers it, and a kernel whose `void` threadgroup argument has no length takes the SPIR-V road for its
+  pipeline (the translator types that pointer for its default length) and the road for every dispatch that sets the
+  length (`setThreadgroupMemoryLength:`). Test: `tools/air-nir/rt` `tgcard`.
+- **Kept buffers by the frontend's own analysis**: every buffer a render stage indexes with data is kept as a
+  bounds-checked storage-buffer descriptor unless the ported rules prove the translator does not keep it; the plugin no
+  longer asks the translator's module for them (it still does where such a buffer is stored to, read as 64-bit values
+  or has a pointer into it used as a value, whose form the translator's module decides at the buffer's end). Over the
+  AIR cache, WindowServer's, CoreAnimation's and the desktop's functions and the ones made without constants, no
+  function keeps less than the translator; the frontend keeps more (a bounds-checked descriptor where the SPIR-V road
+  reads through the address) in 113; the functions asking the translator's module went from 241 to 3 (the cache's 164
+  to 1, the desktop's 1 to 0). Tests: plugin_run's `r_k24a` and `r_k24b`.
+- **Reflections**: a buffer passed only to helpers that do not read it is no longer reflected by the frontend (the
+  translator's reflection says `Unused` or not by its own inliner): the plugin takes the translator's reflection for
+  such a function, its NIR staying the frontend's (ABI 14, `NVMTL_AIR_NIR_RES_REFLECT_ACCESS`). The 57 reflections made
+  without constants that differed are the translator's again: no reflection differs on any list.
+- **Guarded vector loads**: a `float3` or `half3` read through a pointer loaded from memory is read one component at a
+  time (NAK took such a load whole and NVK made no pipeline).
+- **Raster order groups** (design only): `tools/vk-interlock/win` and `docs/notes/rog-design-windows.md`, the
+  interlock probe for NVIDIA's own driver on Windows.
+
+### The frontend leaves NVK's directory (in the tree since 3.0.49; first packaged in 3.0.50)
 
 **The AIR-to-NIR frontend leaves NVK's directory.** Mesa's `AGENTS.md` asks AI agents not to change `src/nouveau`;
 the frontend, written by agents, was copied into `src/nouveau/vulkan`. It now sits in `src/compiler/air`, beside the
@@ -12,8 +52,8 @@ other frontends to NIR, and is compiled into the Vulkan runtime that `libvulkan_
   NIR options and the UBO and SSBO address formats (the answers NVK gives its own SPIR-V road).
 - `nvk/nvk-air-nir.patch` keeps only the NVMTL engine's driconf entry; its two lines in NVK's `meson.build` are gone.
 - Checked on Linux (host NVK on the drm shim as an RTX 5050): `tools/air-nir/run.sh` gives the same output before
-  and after the move, line for line (41 translated, 21 refused, the same NAK instruction and cycle counts). Not
-  built for macOS yet: the next package's build is the first.
+  and after the move, line for line (41 translated, 21 refused, the same NAK instruction and cycle counts). Built
+  for macOS first in round 24 (3.0.50): the same six exports, the plugin set as 3.0.49's.
 
 ## 3.0.49
 
