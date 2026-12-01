@@ -66,6 +66,8 @@ def fallback(s):
     m = body(dv, '- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {')
     ask, spv = m.find('nvmtl_air_nir_wanted('), m.find('nvmtl_vk_compute_pipeline_create(f->_spirv.bytes, f->_spirv.length, &ps->_p)')
     road = m.find('? nvmtl_air_nir_pipeline(f, nil, &nirWhy) : nil;')
+    if road < 0:   # round 24: the same ask, told whether a refusal was a void threadgroup argument with no length
+        road = m.find('? nvmtl_air_nir_pipeline_ex(f, nil, &nirWhy, &tgUnsized) : nil;')
     els = m.find('} else {', road)
     note = m.find('nvmtl_air_nir_note(f, 0, NO, nirWhy,', spv)
     return 0 <= ask < road < els < spv < note
@@ -78,7 +80,9 @@ def reasons(s):
     ok = bool(nils)
     for p in nils:
         before = mk[max(0, p - 250):p]
-        ok &= ('*why = ' in before) or before.rstrip().endswith('&memoKey, &hit)) ') or 'nvmtl_air_nir_shader(' in before[-200:]
+        # round 24: the shader lookup's refusal hands its flags out (NVMTL_AIR_NIR_RES_TG_UNSIZED) before it returns
+        ok &= ('*why = ' in before) or before.rstrip().endswith('&memoKey, &hit)) ') or 'nvmtl_air_nir_shader(' in before[-200:] or \
+              ('nvmtl_air_nir_shader(' in mk[max(0, p - 450):p] and '*refused_flags = res.resource_flags;' in before)
     sh = body(an, 'static int nvmtl_air_nir_shader(')
     rets = [m.start() for m in re.finditer(r'return -1;', sh)]
     ok &= bool(rets) and all('*why = ' in sh[max(0, p - 300):p] for p in rets)
@@ -309,7 +313,13 @@ def refl_readers(s):
     return ('nvmtl_function_reflection(f);' in body(an, 'static int nvmtl_air_nir_reflected_statics_w(') and
             'nvmtl_function_reflection(fn)' in body(em, 'static NSArray<NSArray *> *nvmtl_static_samplers(NVMTLFunction *fn)') and
             'nvmtl_function_reflection(function);' in body(ll, 'NSArray<NSDictionary *> *nvmtl_embedded_bindings(NVMTLFunction *function)') and
-            direct == 3)   # its definition, nvmtl_function_reflection and the check run
+            # its definition, nvmtl_function_reflection, the check run, and (round 24) nvmtl_translator_reflection, which
+            # only the frontend's reflection reads, for a function whose result says a buffer's access is the
+            # translator's (NVMTL_AIR_NIR_RES_REFLECT_ACCESS)
+            direct == 4 and
+            'return nvmtl_reflect_air_cached(f, f->_air, f->_stage, e, elen);' in body(ll, 'NSData *nvmtl_translator_reflection(') and
+            sum(len(re.findall(r'nvmtl_translator_reflection\(f, ', t)) for k, t in s.items()) == 1 and
+            'nvmtl_translator_reflection(f, te, sizeof te)' in body(an, 'static NSDictionary *nvmtl_air_nir_function_reflection('))
 
 def version_guard(s):
     an, vk = strip_comments(s["plugin/NVMTLAirNir.m"]), strip_comments(s["plugin/nvmtl_vk.c"])

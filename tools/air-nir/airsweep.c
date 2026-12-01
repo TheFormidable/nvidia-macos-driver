@@ -630,8 +630,12 @@ main(int argc, char **argv)
                clean(res.reflection_why);
                clean(e);
                clean(name);
+               /* round 24: a reflection whose buffer access the plugin takes from the translator
+                * (NVMTL_AIR_NIR_RES_REFLECT_ACCESS) says so in the message field */
                printf("RFL\t%d\t%s\t%s\t%s\t%s\t", st, path, name, lists[l][1],
-                      st || getenv("AIRSWEEP_MESSAGES") ? res.message : res.reflection ? "-" : res.reflection_why);
+                      st || getenv("AIRSWEEP_MESSAGES") ? res.message :
+                      res.reflection && (res.resource_flags & NVMTL_AIR_NIR_RES_REFLECT_ACCESS) ? "REFLECT_ACCESS" :
+                      res.reflection ? "-" : res.reflection_why);
                if (res.reflection)
                   fwrite(res.reflection, 1, res.reflection_size, stdout);
                else

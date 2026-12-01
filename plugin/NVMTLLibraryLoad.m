@@ -2249,6 +2249,14 @@ static NSData *nvmtl_reflect_air_cached(NVMTLFunction *function, NSString *ll, N
     return d;
 }
 
+// Round 24: the translator's reflection of f (reflection only, cached as nvmtl_reflect_air_cached keeps it), for a
+// function the road translates whose reflection says a buffer's access is the translator's (NVMTL_AIR_NIR_RES_REFLECT_ACCESS)
+NSData *nvmtl_translator_reflection(NVMTLFunction *f, char *e, size_t elen)
+{
+    if (!f || !f->_air.length || !f->_stage.length) { snprintf(e, elen, "no AIR or stage"); return nil; }
+    return nvmtl_reflect_air_cached(f, f->_air, f->_stage, e, elen);
+}
+
 static _Atomic unsigned long gLkHit, gLkMiss, gLkStored;
 static NSData *nvmtl_translate_link_cached(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes,
                                            const uint8_t *const *payloads, size_t n, NSString **err)

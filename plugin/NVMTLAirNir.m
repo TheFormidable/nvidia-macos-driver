@@ -636,12 +636,15 @@ static int nvmtl_air_nir_shader(NVMTLFunction *f, NSDictionary *tgLen, uint32_t 
     if (kept8) *kept8 = 0;
     const uint32_t flags = nvmtl_air_nir_flags(extra, varyings != nil);
     int rc = nvmtl_air_nir_shader_with(f, tgLen, flags, local, varyings, stageKey, samplers, NULL, res, nir, why, path, memoKey, hit);
-    // version 10: the frontend kept buffers it was sure the translator keeps, every one 32-bit words (kept8 stays 0)
+    // version 10: the frontend kept buffers it was sure the translator keeps, every one 32-bit words (kept8 stays 0);
+    // round 24: an NVK of this round decides them by its own analysis, every buffer it indexes with data kept (bounds-
+    // checked) unless the ported rules prove the translator does not keep it: no descriptor retry
     if (rc == 0 && (res->resource_flags & NVMTL_AIR_NIR_RES_KEPT_SELF) && !*hit) {
         static _Atomic unsigned saidSelf;
         if (atomic_fetch_add(&saidSelf, 1) < 64)
-            nvlog("air-nir: %s indexes buffer(s) %#x with values read from memory; the frontend keeps them as storage-buffer "
-                  "descriptors as the translator's module would, without that module", f->_fname.UTF8String ?: "?", res->descriptor_mask);
+            nvlog("air-nir: %s indexes buffer(s) with values read from memory; the frontend keeps %#x as storage-buffer "
+                  "descriptors by its own reading of the AIR, without the translator's module", f->_fname.UTF8String ?: "?",
+                  res->descriptor_mask);
     }
     if (rc == 0 || !g_air_nir_v7 || res->size < offsetof(struct nvmtl_air_nir_result, descriptor_wanted) + sizeof res->descriptor_wanted ||
         !res->descriptor_wanted)
@@ -1487,6 +1490,29 @@ static NSDictionary *nvmtl_air_nir_function_reflection(NVMTLFunction *f, NSStrin
             d = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:res.reflection length:res.reflection_size freeWhenDone:NO]
                                                 options:0 error:NULL];
             if (![d isKindOfClass:[NSDictionary class]] || !d.count) { d = nil; no = @"its reflection does not parse"; }
+        }
+        // round 24 (version 14): a buffer passed only to helpers that do not read it is reflected Unused or not by the
+        // translator's own inliner, which the frontend does not copy: its reflection is the translator's (reflection
+        // only; the function's NIR stays the frontend's). If that reflection cannot be had, the frontend's is used, as
+        // before this round, and the log says so.
+        if (d && res.size >= offsetof(struct nvmtl_air_nir_result, resource_flags) + sizeof res.resource_flags &&
+            (res.resource_flags & NVMTL_AIR_NIR_RES_REFLECT_ACCESS)) {
+            extern NSData *nvmtl_translator_reflection(NVMTLFunction *f, char *e, size_t elen);
+            char te[512] = { 0 };
+            NSData *tj = nvmtl_translator_reflection(f, te, sizeof te);
+            NSDictionary *td = tj.length ? [NSJSONSerialization JSONObjectWithData:tj options:0 error:NULL] : nil;
+            if ([td isKindOfClass:[NSDictionary class]] && td.count) {
+                d = td;
+                free(res.reflection);
+                res.reflection = malloc(tj.length);
+                if (res.reflection) { memcpy(res.reflection, tj.bytes, tj.length); res.reflection_size = tj.length; }
+                else res.reflection_size = 0;
+                nvmtl_air_nir_line("air-nir: %s %s: its reflection is the translator's (a buffer passed only to helpers that do "
+                                   "not read it); its NIR is the frontend's", f->_stage.UTF8String ?: "?", f->_fname.UTF8String ?: "?");
+            } else
+                nvmtl_air_nir_line("air-nir: %s %s: the translator's reflection could not be had (%s): the frontend's is used, "
+                                   "and a buffer's access may differ from the translator's", f->_stage.UTF8String ?: "?",
+                                   f->_fname.UTF8String ?: "?", te[0] ? te : "?");
         }
         if (kernel && res.nir && !(res.resource_flags & NVMTL_AIR_NIR_RES_NO_PIPELINE)) {
             void *data = NULL; size_t n = 0;

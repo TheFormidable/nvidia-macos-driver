@@ -2100,6 +2100,22 @@ rk23a_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k24a, r_k24b (round 24): kept buffers by the frontend's own analysis, beside a [[front_facing]] argument ----- */
+static bool
+rk24_check(struct rrun *r)
+{
+   const unsigned ix = rk23_w[0] & 63u, m = rk23_w[1];
+   const float w0 = rcol(r, 0, 0, 0)[3];   /* the face both roads see (1 front, 0.5 back), the same at every pixel */
+   if (w0 != 1.0f && w0 != 0.5f)
+      return false;
+   const float v[4] = { h2f(rk23_tab[m & 1u][ix]), h2f(rk23_tab[0][(ix + 1u) & 63u]), (float)ix, w0 };
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++)
+         if (!rwant(r, 0, px, py, v, 4, 1e-6f))
+            return false;
+   return true;
+}
+
 /* ---- r_k23b (round 23, piece 2): a texture and a sampler passed to a helper, beside piece 1's Tables ------------- */
 static void
 rk23b_setup(struct rrun *r)
@@ -3831,6 +3847,16 @@ static const struct rtest rtests[] = {
      "it at an index from data; the translator types the block as the structure itself (no runtime array), so it never "
      "keeps it, and with round 23's piece 1 the road types it the same way and decides it (no SPIR-V made: "
      "PLUGIN_RUN_NO_SPIRV=1)", .road = true },
+   { "r_k24a", "r_k24", "rk24_vs", "rk24a_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL,
+     rk23a_setup, rk24_check, "1e-6 (halves); round 24, kept buffers by the frontend's own analysis: a [[front_facing]] "
+     "fragment (an argument kind the ported kept rules do not cover) reading a structure of two fixed arrays at an index "
+     "from data; the translator never keeps such a block, the frontend keeps it (debt: a bounds-checked descriptor) and "
+     "the bytes are the same on both roads; an NVK before round 24 asks the translator's module (PLUGIN_RUN_NO_SPIRV=1 "
+     "fails there)", .road = true },
+   { "r_k24b", "r_k24", "rk24_vs", "rk24b_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL,
+     rk23a_setup, rk24_check, "1e-6 (halves); round 24: the same with a plain half pointer (a runtime array) indexed from "
+     "data, which both the translator and the frontend keep; an NVK before round 24 asks the translator's module "
+     "(PLUGIN_RUN_NO_SPIRV=1 fails there)", .road = true },
    { "r_k23b", "r_k23b", "rk23b_vs", "rk23b_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL,
      rk23b_setup, rk23b_check, "2e-3 (a half product); RenderBox's alpha_effect shape: a texture and a sampler the "
      "fragment passes to a helper Apple's compiler does not inline, which samples it, beside piece 1's Tables; the "

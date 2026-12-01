@@ -7,6 +7,9 @@
 // usage: rt_test PLUGIN NVK.dylib OUTDIR make METALLIB ENTRY...
 //          the library, each function and its compute pipeline state: the road it took (nir, spirv, none) and the
 //          plugin's error; nothing is dispatched (the census of the functions with an acceleration structure)
+//        rt_test PLUGIN NVK.dylib OUTDIR reflect METALLIB ENTRY...
+//          each function's compute pipeline with its argument information: every binding (name, type, index, access,
+//          used), for comparing the road's reflection with the translator's (NVMTL_AIR_NIR=0)
 //        rt_test PLUGIN NVK.dylib OUTDIR tgcard METALLIB
 //          tg_card.h: MPS's Winograd shape (a void threadgroup pointer) with setThreadgroupMemoryLength:
 //        rt_test PLUGIN NVK.dylib OUTDIR card METALLIB
@@ -118,6 +121,47 @@ make(const char *path, int n, char **entries)
    return made == n ? 0 : 1;
 }
 
+/* ---- reflect: what newComputePipelineState gives the application ---------------------------------------------- */
+
+/* each function's compute pipeline made with its argument information: every binding's name, type, index, access and
+ * whether it is used, one line each (the two roads' lines are compared by the caller) */
+static int
+reflect_args(const char *path, int n, char **entries)
+{
+   NSError *e = nil;
+   id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&e];
+   if (!lib) {
+      printf("library %s: NOT MADE: %s\n", path, e.localizedDescription.UTF8String ?: "(no error)");
+      return 1;
+   }
+   int made = 0;
+   for (int i = 0; i < n; i++) {
+      id<MTLFunction> fn = [lib newFunctionWithName:@(entries[i])];
+      if (!fn) {
+         printf("%s\tfunction NOT MADE\n", entries[i]);
+         continue;
+      }
+      MTLComputePipelineReflection *refl = nil;
+      e = nil;
+      id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:fn
+                                                                         options:MTLPipelineOptionBindingInfo
+                                                                      reflection:&refl
+                                                                           error:&e];
+      if (!ps) {
+         printf("%s\tpipeline NOT MADE: %s\n", entries[i], e.localizedDescription.UTF8String ?: "");
+         continue;
+      }
+      made++;
+      for (id<MTLBinding> b in refl.bindings)
+         printf("%s\tbinding %s type %ld index %lu access %ld used %d\n", entries[i], b.name.UTF8String ?: "?", (long)b.type,
+                (unsigned long)b.index, (long)b.access, (int)b.used);
+      [ps release];
+      [fn release];
+   }
+   [lib release];
+   return made == n ? 0 : 1;
+}
+
 /* ---- card ------------------------------------------------------------------------------------------------------- */
 
 #include "rt_card.h"
@@ -183,6 +227,8 @@ main(int argc, char **argv)
       rc = card(argv[5], c0);
    else if (!strcmp(argv[4], "tgcard"))
       rc = tgcard(argv[5], c0);
+   else if (!strcmp(argv[4], "reflect"))
+      rc = reflect_args(argv[5], argc - 6, argv + 6);
    else {
       fprintf(stderr, "rt_test: no mode %s\n", argv[4]);
       return 2;

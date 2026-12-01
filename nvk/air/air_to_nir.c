@@ -462,6 +462,8 @@ struct air_tr {
    bool desc_forms;
    uint8_t desc_bits[32];
    uint32_t desc_guarded;
+   uint32_t desc_doubt;          /* round 24: buffers kept by the frontend's own analysis, not by a ported rule */
+   uint32_t desc_doubt_want;     /* ... and every buffer it would have asked about (the retry's descriptor_wanted) */
    struct set *dd_sources;      /* parameters that count as read from memory (air_data_dependent) */
    uint32_t pre_wanted;         /* the buffers air_dd_before_passes asks about */
    uint32_t pre_sure;           /* round 12: of those, the ones the translator's wrapper is sure to keep, as 32-bit words
@@ -563,6 +565,7 @@ struct air_tr {
    struct hash_table *rt_accel;  /* parameter -> its buffer slot + 1 */
    bool rt_slot31;
    bool tg_unsized;             /* round 24: refused at a void [[threadgroup(n)]] argument with no length */
+   bool rf_access_unsure;       /* round 24: a buffer's reflected access is the translator's inliner's (AIR_RF_UNSURE) */
    bool ib_zero;                /* round 19: a tile function's implicit imageblock, read as 0 and written nowhere, for the
                                  * reflection only (NVMTL_AIR_NIR_REFLECT_ONLY) */
    nir_variable *vpidx_var;     /* round 13: a fragment's [[viewport_array_index]] input */
@@ -893,9 +896,13 @@ air_local_field_static(LLVMValueRef p)
 
 /* The value's NIR def, refusing a texture or sampler handle (and an aggregate) used as a plain value: they have no def,
  * and Apple's compiler writes is_null_texture of a handle as a ptrtoint and a compare (a SceneKit fragment did). */
+static void air_ssbo_doubt(struct air_tr *t, unsigned n, const char *what);
+
 static nir_def *
 air_vdef(struct air_tr *t, const struct air_val *x)
 {
+   if (x->kind == AIR_SSBO)
+      air_ssbo_doubt(t, x->desc - 1u, "a pointer used as a value (a select, a phi, a compare, a store or a call of it) into");
    if (x->kind == AIR_SSBO)
       unsupported(t, "a pointer into buffer %u, which the SPIR-V road keeps a bounds-checked storage-buffer descriptor, "
                   "used as a value (a select, a phi, a compare, a store or a call of it)", x->desc - 1u);
@@ -1360,9 +1367,23 @@ air_ssbo_align(struct air_tr *t, uint32_t align, unsigned comp_bits)
 /* the width of buffer n's elements in the translator's module (0: not known, or mixed) */
 static unsigned air_ssbo_elem_bits(const struct air_tr *t, unsigned n) { return t->desc_forms && n < 32 ? t->desc_bits[n] : 0; }
 
+/* round 24: an access the frontend's own form does not decide (a store, or a 64-bit value, through a buffer kept by its
+ * own analysis): refused with the buffers it indexes with data, so the plugin asks the translator's module for them */
+static void
+air_ssbo_doubt(struct air_tr *t, unsigned n, const char *what)
+{
+   if (!(t->desc_doubt >> n & 1))
+      return;
+   t->desc_wanted = t->desc_doubt_want;
+   unsupported(t, "%s buffer %u, which the frontend keeps by its own analysis: the translator's element form decides "
+               "what an access at the buffer's end does (NVMTL_AIR_NIR_DESCRIPTORS)", what, n);
+}
+
 static nir_def *
 air_ssbo_load(struct air_tr *t, struct air_val *ptr, unsigned components, unsigned bits, uint32_t align)
 {
+   if (bits > 32)
+      air_ssbo_doubt(t, ptr->desc - 1u, "a 64-bit load from");
    const unsigned eb = air_ssbo_elem_bits(t, ptr->desc - 1u);
    /* a 64-bit value: one value from an array of 64-bit elements, or of elements of mixed widths (round 11: a struct
     * the translator types member by member, NVMTL_AIR_NIR_ELEM_MIXED, its 64-bit members read as such); two words
@@ -1397,6 +1418,7 @@ air_ssbo_load(struct air_tr *t, struct air_val *ptr, unsigned components, unsign
 static void
 air_ssbo_store(struct air_tr *t, struct air_val *ptr, nir_def *value, uint32_t align)
 {
+   air_ssbo_doubt(t, ptr->desc - 1u, "a store to");
    const unsigned n = ptr->desc - 1u, eb = air_ssbo_elem_bits(t, n), bits = value->bit_size;
    const bool mixed = eb == NVMTL_AIR_NIR_ELEM_MIXED, guarded = (t->desc_guarded >> n & 1) && !mixed;
    if (!eb || (!mixed && bits != eb && !(bits == 64 && eb == 32)))
@@ -8598,16 +8620,30 @@ air_bind_arguments(struct air_tr *t, LLVMValueRef args_node)
    /* round 22: a buffer part 1 decides kept (air_k22_kept) needs no post-pass access of its own: its decision reads the
     * translator's module through the AIR the translator reads */
    const uint32_t keep = want & t->pre_sure & (post_sure | t->pre_kept22);
-   if (want && !t->desc_given && (t->req->flags & NVMTL_AIR_NIR_KEPT_SELF) && !(want & ~keep & ~t->pre_sure_not)) {
+   /* Round 24 (Isaac's choice of 2026-12-01: the frontend decides by its own analysis, "when in doubt, keep"): every
+    * buffer this indexes with data (want, air_descriptor_candidates' own reading of the AIR) is kept, except the ones
+    * the ported rules prove the translator does not keep (pre_sure_not); where those rules decide every buffer this is
+    * exactly the translator's answer (keep), elsewhere it keeps more (a bounds-checked descriptor where the SPIR-V road
+    * reads through the address: the sweeps count it as debt, and a buffer the translator keeps that this does not as a
+    * bug). The plugin no longer asks the translator's module (the descriptor retry) for these. */
+   const uint32_t keep_own = want & ~t->pre_sure_not;
+   (void)keep;
+   if (want && !t->desc_given && (t->req->flags & NVMTL_AIR_NIR_KEPT_SELF)) {
       bool argbuf = false;
       for (unsigned i = 0; i < n; i++)
          argbuf |= args[i].kind && !strcmp(args[i].kind, "air.indirect_buffer") && args[i].location < 32 &&
                    (want >> args[i].location & 1);
       if (!argbuf) {
          t->desc_given = t->desc_forms = t->kept_self = true;
-         t->desc_buffers = keep;
+         t->desc_buffers = keep_own;
+         /* the element form (32-bit words) is the frontend's own where no ported rule decided the buffer: a store or a
+          * 64-bit value there, where the translator's form (64-bit elements, members of mixed widths, a guarded store)
+          * decides what a read or write at the buffer's end does, asks the translator's module as before
+          * (air_ssbo_doubt) */
+         t->desc_doubt = keep_own & ~keep;
+         t->desc_doubt_want = want;
          memset(t->desc_bits, 0, sizeof t->desc_bits);
-         u_foreach_bit(b, keep)
+         u_foreach_bit(b, keep_own)
             t->desc_bits[b] = 32;
          t->desc_guarded = 0;
       }
@@ -14803,6 +14839,7 @@ air_run_passes(struct air_tr *t, LLVMContextRef ctx, bool fold)
 #define AIR_RF_READNONE  2u
 #define AIR_RF_READONLY  4u
 #define AIR_RF_WRITEONLY 8u
+#define AIR_RF_UNSURE    16u  /* round 24: used only as an argument of helpers that do not read it (air_rf_before_passes) */
 
 struct air_rf_node {
    LLVMValueRef *ops;
@@ -19250,6 +19287,24 @@ air_rf_before_passes(struct air_tr *t)
          m |= AIR_RF_READONLY;
       if (kw && L.LLVMGetEnumAttributeAtIndex(f, p + 1, kw))
          m |= AIR_RF_WRITEONLY;
+      /* round 24: a parameter whose every use is an argument of a defined helper whose parameter has no use: the
+       * translator's reflection reads the text after its own inliner (native/mod.rs lower_air_text: inline.rs
+       * lower_resource_object_fields), and the parameter's name is gone from the entry where that inliner splices the
+       * helper and not where it does not; which helpers it splices is not ported, so the result says the access is the
+       * translator's (NVMTL_AIR_NIR_RES_REFLECT_ACCESS) and the plugin takes the translator's reflection for it, the
+       * function's NIR staying the frontend's */
+      bool only_dead_args = L.LLVMGetFirstUse(v) != NULL;
+      for (LLVMUseRef u = L.LLVMGetFirstUse(v); u && only_dead_args; u = L.LLVMGetNextUse(u)) {
+         LLVMValueRef user = L.LLVMGetUser(u);
+         LLVMValueRef callee = L.LLVMIsAInstruction(user) && L.LLVMGetInstructionOpcode(user) == OP_CALL
+                               ? L.LLVMGetCalledValue(user) : NULL;
+         only_dead_args = callee && L.LLVMIsAFunction(callee) && !L.LLVMIsDeclaration(callee);
+         for (unsigned a = 0; only_dead_args && a < L.LLVMGetNumArgOperands(user); a++)
+            if (L.LLVMGetOperand(user, a) == v)
+               only_dead_args = a < L.LLVMCountParams(callee) && !L.LLVMGetFirstUse(L.LLVMGetParam(callee, a));
+      }
+      if (only_dead_args)
+         m |= AIR_RF_UNSURE;
       t->rf_param[p] = m;
    }
 }
@@ -19261,6 +19316,8 @@ air_rf_refined_access(struct air_tr *t, uint32_t param, const char *access)
    if (param >= t->rf_params)
       return access;
    const uint8_t m = t->rf_param[param];
+   if ((m & AIR_RF_UNSURE) && !(m & AIR_RF_READNONE))
+      t->rf_access_unsure = true;   /* the result says so (NVMTL_AIR_NIR_RES_REFLECT_ACCESS) */
    if (!(m & AIR_RF_USED) || (m & AIR_RF_READNONE))
       return "Unused";
    if (m & AIR_RF_READONLY)
@@ -20901,7 +20958,8 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
       res->resource_flags = (t->heap_textures ? NVMTL_AIR_NIR_RES_HEAP : 0) |
                             (t->desc_mask ? NVMTL_AIR_NIR_RES_DESCRIPTORS : 0) |
                             (t->kept_self ? NVMTL_AIR_NIR_RES_KEPT_SELF : 0) |
-                            (t->si_zero || t->ib_zero || t->reflect_kept ? NVMTL_AIR_NIR_RES_NO_PIPELINE : 0);
+                            (t->si_zero || t->ib_zero || t->reflect_kept ? NVMTL_AIR_NIR_RES_NO_PIPELINE : 0) |
+                            (t->rf_access_unsure && t->rf_json ? NVMTL_AIR_NIR_RES_REFLECT_ACCESS : 0);
    }
    if (res->size >= offsetof(struct nvmtl_air_nir_result, descriptor_wanted) + sizeof res->descriptor_wanted) {
       res->descriptor_mask = t->out ? t->desc_mask : 0;

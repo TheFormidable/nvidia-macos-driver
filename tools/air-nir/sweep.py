@@ -102,6 +102,25 @@ def reflect_main(args):
             if f[0] == "KSELF" and len(f) >= 7:
                 # round 12: kept buffers the frontend decided itself, against the translator's module
                 descs["decided by the frontend: " + ("same as the translator" if f[6] == "SAME" else f[6][:40])] += 1
+                # round 24 (the frontend's own analysis, "when in doubt, keep"): by direction. A buffer the translator
+                # keeps and the frontend does not is a bug; one the frontend keeps and the translator does not is debt
+                # (a bounds-checked descriptor the SPIR-V road reads through its address); both keeping it in another
+                # element form (the frontend's words, the translator's 64-bit or mixed elements, a guarded store) is
+                # neither
+                if f[6] != "SAME" and not f[6].startswith("ERR:"):
+                    try:
+                        fm, tm = int(f[4], 16), int(f[5].split()[0], 16)
+                        if tm & ~fm:
+                            descs["... BUG: the translator keeps a buffer the frontend does not"] += 1
+                            o.write("KBUG\t%s\t%s\t%s\tfrontend %s translator %s\n" % (f[1], f[2], f[3], f[4], f[5]))
+                        elif fm & ~tm:
+                            descs["... debt: the frontend keeps a buffer the translator does not"] += 1
+                            descs["... debt, buffers"] += bin(fm & ~tm).count("1")
+                            o.write("KDEBT\t%s\t%s\t%s\tfrontend %s translator %s\n" % (f[1], f[2], f[3], f[4], f[5]))
+                        else:
+                            descs["... both keep the same buffers, another element form"] += 1
+                    except ValueError:
+                        pass
                 # round 16: every decision written, the same ones too (kept_port_check.py counts them by verdict)
                 o.write("KSELF\t%s\t%s\t%s\tfrontend %s translator %s %s\n" % (f[1], f[2], f[3], f[4], f[5], f[6]))
                 continue
@@ -112,6 +131,13 @@ def reflect_main(args):
                 counts["refused"] += 1
                 refused[re.sub(r"\b\d+\b", "N", re.sub(r"\(.*?\)", "(..)", msg))[:110]] += 1
                 o.write("REFUSED\t%s\t%s\t%s\t%s\n" % (path, name, stage, msg))
+                continue
+            if msg == "REFLECT_ACCESS" and fej != "-":
+                # round 24: the plugin takes the translator's reflection for it (a buffer passed only to helpers that do
+                # not read it, whose access the translator's inliner decides); the frontend's is not what the app sees
+                counts["reflection taken from the translator (a buffer's access)"] += 1
+                by_stage["translator's reflection " + stage] += 1
+                o.write("TRREFL\t%s\t%s\t%s\n" % (path, name, stage))
                 continue
             if fej == "-":
                 counts["not reflected by the frontend"] += 1

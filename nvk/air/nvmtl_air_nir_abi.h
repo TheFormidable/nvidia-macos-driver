@@ -492,6 +492,11 @@ struct nvmtl_air_nir_result {
                                                  * the request, whose default length is the translator's typing of it; the
                                                  * same function asked with its lengths (setThreadgroupMemoryLength:) needs
                                                  * no typing */
+#define NVMTL_AIR_NIR_RES_REFLECT_ACCESS (1u << 5) /* since version 14, with NVMTL_AIR_NIR_REFLECT: a buffer of the
+                                                 * function is passed only to helpers that do not read it, whose access
+                                                 * the translator's reflection takes after its own inliner (Unused where
+                                                 * it splices the helper): the reflection given may differ in that access,
+                                                 * and the translator's reflection (nvmtl_reflect) is the one to use */
 #define NVMTL_AIR_NIR_RESULT_V1_SIZE 288u    /* the result up to its message */
 #define NVMTL_AIR_NIR_RESULT_V2_SIZE 1128u   /* the result up to global_align */
 #define NVMTL_AIR_NIR_RESULT_V3_SIZE 1136u   /* the result up to stage */
