@@ -1,0 +1,175 @@
+--- a/src/nouveau/compiler/nak/from_nir.rs
++++ b/src/nouveau/compiler/nak/from_nir.rs
+@@ -368,6 +368,18 @@
+     Cont,
+ }
+ 
++/// INTERLOCK PROBE (not shipped): NAK_PROBE_INTERLOCK, read once
++fn nak_probe_interlock() -> u32 {
++    use std::sync::OnceLock;
++    static MODE: OnceLock<u32> = OnceLock::new();
++    *MODE.get_or_init(|| {
++        std::env::var("NAK_PROBE_INTERLOCK")
++            .ok()
++            .and_then(|s| s.parse::<u32>().ok())
++            .unwrap_or(0)
++    })
++}
++
+ struct ShaderFromNir<'a> {
+     nir: &'a nir_shader,
+     sm: &'a ShaderModelInfo,
+@@ -384,6 +396,9 @@
+     ssa_map: FxHashMap<u32, Vec<SSAValue>>,
+     saturated: FxHashSet<*const nir_def>,
+     nir_instr_printer: NirInstrPrinter,
++    /// INTERLOCK PROBE (not shipped): the ordering ticket read at
++    /// begin_invocation_interlock
++    probe_ticket: Option<SSAValue>,
+ }
+ 
+ impl<'a> ShaderFromNir<'a> {
+@@ -409,6 +424,7 @@
+             ssa_map: Default::default(),
+             saturated: Default::default(),
+             nir_instr_printer: NirInstrPrinter::new().unwrap(),
++            probe_ticket: None,
+         }
+     }
+ 
+@@ -3445,6 +3461,15 @@
+                     );
+                 }
+ 
++                // INTERLOCK PROBE (not shipped), NAK_PROBE_INTERLOCK bit 1:
++                // gl_SampleMaskIn reads the ordering ticket begin read
++                if nak_probe_interlock() & 2 != 0 {
++                    if let Some(t) = self.probe_ticket {
++                        self.set_dst(&intrin.def, t.into());
++                        return;
++                    }
++                }
++
+                 let dst = b.alloc_ssa(RegFile::GPR);
+                 b.push_op(OpPixLd {
+                     dst: dst.into(),
+@@ -3452,6 +3477,39 @@
+                 });
+                 self.set_dst(&intrin.def, dst.into());
+             }
++            nir_intrinsic_begin_invocation_interlock => {
++                // INTERLOCK PROBE (not shipped). NAK_PROBE_INTERLOCK:
++                //   bit 0  read the ordering ticket here (S2R 0x0f) and set
++                //          the SPH's READS_INTERLOCK_TICKET
++                //   bit 1  gl_SampleMaskIn gives that ticket (see above)
++                //   bit 2  set READS_INTERLOCK_TICKET without reading it
++                let mode = nak_probe_interlock();
++                if mode & 4 != 0 {
++                    if let ShaderStageInfo::Fragment(info) =
++                        &mut self.info.stage
++                    {
++                        info.reads_interlock_ticket = true;
++                    }
++                }
++                if mode & 1 != 0 {
++                    if let ShaderStageInfo::Fragment(info) =
++                        &mut self.info.stage
++                    {
++                        info.reads_interlock_ticket = true;
++                    } else {
++                        panic!("interlock is only for fragment shaders");
++                    }
++                    let dst = b.alloc_ssa(RegFile::GPR);
++                    b.push_op(OpS2R {
++                        dst: dst.into(),
++                        idx: NAK_SV_ORDERING_TICKET,
++                    });
++                    self.probe_ticket = Some(dst);
++                }
++            }
++            nir_intrinsic_end_invocation_interlock => {
++                // INTERLOCK PROBE (not shipped): nothing is known to end it
++            }
+             nir_intrinsic_load_tess_coord_xy => {
+                 // Loading gl_TessCoord in tessellation evaluation shaders is
+                 // weird.  It's treated as a per-vertex output which is indexed
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -2,6 +2,9 @@
+  * Copyright © 2022 Collabora Ltd. and Red Hat Inc.
+  * SPDX-License-Identifier: MIT
+  */
++/* INTERLOCK PROBE (not shipped): getenv, strtoul, strchr */
++#include <stdlib.h>
++#include <string.h>
+ #include "nvk_physical_device.h"
+ #include <stdlib.h> // b79 G-Q getenv/atoi
+ 
+@@ -290,6 +293,8 @@
+       .EXT_external_memory_dma_buf = true,
+       .EXT_global_priority = true,
+       .EXT_global_priority_query = true,
++      /* INTERLOCK PROBE (not shipped): NVK_PROBE_INTERLOCK=1 */
++      .EXT_fragment_shader_interlock = getenv("NVK_PROBE_INTERLOCK") != NULL,
+       .EXT_graphics_pipeline_library = true,
+       .EXT_hdr_metadata = true,
+       .EXT_host_query_reset = true,
+@@ -742,6 +747,10 @@
+       .extendedDynamicState3RepresentativeFragmentTestEnable = false,
+       .extendedDynamicState3ShadingRateImageEnable = false,
+ 
++      /* INTERLOCK PROBE (not shipped): VK_EXT_fragment_shader_interlock */
++      .fragmentShaderSampleInterlock = getenv("NVK_PROBE_INTERLOCK") != NULL,
++      .fragmentShaderPixelInterlock = getenv("NVK_PROBE_INTERLOCK") != NULL,
++
+       /* VK_EXT_graphics_pipeline_library */
+       .graphicsPipelineLibrary = true,
+ 
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -2,6 +2,9 @@
+  * Copyright © 2022 Collabora Ltd. and Red Hat Inc.
+  * SPDX-License-Identifier: MIT
+  */
++/* INTERLOCK PROBE (not shipped): getenv, strtoul, strchr */
++#include <stdlib.h>
++#include <string.h>
+ #include "nvk_buffer.h"
+ #include "nvk_entrypoints.h"
+ #include "nvk_cmd_buffer.h"
+@@ -1180,6 +1183,35 @@
+    memset(render, 0, sizeof(*render));
+ 
+    render->flags = pRenderingInfo->flags;
++
++   /* INTERLOCK PROBE (not shipped): NVK_PROBE_INTERLOCK_CTRL=<value> sends
++    * SET_PIXEL_SHADER_INTERLOCK_CONTROL (0x1224, clb197.h and later) with that
++    * raw value at the start of every rendering: bits 1:0 the tile coalescer
++    * mode (0 no conflict detect, 1 by sample, 2 by pixel, 3 VPRS), bit 2 the
++    * tile size (0 16x16, 1 8x8), bit 3 the fragment order (0 ordered,
++    * 1 unordered).  NVK_PROBE_TICKET=<index>:<value> sends
++    * SET_PIXEL_SHADER_TICKET_DISPENSER_VALUE (0x1260) once per rendering.
++    */
++   {
++      const char *ctrl = getenv("NVK_PROBE_INTERLOCK_CTRL");
++      const char *tick = getenv("NVK_PROBE_TICKET");
++      if (ctrl != NULL && pdev->info.cls_eng3d >= 0xb197) {
++         struct nv_push *pp = nvk_cmd_buffer_push(cmd, 2);
++         P_MTHD(pp, NVB197, SET_PIXEL_SHADER_INTERLOCK_CONTROL);
++         nv_push_val(pp, NVB197_SET_PIXEL_SHADER_INTERLOCK_CONTROL,
++                     (uint32_t)strtoul(ctrl, NULL, 0));
++      }
++      if (tick != NULL && strchr(tick, ':') != NULL &&
++          pdev->info.cls_eng3d >= 0xb197) {
++         const uint32_t idx = (uint32_t)strtoul(tick, NULL, 0) & 0xff;
++         const uint32_t val =
++            (uint32_t)strtoul(strchr(tick, ':') + 1, NULL, 0) & 0xffff;
++         struct nv_push *pp = nvk_cmd_buffer_push(cmd, 2);
++         P_MTHD(pp, NVB197, SET_PIXEL_SHADER_TICKET_DISPENSER_VALUE);
++         nv_push_val(pp, NVB197_SET_PIXEL_SHADER_TICKET_DISPENSER_VALUE,
++                     idx | (val << 8));
++      }
++   }
+    render->area = pRenderingInfo->renderArea;
+    render->view_mask = pRenderingInfo->viewMask;
+    render->layer_count = pRenderingInfo->layerCount;
