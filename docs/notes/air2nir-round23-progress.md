@@ -72,3 +72,13 @@ to; the calls are no data to the kept walks (air_k22_sure), and air_k16_index po
   relooper.rs 3204 as its fallback, construct_tree (1143 + renest 980) inside the emitter; the port needs the emitted
   function's CFG (switches lowered, literal branches pruned) and the nesting's output (its flow variable and the
   values it moves through Function variables: an OpLoad of one is data to data_dependent).
+
+## Done so far (a529dee8)
+Pieces 1-4 committed: the desktop's asking records 13 -> 1 (fixed_frag_lpf_cpf); kept answers different 0 on every
+sweep; k23_block_check.py on every record the typing decides (cache 6, WindowServer 2, desktop 6): 0 different.
+
+## Piece 5, measured further
+The nesting's input (a scratch translator build dumping the adopted function, never packaged): 2361 blocks, 871 phis,
+269 selection merges kept from the emitter, no switch, no call (the helpers spliced); 4086 blocks once nested. Next:
+the graph builder in C compared with that dump, then shape.rs, emit.rs (merges, flow variable, demote_phis) and the
+kept decision over the constructed form.
