@@ -3123,6 +3123,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 // The AIR-to-NIR road for compute pipelines (NVMTLAirNir.m, imported at the end of this file)
 BOOL nvmtl_air_nir_wanted(NVMTLFunction *f, BOOL replaced, NSString **why);
 NVMTLComputePipelineState *nvmtl_air_nir_pipeline(NVMTLFunction *f, NSDictionary *tgLen, NSString **why);
+NVMTLComputePipelineState *nvmtl_air_nir_pipeline_ex(NVMTLFunction *f, NSDictionary *tgLen, NSString **why, BOOL *unsized);
 void nvmtl_air_nir_note(NVMTLFunction *f, int road, BOOL variant, NSString *why, uint64_t ns);
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {
     if (err) *err = nil;
@@ -3187,8 +3188,9 @@ void nvmtl_air_nir_note(NVMTLFunction *f, int road, BOOL variant, NSString *why,
     // make a pipeline of, takes the SPIR-V road below exactly as before; NVMTL_AIR_NIR=0 sends every kernel there.
     NSString *nirWhy = nil;
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    BOOL tgUnsized = NO;   // round 24: refused only for a void threadgroup argument with no length
     NVMTLComputePipelineState *ps = nvmtl_air_nir_wanted(f, objc_getAssociatedObject(f, &compatShaderKey) != nil, &nirWhy)
-                                  ? nvmtl_air_nir_pipeline(f, nil, &nirWhy) : nil;
+                                  ? nvmtl_air_nir_pipeline_ex(f, nil, &nirWhy, &tgUnsized) : nil;
     if (ps) {
         nvmtl_pipeline_key_log(f, "kernel", &ps->_p);
         nvmtl_air_nir_note(f, 1, NO, nil, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
@@ -3196,6 +3198,7 @@ void nvmtl_air_nir_note(NVMTLFunction *f, int road, BOOL variant, NSString *why,
     } else {
     ps = [NVMTLComputePipelineState new];
     ps->_function = f;
+    ps->_roadTg = tgUnsized;
     nvmtl_pipeline_key_log(f, "kernel", &ps->_p);
     ps->_attrT = nvmtl_air_max_tg(f);
     // The SPIR-V road: a kernel newFunctionWithName: made without the translator (phase 4) is translated now; behind its

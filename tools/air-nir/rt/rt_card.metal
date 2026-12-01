@@ -1,0 +1,147 @@
+// NullMoth NVIDIA driver for macOS
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+//
+// rt_card.metal (round 24): the kernels of rt_test.m's card test. rt_trace intersects a ray per thread with an instance
+// acceleration structure (intersector<triangle_data, instancing>, as VFX's DDGI and ray-traced lighting kernels do) and
+// writes the whole result; its mask, cull modes, forced opacity and accept-any choice come from a buffer, so the
+// intersector's arguments are values the shader reads. rt_gated has the shape of VFX's kernels: the ray traced in a
+// helper object holding the structure and an intersection function table that a function constant gates (the null
+// table otherwise), a payload, the result chosen by a phi of two calls. rt_unused carries an instance structure it never
+// reads (vfx_ddgi_border's shape).
+#include <metal_stdlib>
+using namespace metal;
+using namespace raytracing;
+
+struct rt_out {
+   uint type;
+   float distance;
+   uint primitive_id;
+   uint geometry_id;
+   uint instance_id;
+   uint user_instance_id;
+   float bu, bv;
+   uint front;
+   uint pad[3];
+};
+
+struct rt_params {
+   uint width, height;
+   uint mask;
+   uint cull;       /* 0 none, 1 front, 2 back */
+   uint opacity;    /* forced opacity: 0 none, 1 opaque, 2 non-opaque */
+   uint any;        /* accept any intersection */
+   uint ocull;      /* opacity cull: 0 none, 1 opaque, 2 non-opaque */
+   uint gcull;      /* geometry cull: bit 0 triangles */
+   float4 origin0;  /* xy: the grid's corner, z: the origins' depth */
+   float4 step;     /* xy: the grid's step */
+   float4 dir;      /* the rays' direction (not normalized) */
+   float4 range;    /* x: min distance, y: max distance */
+};
+
+static ray rt_ray(constant rt_params &p, uint2 tid)
+{
+   ray r;
+   r.origin = float3(p.origin0.x + p.step.x * (float(tid.x) + 0.5f), p.origin0.y + p.step.y * (float(tid.y) + 0.5f), p.origin0.z);
+   r.direction = p.dir.xyz;
+   r.min_distance = p.range.x;
+   r.max_distance = p.range.y;
+   return r;
+}
+
+static rt_out rt_pack(intersection_result<triangle_data, instancing> res)
+{
+   rt_out o;
+   o.type = uint(res.type);
+   o.distance = res.distance;
+   o.primitive_id = res.primitive_id;
+   o.geometry_id = res.geometry_id;
+   o.instance_id = res.instance_id;
+   o.user_instance_id = res.user_instance_id;
+   o.bu = res.triangle_barycentric_coord.x;
+   o.bv = res.triangle_barycentric_coord.y;
+   o.front = res.triangle_front_facing ? 1u : 0u;
+   o.pad[0] = o.pad[1] = o.pad[2] = 0xa5a5a5a5u;
+   return o;
+}
+
+kernel void rt_trace(instance_acceleration_structure accel [[buffer(0)]],
+                     device rt_out *out [[buffer(1)]],
+                     constant rt_params &p [[buffer(2)]],
+                     uint2 tid [[thread_position_in_grid]])
+{
+   if (tid.x >= p.width || tid.y >= p.height)
+      return;
+   intersector<triangle_data, instancing> isect;
+   isect.set_triangle_cull_mode(p.cull == 1 ? triangle_cull_mode::front : p.cull == 2 ? triangle_cull_mode::back : triangle_cull_mode::none);
+   isect.force_opacity(p.opacity == 1 ? forced_opacity::opaque : p.opacity == 2 ? forced_opacity::non_opaque : forced_opacity::none);
+   isect.accept_any_intersection(p.any != 0);
+   isect.set_opacity_cull_mode(p.ocull == 1 ? opacity_cull_mode::opaque : p.ocull == 2 ? opacity_cull_mode::non_opaque : opacity_cull_mode::none);
+   isect.set_geometry_cull_mode(p.gcull & 1 ? geometry_cull_mode::triangle : geometry_cull_mode::none);
+   out[tid.y * p.width + tid.x] = rt_pack(isect.intersect(rt_ray(p, tid), accel, p.mask));
+}
+
+constant uint rt_use_table [[function_constant(0)]];
+
+struct rt_tracer {
+   constant rt_params *p;
+   instance_acceleration_structure accel;
+   intersection_function_table<triangle_data, instancing> table;
+
+   rt_out trace(ray r, uint mask)
+   {
+      intersector<triangle_data, instancing> isect;
+      intersection_result<triangle_data, instancing> res;
+      if (rt_use_table) {
+         float3 payload = 0.0f;
+         res = isect.intersect(r, accel, mask, table, payload);
+      } else {
+         res = isect.intersect(r, accel, mask);
+      }
+      return rt_pack(res);
+   }
+};
+
+kernel void rt_gated(device rt_out *out [[buffer(1)]],
+                     constant rt_params &p [[buffer(2)]],
+                     instance_acceleration_structure accel [[buffer(0)]],
+                     intersection_function_table<triangle_data, instancing> table [[buffer(3), function_constant(rt_use_table)]],
+                     uint2 tid [[thread_position_in_grid]])
+{
+   if (tid.x >= p.width || tid.y >= p.height)
+      return;
+   rt_tracer t;
+   t.p = &p;
+   t.accel = accel;
+   t.table = table;
+   out[tid.y * p.width + tid.x] = t.trace(rt_ray(p, tid), p.mask);
+}
+
+kernel void rt_unused(device uint *out [[buffer(1)]],
+                      constant rt_params &p [[buffer(2)]],
+                      instance_acceleration_structure accel [[buffer(0)]],
+                      uint2 tid [[thread_position_in_grid]])
+{
+   if (tid.x >= p.width || tid.y >= p.height)
+      return;
+   out[tid.y * p.width + tid.x] = tid.x * 3u + tid.y * 1000u + p.mask;
+}
+
+/* rt_ptr3: VFX's mesh reads, a float3 and a half3 through device pointers a buffer holds (a pointer the shader loads
+ * from memory, read through its address with a null guard on the road) */
+struct rt_src {
+   device const float3 *p3;
+   device const half3 *h3;
+};
+
+kernel void rt_ptr3(device float4 *out [[buffer(1)]],
+                    constant rt_params &p [[buffer(2)]],
+                    device const rt_src &src [[buffer(4)]],
+                    uint2 tid [[thread_position_in_grid]])
+{
+   if (tid.x >= p.width || tid.y >= p.height)
+      return;
+   const uint i = tid.y * p.width + tid.x;
+   const float3 a = src.p3[i];
+   const half3 h = src.h3[i];
+   out[i] = float4(a + float3(h), float(i));
+}

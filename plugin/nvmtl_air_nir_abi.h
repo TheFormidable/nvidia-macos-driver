@@ -487,6 +487,11 @@ struct nvmtl_air_nir_result {
 #define NVMTL_AIR_NIR_RES_NO_PIPELINE (1u << 3) /* since version 11: made for its reflection only (NVMTL_AIR_NIR_REFLECT_ONLY
                                                  * read a [[stage_in]] member as 0, or, since version 12, a function
                                                  * refused only for want of its kept buffers): no pipeline may be made of it */
+#define NVMTL_AIR_NIR_RES_TG_UNSIZED (1u << 4)  /* since version 14, set on a refusal (NVMTL_AIR_NIR_UNSUPPORTED): a
+                                                 * [[threadgroup(n)]] argument of no type of its own (void) and no length in
+                                                 * the request, whose default length is the translator's typing of it; the
+                                                 * same function asked with its lengths (setThreadgroupMemoryLength:) needs
+                                                 * no typing */
 #define NVMTL_AIR_NIR_RESULT_V1_SIZE 288u    /* the result up to its message */
 #define NVMTL_AIR_NIR_RESULT_V2_SIZE 1128u   /* the result up to global_align */
 #define NVMTL_AIR_NIR_RESULT_V3_SIZE 1136u   /* the result up to stage */
@@ -522,7 +527,7 @@ typedef void *(*nvmtl_air_nir_deserialize_v1_fn)(void *device, const void *data,
  * NVMTL_AIR_NIR_KEPT_SELF (it always refuses with descriptor_wanted) and reads a constant the request does not give as
  * not known (it refuses what depends on it); one older than version 13 ignores NVMTL_AIR_NIR_FETCH_COPY. */
 typedef int (*nvmtl_air_nir_version_v1_fn)(void);
-#define NVMTL_AIR_NIR_VERSION 13
+#define NVMTL_AIR_NIR_VERSION 14
 #ifdef __cplusplus
 }
 #endif

@@ -509,6 +509,11 @@ main(int argc, char **argv)
                                                      * without buffer robustness (AIRSWEEP_ROBUST_COMPUTE=1: with it) */
                                                     (l == 0 && !getenv("AIRSWEEP_ROBUST_COMPUTE") ? NVMTL_AIR_NIR_UNCHECKED : 0),
                                                     llvm_path, data, size, name, { 64, 1, 1 } };
+               /* round 24, AIRSWEEP_TG_LEN=n: every [[threadgroup(i)]] argument n bytes long, as the plugin asks for a
+                * threadgroup-memory variant at a dispatch (a void threadgroup pointer needs no typing then) */
+               if (getenv("AIRSWEEP_TG_LEN"))
+                  for (unsigned i = 0; i < NVMTL_AIR_NIR_MAX_BUFFERS; i++)
+                     req.threadgroup_lengths[i] = (uint32_t)strtoul(getenv("AIRSWEEP_TG_LEN"), NULL, 0);
                if (fcs) {
                   req.fc_count = nfc;
                   req.fc_indices = fc_idx;

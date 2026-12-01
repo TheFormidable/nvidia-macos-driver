@@ -2712,6 +2712,7 @@ extern NSData *nvmtl_translate_variant(NVMTLFunction *, NSDictionary *, NSDictio
 // pipeline a dispatch of threadgroup size l runs (the kernel's SPIR-V twin for a size that road does not run), and the
 // per-process count of the roads
 NVMTLComputePipelineState *nvmtl_air_nir_variant(NVMTLComputePipelineState *ps, NSDictionary *samplers, NSDictionary *tgLen, NSString **why);
+NVMTLComputePipelineState *nvmtl_air_nir_variant_sized(NVMTLComputePipelineState *ps, NSDictionary *samplers, NSDictionary *tgLen, NSString **why);
 NVMTLComputePipelineState *nvmtl_air_nir_for_size(NVMTLComputePipelineState *ps, const uint32_t l[3]);
 NVMTLRenderPipelineState *nvmtl_air_nir_render_bound(NVMTLRenderPipelineState *ps);
 int nvmtl_air_nir_fallen(void);
@@ -7303,6 +7304,7 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
                 // A kernel on the AIR-to-NIR road whose threadgroup memory is sized here is translated again with the
                 // lengths; a pixel-coordinate sampler, or a refusal, makes the variant on the SPIR-V road as before.
                 if (_ps->_road == 1) selected = nvmtl_air_nir_variant(_ps, _samplers, _tgLen, &why);
+                else if (_ps->_roadTg) selected = nvmtl_air_nir_variant_sized(_ps, _samplers, _tgLen, &why);   // round 24
                 NSData *spirv = selected ? nil : nvmtl_translate_variant(_ps->_function, _samplers, _tgLen, &why);
                 if (spirv) {
                     selected = [NVMTLComputePipelineState new];

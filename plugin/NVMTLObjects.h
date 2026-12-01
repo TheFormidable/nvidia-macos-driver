@@ -332,6 +332,9 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 // the SPIR-V road, made the first time a dispatch asks for a threadgroup size the road does not run, or the first
 // dispatch after a GPU fault turned the road off in the process (nvmtl_air_nir_gpu_fault).
 @interface NVMTLComputePipelineState () { @public uint8_t _road; NSDictionary *_nirTg; id _spvTwin; } @end
+// round 24: a SPIR-V pipeline the road refused only for a void threadgroup argument with no length: its threadgroup-memory
+// variants are asked of the road (nvmtl_air_nir_variant_sized)
+@interface NVMTLComputePipelineState () { @public BOOL _roadTg; } @end
 // A function whose AIR is the translator's own rewrite (a mesh or object stage's kernel, a tile function's, a kernel with
 // a stage-in layout): its compute pipeline takes the SPIR-V road only.
 @interface NVMTLFunction () { @public BOOL _spirvOnly; } @end

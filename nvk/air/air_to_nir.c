@@ -557,6 +557,12 @@ struct air_tr {
    bool si_given, si_bad;
    bool si_zero;                /* a [[stage_in]] member read as 0 for the reflection only (NVMTL_AIR_NIR_REFLECT_ONLY) */
    bool sample_positions;       /* round 19: air.get_sample_position reads the draw's sample positions (push range 96) */
+   /* round 24: a kernel's instance acceleration structures read as the translator's ray_query.rs reads them (the
+    * structure's address at its buffer slot of the table), and whether a buffer or structure argument takes slot 31,
+    * the instance user-ID table's (reflect RAY_INSTANCE_USER_ID_TABLE_BINDING) */
+   struct hash_table *rt_accel;  /* parameter -> its buffer slot + 1 */
+   bool rt_slot31;
+   bool tg_unsized;             /* round 24: refused at a void [[threadgroup(n)]] argument with no length */
    bool ib_zero;                /* round 19: a tile function's implicit imageblock, read as 0 and written nowhere, for the
                                  * reflection only (NVMTL_AIR_NIR_REFLECT_ONLY) */
    nir_variable *vpidx_var;     /* round 13: a fragment's [[viewport_array_index]] input */
@@ -1273,7 +1279,23 @@ air_guarded_load(struct air_tr *t, struct air_val *ptr, unsigned components, uns
    nir_block *live = air_new_block(t), *join = air_new_block(t);
    nir_goto_if(b, live, nir_ine_imm(b, ptr->nbase, 0), join);
    b->cursor = nir_after_block(live);
-   nir_store_var(b, v, nir_load_global(b, components, bits, ptr->def, .align_mul = align), BITFIELD_MASK(components));
+   /* round 24: a load NAK takes as it is. NAK shrinks loads to the components used, merges adjacent loads up to their
+    * alignment (nir_opt_shrink_vectors, nir_opt_load_store_vectorize) and then moves a load under such a guard into a
+    * predicated load_global_nv (nak_cg_predload) before anything splits it by size: a vec3 of 32 or 16 bits (VFX's
+    * ray-tracing kernels, through a structure's device pointer) reached instruction selection whole and NVK made no
+    * pipeline. A vector whose size is no power of two, or past its alignment or 16 bytes, is read one component at a
+    * time, each volatile so that nothing merges them again: the same bytes, under the same guard. */
+   const unsigned bytes = components * bits / 8;
+   if (components > 1 && (!util_is_power_of_two_nonzero(bytes) || bytes > align || bytes > 16)) {
+      nir_def *c[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned k = 0; k < components; k++) {
+         const unsigned off = k * bits / 8;
+         c[k] = nir_load_global(b, 1, bits, off ? nir_iadd_imm(b, ptr->def, off) : ptr->def, .align_mul = align,
+                                .align_offset = off % align, .access = ACCESS_VOLATILE);
+      }
+      nir_store_var(b, v, nir_vec(b, c, components), BITFIELD_MASK(components));
+   } else
+      nir_store_var(b, v, nir_load_global(b, components, bits, ptr->def, .align_mul = align), BITFIELD_MASK(components));
    nir_goto(b, join);
    b->cursor = nir_after_block(join);
    return nir_load_var(b, v);
@@ -8085,6 +8107,463 @@ air_bind_kernel_stage_in(struct air_tr *t, const struct air_arg *a)
    air_set(t, a->param, v, AIR_VALUE, 0);
 }
 
+/* ---- Ray queries on an instance acceleration structure (round 24) ----------------------------------------------
+ * As the translator lowers them (passes/air_calls/ray_query.rs lower_ray_queries, its air.intersect.* arm), copied:
+ * - the argument (meta/mod.rs:741-747, 954-970): an air.instance_acceleration_structure argument is
+ *   KernRole::AccelerationStructureShadow(location) when the module's text names "_intersection_query." or
+ *   "@air.intersect.", or air.get_instance_count_instance_acceleration_structure or
+ *   air.get_primitive_acceleration_structure_instance_acceleration_structure (body_uses_acceleration_structure_shadow);
+ *   otherwise KernRole::Other (bound to nothing). A shadow is bound as a buffer at its slot (stage_input/mod.rs:505-509,
+ *   584-588) and ray_query.rs structure_for_operand (ray_query.rs:162-293) makes its root the structure itself: the
+ *   descriptor's first 8 bytes (NVK's nvk_nir_lower_descriptors, nir_descriptor_type_acceleration_structure), which
+ *   for the plugin's storage-buffer binding there are the address of the buffer bound at the slot, the address the
+ *   table holds for it. Any other use of the parameter is the translator's refusal (ray_query.rs:1611-1618).
+ * - an intersection function table argument: KernRole::IntersectionFunctionTable, bound to nothing; the lowering never
+ *   reads the table operand (nor the payload), so its only use may be an intersection's table operand.
+ * - air.intersect.<family> (ray_query.rs:1262-1597): the family as meta/intersections.rs parses it, its argument count
+ *   (argument_count) and result fields (result_fields, intersection_field_type_matches) checked; the ray flags of
+ *   ray_flags (ray_query.rs:547-574) from the call's cull, opacity and accept-any operands (counted from its last);
+ *   OpRayQueryInitializeKHR, a loop of OpRayQueryProceedKHR confirming every triangle candidate (candidate type 0),
+ *   then the committed type: 1 (a triangle) gives the fields, anything else the null aggregate. The user instance ID
+ *   is the instance user-ID table's word at the instance's index (side_table_for, user_id: set 0, binding 31, which
+ *   the plugin binds at buffer slot 31 with the structure: the table's slot 31 here). NIR's rq_* intrinsics are
+ *   SPV_KHR_ray_query's as spirv_to_nir.c makes them (a function variable of uint64 marked ray_query). */
+#define AIR_RQ_OPAQUE 0x1u
+#define AIR_RQ_NO_OPAQUE 0x2u
+#define AIR_RQ_TERMINATE_ON_FIRST_HIT 0x4u
+#define AIR_RQ_CULL_BACK 0x10u
+#define AIR_RQ_CULL_FRONT 0x20u
+#define AIR_RQ_CULL_OPAQUE 0x40u
+#define AIR_RQ_CULL_NO_OPAQUE 0x80u
+#define AIR_RQ_SKIP_TRIANGLES 0x100u
+#define AIR_RQ_SKIP_AABBS 0x200u
+
+enum air_rt_field {
+   AIR_RTF_TYPE, AIR_RTF_DISTANCE, AIR_RTF_PRIMITIVE, AIR_RTF_GEOMETRY, AIR_RTF_OPAQUE_PTR, AIR_RTF_INSTANCE,
+   AIR_RTF_USER_INSTANCE, AIR_RTF_LEVEL, AIR_RTF_BARY, AIR_RTF_FRONT, AIR_RTF_CURVE, AIR_RTF_WORLD0,
+};
+
+struct air_rt_family {
+   bool ifb, triangle, curve, world, user, pmotion, imotion, extended;
+   int instancing;   /* 0 none, 1 single level, 2 multi level */
+};
+
+/* meta/intersections.rs AirIntersectionFamily::parse; NULL, or why the symbol is malformed */
+static const char *
+air_rt_family(const char *callee, struct air_rt_family *f)
+{
+   memset(f, 0, sizeof *f);
+   const char *s = callee + strlen("air.intersect.");
+   if (!*s)
+      return "AIR intersection symbol has an empty family suffix";
+   while (*s) {
+      const char *e = strchr(s, '.');
+      const size_t len = e ? (size_t)(e - s) : strlen(s);
+#define TOK(x) (len == strlen(x) && !strncmp(s, x, len))
+      if (TOK("intersection_function_buffer") && !f->ifb) f->ifb = true;
+      else if (TOK("instancing") && !f->instancing) f->instancing = 1;
+      else if (TOK("multi_level_instancing") && !f->instancing) f->instancing = 2;
+      else if (TOK("triangle_data") && !f->triangle) f->triangle = true;
+      else if (TOK("curve_data") && !f->curve) f->curve = true;
+      else if (TOK("world_space_data") && !f->world) f->world = true;
+      else if (TOK("user_data") && !f->user) f->user = true;
+      else if (TOK("primitive_motion") && !f->pmotion) f->pmotion = true;
+      else if (TOK("instance_motion") && !f->imotion) f->imotion = true;
+      else if (TOK("extended_limits") && !f->extended) f->extended = true;
+      else return "AIR intersection symbol has an unknown or duplicate token";
+#undef TOK
+      s += len;
+      if (*s == '.')
+         s++;
+   }
+   if (f->user && !f->ifb)
+      return "AIR intersection symbol requests user_data without an intersection function buffer";
+   if (f->imotion && !f->instancing)
+      return "AIR intersection symbol requests instance_motion without instancing";
+   if (f->world && !f->instancing)
+      return "AIR intersection symbol requests world_space_data without instancing";
+   return NULL;
+}
+
+/* result_fields */
+static unsigned
+air_rt_fields(const struct air_rt_family *f, enum air_rt_field *out)
+{
+   unsigned n = 0;
+   out[n++] = AIR_RTF_TYPE;
+   out[n++] = AIR_RTF_DISTANCE;
+   out[n++] = AIR_RTF_PRIMITIVE;
+   out[n++] = AIR_RTF_GEOMETRY;
+   out[n++] = AIR_RTF_OPAQUE_PTR;
+   if (f->instancing == 1) {
+      out[n++] = AIR_RTF_INSTANCE;
+      out[n++] = AIR_RTF_USER_INSTANCE;
+   } else if (f->instancing == 2) {
+      out[n++] = AIR_RTF_LEVEL;
+   }
+   if (f->triangle) {
+      out[n++] = AIR_RTF_BARY;
+      out[n++] = AIR_RTF_FRONT;
+   }
+   if (f->curve)
+      out[n++] = AIR_RTF_CURVE;
+   if (f->world)
+      for (unsigned c = 0; c < 8; c++)
+         out[n++] = (enum air_rt_field)(AIR_RTF_WORLD0 + c);
+   return n;
+}
+
+/* argument_count */
+static unsigned
+air_rt_argument_count(const struct air_rt_family *f)
+{
+   return 18 + (f->instancing == 1 ? 2 : f->instancing == 2 ? 5 : 0) + (f->ifb ? 4 : 0) + (f->pmotion || f->imotion) +
+          f->user;
+}
+
+/* intersection_table_argument_index */
+static unsigned
+air_rt_table_index(const struct air_rt_family *f)
+{
+   return 5 + (f->instancing != 0) + (f->pmotion || f->imotion);
+}
+
+/* ray_query.rs tags_are_carried */
+static bool
+air_rt_tags_carried(const char *name)
+{
+   const bool curve_ok = air_starts(name, "air.intersect.") && strstr(name, "curve_data") &&
+                         !strstr(name, "intersection_function");
+   return !(strstr(name, "motion") || (strstr(name, "curve") && !curve_ok) || strstr(name, "intersection_function"));
+}
+
+/* the request's text holds s (it is the text the translator reads: NVMTL_AIR_NIR_TEXT_IR); -1 without a text */
+static int
+air_rt_text_has(struct air_tr *t, const char *s)
+{
+   if (!(t->req->flags & NVMTL_AIR_NIR_TEXT_IR))
+      return -1;
+   const char *p = t->req->bitcode;
+   size_t n = t->req->bitcode_size;
+   const char *z = memchr(p, 0, n);
+   if (z)
+      n = (size_t)(z - p);   /* the translator's CStr ends at the first 0 */
+   return memmem(p, n, s, strlen(s)) != NULL;
+}
+
+/* meta: an instance acceleration structure is a shadow (1), or KernRole::Other (0); -1 when the text is not the request */
+static int
+air_rt_accel_shadow(struct air_tr *t)
+{
+   static const char *const marks[] = { "_intersection_query.", "@air.intersect.",
+                                        "@air.get_instance_count_instance_acceleration_structure",
+                                        "@air.get_primitive_acceleration_structure_instance_acceleration_structure" };
+   for (unsigned k = 0; k < ARRAY_SIZE(marks); k++) {
+      const int h = air_rt_text_has(t, marks[k]);
+      if (h)
+         return h;
+   }
+   return 0;
+}
+
+/* v is operand `at` of an air.intersect.* call (its family in *f) */
+static bool
+air_rt_intersect_use(LLVMValueRef user, LLVMValueRef v, struct air_rt_family *f, unsigned *at)
+{
+   if (!L.LLVMIsAInstruction(user) || L.LLVMGetInstructionOpcode(user) != OP_CALL)
+      return false;
+   LLVMValueRef callee = L.LLVMGetCalledValue(user);
+   const char *name = callee && L.LLVMIsAFunction(callee) ? air_name(callee, NULL) : NULL;
+   if (!name || !air_starts(name, "air.intersect.") || air_rt_family(name, f))
+      return false;
+   unsigned found = ~0u;
+   for (unsigned k = 0; k < L.LLVMGetNumArgOperands(user); k++)
+      if (L.LLVMGetOperand(user, k) == v) {
+         if (found != ~0u)
+            return false;
+         found = k;
+      }
+   *at = found;
+   return found != ~0u;
+}
+
+/* an intersection function table (an argument or air.get_null_intersection_function_table): only an intersection's
+ * table operand may read it, which the lowering never reads, directly or through phis and selects of tables (SROA
+ * leaves a helper object's table field a phi of the argument and the null table) */
+static void
+air_rt_table_only(struct air_tr *t, LLVMValueRef v, const char *what)
+{
+   LLVMValueRef work[64];
+   unsigned nw = 0;
+   struct set *seen = _mesa_pointer_set_create(t->mem);
+   work[nw++] = v;
+   _mesa_set_add(seen, v);
+   while (nw) {
+      LLVMValueRef x = work[--nw];
+      for (LLVMUseRef u = L.LLVMGetFirstUse(x); u; u = L.LLVMGetNextUse(u)) {
+         LLVMValueRef user = L.LLVMGetUser(u);
+         struct air_rt_family f;
+         unsigned at;
+         if (air_rt_intersect_use(user, x, &f, &at) && at == air_rt_table_index(&f))
+            continue;
+         const int op = L.LLVMIsAInstruction(user) ? (int)L.LLVMGetInstructionOpcode(user) : -1;
+         if ((op == OP_PHI || (op == OP_SELECT && L.LLVMGetOperand(user, 0) != x)) &&
+             L.LLVMGetTypeKind(L.LLVMTypeOf(user)) == TY_POINTER) {
+            if (!_mesa_set_search(seen, user)) {
+               if (nw >= ARRAY_SIZE(work))
+                  unsupported(t, "%s chosen through more than 64 phis and selects", what);
+               _mesa_set_add(seen, user);
+               work[nw++] = user;
+            }
+            continue;
+         }
+         unsupported(t, "%s used other than as an intersection's table (ray_query.rs reads no table)", what);
+      }
+   }
+}
+
+/* an air.instance_acceleration_structure argument of a kernel */
+static void
+air_rt_bind_accel(struct air_tr *t, const struct air_arg *a, unsigned i)
+{
+   if (t->stage != NVMTL_AIR_NIR_STAGE_KERNEL)
+      unsupported(t, "an acceleration structure argument of a vertex or fragment function");
+   if (a->fc_node)
+      unsupported(t, "an acceleration structure argument under a function constant");
+   const int shadow = air_rt_accel_shadow(t);
+   if (shadow < 0)
+      unsupported(t, "an acceleration structure argument in a request that is not the translator's text");
+   if (!shadow) {
+      /* KernRole::Other: nothing bound; the translator emits no use of it either */
+      if (L.LLVMGetFirstUse(a->param))
+         unsupported(t, "an instance acceleration structure no intersection names, used (meta: KernRole::Other)");
+      air_set(t, a->param, nir_imm_int64(&t->top, 0), AIR_VALUE, 0);
+      return;
+   }
+   if (a->location >= 32)
+      unsupported(t, "acceleration structure argument %u has no buffer slot below 32", i);
+   if (t->desc_given && (t->desc_buffers >> a->location & 1))
+      unsupported(t, "acceleration structure argument %u is kept a storage-buffer descriptor", i);
+   if (L.LLVMGetTypeKind(L.LLVMTypeOf(a->param)) != TY_POINTER)
+      unsupported(t, "acceleration structure argument %u is not a pointer", i);
+   for (LLVMUseRef u = L.LLVMGetFirstUse(a->param); u; u = L.LLVMGetNextUse(u)) {
+      struct air_rt_family f;
+      unsigned at;
+      if (!air_rt_intersect_use(L.LLVMGetUser(u), a->param, &f, &at) || at != 4)
+         unsupported(t, "the acceleration structure parameter %u is also used as ordinary memory; this pass carries it "
+                     "only as a structure (ray_query.rs)", a->index);
+   }
+   if (!t->rt_accel)
+      t->rt_accel = _mesa_pointer_hash_table_create(t->mem);
+   _mesa_hash_table_insert(t->rt_accel, a->param, (void *)(uintptr_t)(a->location + 1));
+   air_set(t, a->param, air_table_entry(t, (unsigned)a->location), AIR_VALUE, 0);
+}
+
+/* an air.intersection_function_table argument of a kernel */
+static void
+air_rt_bind_table(struct air_tr *t, const struct air_arg *a)
+{
+   if (t->stage != NVMTL_AIR_NIR_STAGE_KERNEL)
+      unsupported(t, "an intersection function table argument of a vertex or fragment function");
+   air_rt_table_only(t, a->param, "an intersection function table argument");
+   air_set(t, a->param, nir_imm_int64(&t->top, 0), AIR_GLOBAL, 16);
+}
+
+/* intersection_field_type_matches */
+static bool
+air_rt_field_type_ok(LLVMTypeRef ty, enum air_rt_field f)
+{
+   const int k = L.LLVMGetTypeKind(ty);
+   const bool i32 = k == TY_INTEGER && L.LLVMGetIntTypeWidth(ty) == 32;
+   switch (f) {
+   case AIR_RTF_TYPE: case AIR_RTF_PRIMITIVE: case AIR_RTF_GEOMETRY: case AIR_RTF_INSTANCE: case AIR_RTF_USER_INSTANCE:
+      return i32;
+   case AIR_RTF_LEVEL:
+      return k == TY_INTEGER && L.LLVMGetIntTypeWidth(ty) == 8;
+   case AIR_RTF_DISTANCE: case AIR_RTF_CURVE:
+      return k == TY_FLOAT;
+   case AIR_RTF_FRONT:
+      return k == TY_INTEGER && L.LLVMGetIntTypeWidth(ty) == 1;
+   case AIR_RTF_OPAQUE_PTR:
+      return (k == TY_INTEGER && L.LLVMGetIntTypeWidth(ty) == 64) ||
+             (k == TY_POINTER && L.LLVMGetPointerAddressSpace(ty) == 1);
+   default: {
+      const unsigned w = f == AIR_RTF_BARY ? 2 : 3;
+      return k == TY_VECTOR && L.LLVMGetVectorSize(ty) == w && L.LLVMGetTypeKind(L.LLVMGetElementType(ty)) == TY_FLOAT;
+   }
+   }
+}
+
+/* the ray-query variable's deref, made in the block the cursor is in */
+static nir_def *
+air_rq(nir_builder *b, nir_variable *rq)
+{
+   return &nir_build_deref_var(b, rq)->def;
+}
+
+static void
+air_rt_intersect(struct air_tr *t, LLVMValueRef call, const char *name)
+{
+   nir_builder *b = &t->b;
+   struct air_rt_family fam;
+   const char *bad = air_rt_family(name, &fam);
+   if (bad)
+      unsupported(t, "%s (%s)", bad, name);
+   if (!air_rt_tags_carried(name))
+      unsupported(t, "ray query: %s - motion, curve and intersection-function shapes are not carried yet", name);
+   if (fam.instancing == 2)
+      unsupported(t, "ray query: multi-level instancing requires hierarchy path metadata; unsupported");
+   enum air_rt_field fields[32];
+   const unsigned nf = air_rt_fields(&fam, fields);
+   const unsigned nargs = L.LLVMGetNumArgOperands(call);
+   if (nargs != air_rt_argument_count(&fam))
+      unsupported(t, "ray query: %s has %u arguments, expected %u", name, nargs, air_rt_argument_count(&fam));
+   LLVMTypeRef rty = L.LLVMTypeOf(call);
+   if (L.LLVMGetTypeKind(rty) != TY_STRUCT || L.LLVMCountStructElementTypes(rty) != nf)
+      unsupported(t, "ray query: %s result does not match its %u-member AIR aggregate", name, nf);
+   for (unsigned k = 0; k < nf; k++) {
+      if (fields[k] == AIR_RTF_LEVEL)
+         unsupported(t, "ray query: multi-level instancing requires hierarchy path metadata; unsupported");
+      if (!air_rt_field_type_ok(L.LLVMStructGetTypeAtIndex(rty, k), fields[k]))
+         unsupported(t, "ray query: %s intersection result field %u has another type", name, k);
+   }
+   /* structure_for_operand: the root through GEPs and casts, which must be a shadow argument (Structure::Variable);
+    * a structure loaded from memory or an argument buffer's field (Structure::DeviceAddress, ::Address) is not ported */
+   LLVMValueRef root = L.LLVMGetOperand(call, 4);
+   for (unsigned d = 0; d < 16 && L.LLVMIsAInstruction(root); d++) {
+      const int op = L.LLVMGetInstructionOpcode(root);
+      if (op != OP_GEP && op != OP_BITCAST && op != OP_ADDRSPACECAST)
+         break;
+      root = L.LLVMGetOperand(root, 0);
+   }
+   struct hash_entry *he = t->rt_accel ? _mesa_hash_table_search(t->rt_accel, root) : NULL;
+   if (!he)
+      unsupported(t, "ray query: the acceleration structure operand is not an instance acceleration structure argument "
+                     "(a structure loaded from memory is not ported)");
+   const unsigned slot = (unsigned)(uintptr_t)he->data - 1;
+   bool side = false;
+   for (unsigned k = 0; k < nf; k++)
+      side |= fields[k] == AIR_RTF_USER_INSTANCE;
+   if (side && (t->rt_slot31 || slot == 31))
+      unsupported(t, "ray instance user-ID table reserved binding 31 collides with an existing descriptor in set 0");
+
+   nir_def *origin = air_vdef(t, air_get(t, L.LLVMGetOperand(call, 0)));
+   nir_def *dir = air_vdef(t, air_get(t, L.LLVMGetOperand(call, 1)));
+   nir_def *tmin = air_vdef(t, air_get(t, L.LLVMGetOperand(call, 2)));
+   nir_def *tmax = air_vdef(t, air_get(t, L.LLVMGetOperand(call, 3)));
+   nir_def *accel = air_vdef(t, air_get(t, root));
+   nir_def *mask = fam.instancing ? air_vdef(t, air_get(t, L.LLVMGetOperand(call, 5))) : nir_imm_int(b, 255);
+   if (origin->num_components != 3 || dir->num_components != 3 || origin->bit_size != 32 || dir->bit_size != 32 ||
+       tmin->bit_size != 32 || tmax->bit_size != 32 || mask->bit_size != 32)
+      unsupported(t, "ray query: %s with a ray of another shape", name);
+   nir_def *tri_cull = air_vdef(t, air_get(t, L.LLVMGetOperand(call, nargs - 10)));
+   nir_def *geo_cull = air_vdef(t, air_get(t, L.LLVMGetOperand(call, nargs - 9)));
+   nir_def *opa_cull = air_vdef(t, air_get(t, L.LLVMGetOperand(call, nargs - 8)));
+   nir_def *forced = air_vdef(t, air_get(t, L.LLVMGetOperand(call, nargs - 7)));
+   nir_def *any = air_vdef(t, air_get(t, L.LLVMGetOperand(call, nargs - 1)));
+   if (tri_cull->bit_size != 32 || geo_cull->bit_size != 32 || opa_cull->bit_size != 32 || forced->bit_size != 32 ||
+       any->bit_size != 1)
+      unsupported(t, "ray query: %s with intersection parameters of another type", name);
+
+   /* ray_flags, in its order */
+   nir_def *zero = nir_imm_int(b, 0), *flags = zero;
+#define OR_FLAG(cond, bit) flags = nir_ior(b, flags, nir_bcsel(b, (cond), nir_imm_int(b, (bit)), zero))
+   OR_FLAG(nir_ieq_imm(b, forced, 1), AIR_RQ_OPAQUE);
+   OR_FLAG(nir_ieq_imm(b, forced, 2), AIR_RQ_NO_OPAQUE);
+   OR_FLAG(any, AIR_RQ_TERMINATE_ON_FIRST_HIT);
+   OR_FLAG(nir_ieq_imm(b, tri_cull, 1), AIR_RQ_CULL_FRONT);
+   OR_FLAG(nir_ieq_imm(b, tri_cull, 2), AIR_RQ_CULL_BACK);
+   OR_FLAG(nir_ieq_imm(b, opa_cull, 1), AIR_RQ_CULL_OPAQUE);
+   OR_FLAG(nir_ieq_imm(b, opa_cull, 2), AIR_RQ_CULL_NO_OPAQUE);
+   OR_FLAG(nir_ine_imm(b, nir_iand_imm(b, geo_cull, 1), 0), AIR_RQ_SKIP_TRIANGLES);
+   OR_FLAG(nir_ine_imm(b, nir_iand_imm(b, geo_cull, 2), 0), AIR_RQ_SKIP_AABBS);
+#undef OR_FLAG
+
+   nir_variable *rq = nir_local_variable_create(t->impl, glsl_uint64_t_type(), "air_ray_query");
+   rq->data.ray_query = true;
+   nir_rq_initialize(b, air_rq(b, rq), accel, flags, mask, origin, tmin, dir, tmax);
+
+   /* the loop: proceed; a triangle candidate (type 0) is confirmed */
+   nir_block *head = air_new_block(t), *body = air_new_block(t), *confirm = air_new_block(t), *cont = air_new_block(t),
+             *merge = air_new_block(t), *hit_block = air_new_block(t), *result = air_new_block(t);
+   nir_goto(b, head);
+   b->cursor = nir_after_block(head);
+   nir_goto_if(b, body, nir_rq_proceed(b, 1, air_rq(b, rq)), merge);
+   b->cursor = nir_after_block(body);
+   nir_def *cand = nir_rq_load(b, 1, 32, air_rq(b, rq), .ray_query_value = nir_ray_query_value_intersection_type,
+                               .committed = false);
+   nir_goto_if(b, confirm, nir_ieq_imm(b, cand, 0), cont);
+   b->cursor = nir_after_block(confirm);
+   nir_rq_confirm_intersection(b, air_rq(b, rq));
+   nir_goto(b, cont);
+   b->cursor = nir_after_block(cont);
+   nir_goto(b, head);
+
+   /* the committed type; a triangle (1) gives the fields, anything else the null aggregate (OpConstantNull) */
+   b->cursor = nir_after_block(merge);
+   nir_def *ty = nir_rq_load(b, 1, 32, air_rq(b, rq), .ray_query_value = nir_ray_query_value_intersection_type,
+                             .committed = true);
+   nir_variable *vars[32];
+   for (unsigned k = 0; k < nf; k++) {
+      LLVMTypeRef fty = L.LLVMStructGetTypeAtIndex(rty, k);
+      const struct air_type at = air_type_of(t, fty);
+      const unsigned bits = fields[k] == AIR_RTF_OPAQUE_PTR ? 64 : at.bits;
+      vars[k] = nir_local_variable_create(t->impl, glsl_vector_type(bits == 1 ? GLSL_TYPE_BOOL :
+                                                                   at.is_float ? GLSL_TYPE_FLOAT :
+                                                                   bits == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT,
+                                                                   at.components), "air_rq_field");
+      nir_store_var(b, vars[k], bits == 1 ? nir_imm_false(b) : nir_imm_zero(b, at.components, bits),
+                    nir_component_mask(at.components));
+   }
+   nir_goto_if(b, hit_block, nir_ieq_imm(b, ty, 1), result);
+   b->cursor = nir_after_block(hit_block);
+#define RQ_LOAD(n, value) nir_rq_load(b, n, 32, air_rq(b, rq), .ray_query_value = (value), .committed = true)
+   for (unsigned k = 0; k < nf; k++) {
+      nir_def *v = NULL;
+      switch (fields[k]) {
+      case AIR_RTF_TYPE: v = ty; break;
+      case AIR_RTF_DISTANCE: v = RQ_LOAD(1, nir_ray_query_value_intersection_t); break;
+      case AIR_RTF_PRIMITIVE: v = RQ_LOAD(1, nir_ray_query_value_intersection_primitive_index); break;
+      case AIR_RTF_GEOMETRY: v = RQ_LOAD(1, nir_ray_query_value_intersection_geometry_index); break;
+      case AIR_RTF_INSTANCE: v = RQ_LOAD(1, nir_ray_query_value_intersection_instance_id); break;
+      case AIR_RTF_OPAQUE_PTR: v = nir_imm_int64(b, 0); break;
+      case AIR_RTF_USER_INSTANCE: {
+         nir_def *iid = RQ_LOAD(1, nir_ray_query_value_intersection_instance_id);
+         nir_def *addr = nir_iadd(b, air_table_entry(t, 31), nir_u2u64(b, nir_imul_imm(b, iid, 4)));
+         v = nir_load_global(b, 1, 32, addr, .align_mul = 4, .access = ACCESS_NON_WRITEABLE);
+         break;
+      }
+      case AIR_RTF_BARY: v = RQ_LOAD(2, nir_ray_query_value_intersection_barycentrics); break;
+      case AIR_RTF_FRONT:
+         v = nir_rq_load(b, 1, 1, air_rq(b, rq), .ray_query_value = nir_ray_query_value_intersection_front_face,
+                         .committed = true);
+         break;
+      case AIR_RTF_CURVE: v = nir_channel(b, RQ_LOAD(2, nir_ray_query_value_intersection_barycentrics), 0); break;
+      case AIR_RTF_LEVEL: unsupported(t, "ray query: multi-level instancing"); break;
+      default: {
+         const unsigned c = fields[k] - AIR_RTF_WORLD0;
+         v = nir_rq_load(b, 3, 32, air_rq(b, rq),
+                         .ray_query_value = c < 4 ? nir_ray_query_value_intersection_world_to_object
+                                                  : nir_ray_query_value_intersection_object_to_world,
+                         .committed = true, .column = c % 4);
+         break;
+      }
+      }
+      nir_store_var(b, vars[k], v, nir_component_mask(v->num_components));
+   }
+#undef RQ_LOAD
+   nir_goto(b, result);
+   b->cursor = nir_after_block(result);
+   struct air_val *r = air_aggregate(t, nf);
+   for (unsigned k = 0; k < nf; k++) {
+      const struct air_type at = air_type_of(t, L.LLVMStructGetTypeAtIndex(rty, k));
+      nir_def *v = nir_load_var(b, vars[k]);
+      r->elems[k] = fields[k] == AIR_RTF_OPAQUE_PTR && at.is_pointer
+                    ? air_make(t, v, air_kind_of_space(at.address_space), 16) : air_make(t, v, AIR_VALUE, 0);
+   }
+   air_set_val(t, call, r);
+}
+
 /* Buffers read their address from the table, builtins from the system values; threadgroup arguments take the
  * first bytes of threadgroup memory, in index order, at the lengths the request gives, and the kernel's static
  * threadgroup variables follow them as the instructions meet them. */
@@ -8103,6 +8582,12 @@ air_bind_arguments(struct air_tr *t, LLVMValueRef args_node)
       air_tess_scan(t, nodes, n, params);
    for (unsigned i = 0; i < n; i++)
       args[i] = air_read_arg(t, nodes[i], i, params);
+   /* round 24: a buffer or acceleration structure bound at slot 31, where ray_query.rs side_table_for puts the instance
+    * user-ID table (a binding of its own there is the translator's refusal) */
+   for (unsigned i = 0; i < n; i++)
+      t->rt_slot31 |= args[i].location == 31 && (!strcmp(args[i].kind, "air.buffer") ||
+                      !strcmp(args[i].kind, "air.indirect_buffer") ||
+                      !strcmp(args[i].kind, "air.instance_acceleration_structure"));
    /* Round 12 (NVMTL_AIR_NIR_KEPT_SELF): the buffers the translator would keep as descriptors, decided here when its
     * rule is sure to give the same answer (air_dd_before_passes' pre_sure, and an access LLVM's passes keep): every
     * buffer this would ask about is kept, as 32-bit words its module only reads (descriptor_elem_bits 32, no guarded
@@ -8221,6 +8706,10 @@ air_bind_arguments(struct air_tr *t, LLVMValueRef args_node)
                      "the translator's cell staging and slice writer are not ported");
       } else if (!strcmp(a->kind, "air.stage_in") && t->stage == NVMTL_AIR_NIR_STAGE_KERNEL) {
          air_bind_kernel_stage_in(t, a);   /* round 13 */
+      } else if (!strcmp(a->kind, "air.instance_acceleration_structure")) {
+         air_rt_bind_accel(t, a, i);   /* round 24 */
+      } else if (!strcmp(a->kind, "air.intersection_function_table")) {
+         air_rt_bind_table(t, a);      /* round 24 */
       } else if (!strcmp(a->kind, "air.threadgroup")) {
          if (t->stage != NVMTL_AIR_NIR_STAGE_KERNEL)
             unsupported(t, "a threadgroup argument of a vertex or fragment function");
@@ -8231,9 +8720,15 @@ air_bind_arguments(struct air_tr *t, LLVMValueRef args_node)
           * argument's type, as many as fit in 32 KB, at least one */
          if (!len && (t->req->flags & NVMTL_AIR_NIR_TG_DEFAULT) && a->size && a->size <= 32768)
             len = (uint32_t)(MAX2(MIN2(512ull, 32768ull / a->size), 1ull) * a->size);
-         if (!len)
+         if (!len) {
+            /* round 24: a void pointer (no air.arg_type_size): its default length is the translator's typing of it,
+             * the native IR's view after its own normalizations and inlining (passes/stage_input/mod.rs:1036-1062:
+             * raw (ir/raw_buffer.rs: more than one GEP source type through its roots) uint[2048], else the pointee
+             * ir/pointer_pointees.rs votes, 512 of them); the plugin asks again with the lengths at a dispatch */
+            t->tg_unsized = !a->size;
             unsupported(t, "threadgroup argument %llu has no length in the request",
                         (unsigned long long)a->location);
+         }
          tg_len[a->location] = len;
          tg_used[a->location] = true;
       } else {
@@ -12351,6 +12846,52 @@ air_mat8_call(struct air_tr *t, const char *name, LLVMValueRef call)
    unsupported(t, "%s", name);
 }
 
+/* Round 24: Apple's GPU's matrix multiply-adds of 2-lane fragments (MPS's Winograd convolutions), as the translator
+ * lowers them (passes/air_calls/matrix.rs:2115-2203 agx2_matmad_dimension, lower_agx2_matmad): each lane of a 32-wide
+ * SIMD group owns two elements; for k below the dimension, A's element k & 1 of lane base + ((lane & 0x1e or 0x16) |
+ * a_bits(k)) times each of B's two of lane base + ((lane & 0x19 or 0x09) | b_bits(k)) is added to the lane's two
+ * accumulators (GLSLstd450 Fma, nir_ffma), in the operands' own width (v2f16 or v2f32). */
+static bool
+air_agx2_matmad(struct air_tr *t, const char *name, LLVMValueRef call)
+{
+   unsigned dim = 0;
+   if (!strcmp(name, "llvm.agx2.f16matmad4x4.v2f16") || !strcmp(name, "llvm.agx2.f32matmad4x4.v2f32"))
+      dim = 4;
+   else if (!strcmp(name, "llvm.agx2.f16matmad8x8.v2f16") || !strcmp(name, "llvm.agx2.f32matmad8x8.v2f32"))
+      dim = 8;
+   if (!dim)
+      return false;
+   nir_builder *b = &t->b;
+   if (L.LLVMGetNumArgOperands(call) != 3)
+      unsupported(t, "%s expects 3 operands, got %u", name, L.LLVMGetNumArgOperands(call));
+   const struct air_type rt = air_type_of(t, L.LLVMTypeOf(call));
+   if (!rt.is_float || rt.components != 2 || (rt.bits != 16 && rt.bits != 32))
+      unsupported(t, "%s result is not v2f16 or v2f32", name);
+   nir_def *op[3];
+   for (unsigned i = 0; i < 3; i++) {
+      const struct air_type at = air_type_of(t, L.LLVMTypeOf(L.LLVMGetOperand(call, i)));
+      if (!at.is_float || at.components != 2 || at.bits != rt.bits)
+         unsupported(t, "%s operand %u does not match its v2 result element type", name, i);
+      op[i] = air_def(t, L.LLVMGetOperand(call, i));
+   }
+   struct air_mat8_lane l = air_mat8_lane(b);
+   nir_def *a_key = nir_iand_imm(b, l.sl, dim == 4 ? 0x1e : 0x16), *b_key = nir_iand_imm(b, l.sl, dim == 4 ? 0x19 : 0x09);
+   nir_def *a[2] = { nir_channel(b, op[0], 0), nir_channel(b, op[0], 1) };
+   nir_def *bv2[2] = { nir_channel(b, op[1], 0), nir_channel(b, op[1], 1) };
+   nir_def *acc[2] = { nir_channel(b, op[2], 0), nir_channel(b, op[2], 1) };
+   for (unsigned k = 0; k < dim; k++) {
+      const unsigned abits = dim == 4 ? (k >> 1) & 1 : ((k & 4) << 1) | ((k >> 1) & 1);
+      const unsigned bbits = dim == 4 ? k << 1 : ((k & 3) << 1) | ((k & 4) << 2);
+      nir_def *a_owner = nir_iadd(b, l.base, nir_ior_imm(b, a_key, abits));
+      nir_def *b_owner = nir_iadd(b, l.base, nir_ior_imm(b, b_key, bbits));
+      nir_def *av = nir_shuffle(b, a[k & 1], a_owner);
+      for (unsigned c = 0; c < 2; c++)
+         acc[c] = nir_ffma(b, av, nir_shuffle(b, bv2[c], b_owner), acc[c]);
+   }
+   air_set(t, call, nir_vec2(b, acc[0], acc[1]), AIR_VALUE, 0);
+   return true;
+}
+
 static void
 air_call(struct air_tr *t, LLVMValueRef call)
 {
@@ -12427,6 +12968,25 @@ air_call(struct air_tr *t, LLVMValueRef call)
    /* round 20: simdgroup_matrix_8x8 (air_mat8_call) */
    if (air_mat8_call(t, name, call))
       return;
+   /* round 24: llvm.agx2.*matmad* (air_agx2_matmad) */
+   if (air_agx2_matmad(t, name, call))
+      return;
+
+   /* round 24: an intersection on an instance acceleration structure (air_rt_intersect, ray_query.rs), the null
+    * intersection function table (native/emitter/ops/air_calls.rs: an unmodeled pointer no lowering reads) */
+   if (air_starts(name, "air.intersect.")) {
+      air_rt_intersect(t, call, name);
+      return;
+   }
+   if (!strcmp(name, "air.get_null_intersection_function_table")) {
+      if (nargs || !returns || L.LLVMGetTypeKind(rlty) != TY_POINTER)
+         unsupported(t, "native emitter: %s expects no operands and a pointer result", name);
+      air_rt_table_only(t, call, "air.get_null_intersection_function_table");
+      air_set(t, call, nir_imm_int64(b, 0), AIR_GLOBAL, 16);
+      return;
+   }
+   if (strstr(name, "_intersection_query.") && air_starts(name, "air."))
+      unsupported(t, "ray query: %s (an intersection query object) is not ported", name);
 
    /* round 20: a kernel's explicit imageblock (air_ib_data, air_ib_slice_write); its extent as the translator gives it
     * (dispatch_texture.rs lower_get_imageblock_extent: the local size's specialization constant, at the result's width) */
@@ -19398,6 +19958,21 @@ air_reflect(struct air_tr *t, LLVMValueRef args_node)
       } else if (kernel && (t->ib_zero || t->ib) && !strcmp(role, "imageblock")) {
          /* round 19: a tile function's implicit imageblock binds nothing (the translator reflects it in
           * imageblock_layouts and implicit_imageblock_attachments, which no reader of the plugin's takes) */
+      } else if (kernel && !strcmp(role, "instance_acceleration_structure") && air_rt_accel_shadow(t) >= 0) {
+         /* round 24: reflect/mod.rs:2673-2688, KernRole::AccelerationStructureShadow(n) at the buffer binding n (no
+          * type, no access); a structure no intersection names is KernRole::Other, which the reflection skips */
+         if (air_rt_accel_shadow(t)) {
+            air_rf_binding_head(s, "AccelerationStructureShadow", slot, slot < 32, slot, 1, true, idx);
+            ralloc_strcat(&s->b, ",\"address_space\":null,\"declared_size\":null,\"extent\":null,\"footprint\":null,"
+                                 "\"type_layout\":null,\"type_name\":null,\"texture_shape\":null,\"embedded_source\":null,"
+                                 "\"access\":null,\"static_sampler\":null}");
+         }
+      } else if (kernel && !strcmp(role, "intersection_function_table")) {
+         /* round 24: reflect/mod.rs:2727-2729 and 3288-3313 (function_table_binding): no descriptor, ReadOnly */
+         air_rf_binding_head(s, "IntersectionFunctionTable", slot, false, 0, 0, true, idx);
+         ralloc_strcat(&s->b, ",\"address_space\":null,\"declared_size\":null,\"extent\":null,\"footprint\":null,"
+                              "\"type_layout\":null,\"type_name\":\"intersection_function_table\",\"texture_shape\":null,"
+                              "\"embedded_source\":null,\"access\":\"ReadOnly\",\"static_sampler\":null}");
       } else if (!strcmp(role, "indirect_buffer") || !strcmp(role, "render_target") || !strcmp(role, "stage_in") ||
                  !strcmp(role, "imageblock") || !strcmp(role, "visible_function_table") ||
                  !strcmp(role, "intersection_function_table") || !strcmp(role, "instance_acceleration_structure") ||
@@ -20319,6 +20894,8 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
       res->color_outputs = t->color_outputs;
       res->fragment_flags = t->fragment_flags;
    }
+   if (res->size >= offsetof(struct nvmtl_air_nir_result, resource_flags) + sizeof res->resource_flags && !t->out)
+      res->resource_flags = t->tg_unsized ? NVMTL_AIR_NIR_RES_TG_UNSIZED : 0;   /* round 24, version 14 */
    if (res->size >= offsetof(struct nvmtl_air_nir_result, resource_flags) + sizeof res->resource_flags && t->out) {
       res->color_inputs = t->color_inputs;
       res->resource_flags = (t->heap_textures ? NVMTL_AIR_NIR_RES_HEAP : 0) |

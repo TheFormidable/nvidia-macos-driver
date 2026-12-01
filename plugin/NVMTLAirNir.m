@@ -872,8 +872,9 @@ void nvmtl_compile_spv_unmark(char path[PATH_MAX]) { nvmtl_compile_unmark(path);
 
 static void nvmtl_compile_unmark_at(char (*p)[PATH_MAX]) { nvmtl_compile_unmark(*p); }
 static NVMTLComputePipelineState *nvmtl_air_nir_make(NVMTLFunction *f, NSDictionary *tgLen, NSDictionary *samplers, NSString **why,
-                                                     uint64_t *ns)
+                                                     uint64_t *ns, uint32_t *refused_flags)
 {
+    if (refused_flags) *refused_flags = 0;
     // round 13: made behind the kernel's crash marker (nvmtl_compile_mark), removed on every way out; a kernel whose
     // marker a dead process left takes the SPIR-V road
     char cid[33], cwho[256];
@@ -892,7 +893,12 @@ static NVMTLComputePipelineState *nvmtl_air_nir_make(NVMTLFunction *f, NSDiction
     nvmtl_air_nir_local(f, local);
     struct nvmtl_air_nir_result res; void *nir = NULL; NSString *path = nil, *memoKey = nil; BOOL hit = NO;
     uint32_t k8 = 0;
-    if (nvmtl_air_nir_shader(f, tgLen, 0, local, nil, nil, samplers, &res, &nir, why, &path, &memoKey, &hit, &k8)) return nil;
+    if (nvmtl_air_nir_shader(f, tgLen, 0, local, nil, nil, samplers, &res, &nir, why, &path, &memoKey, &hit, &k8)) {
+        // version 14 (round 24): a refusal at a void threadgroup argument with no length (NVMTL_AIR_NIR_RES_TG_UNSIZED)
+        if (refused_flags && res.size >= offsetof(struct nvmtl_air_nir_result, resource_flags) + sizeof res.resource_flags)
+            *refused_flags = res.resource_flags;
+        return nil;
+    }
     if (res.stage != NVMTL_AIR_NIR_STAGE_KERNEL) { pnvk_air_nir_free(nir); *why = @"it is not a kernel"; return nil; }
     if (res.static_sampler_count) {
         uint32_t slots[32]; unsigned n = 0;
@@ -942,7 +948,19 @@ BOOL nvmtl_air_nir_wanted(NVMTLFunction *f, BOOL replaced, NSString **why)
 
 NVMTLComputePipelineState *nvmtl_air_nir_pipeline(NVMTLFunction *f, NSDictionary *tgLen, NSString **why)
 {
-    return nvmtl_air_nir_make(f, tgLen, nil, why, NULL);
+    return nvmtl_air_nir_make(f, tgLen, nil, why, NULL, NULL);
+}
+
+// Round 24: as nvmtl_air_nir_pipeline, and whether a refusal was a void threadgroup argument with no length
+// (NVMTL_AIR_NIR_RES_TG_UNSIZED): the pipeline without lengths then takes the SPIR-V road, whose translator types the
+// argument for its default length, and its threadgroup-memory variants, which carry the lengths, are asked of the road
+// (nvmtl_air_nir_variant_sized)
+NVMTLComputePipelineState *nvmtl_air_nir_pipeline_ex(NVMTLFunction *f, NSDictionary *tgLen, NSString **why, BOOL *unsized)
+{
+    uint32_t flags = 0;
+    NVMTLComputePipelineState *ps = nvmtl_air_nir_make(f, tgLen, nil, why, NULL, &flags);
+    if (unsized) *unsized = !ps && (flags & NVMTL_AIR_NIR_RES_TG_UNSIZED) != 0;
+    return ps;
 }
 
 // The threadgroup-memory variant of a kernel on the road; nil (and *why) sends the variant to the SPIR-V road
@@ -955,8 +973,28 @@ NVMTLComputePipelineState *nvmtl_air_nir_variant(NVMTLComputePipelineState *ps, 
     if (samplers.count && !(words = nvmtl_air_nir_sampler_words_all(samplers, why))) return nil;
     if (!tgLen.count && !words.count) return nil;
     uint64_t ns = 0;
-    NVMTLComputePipelineState *v = nvmtl_air_nir_make(ps->_function, tgLen, words, why, &ns);
+    NVMTLComputePipelineState *v = nvmtl_air_nir_make(ps->_function, tgLen, words, why, &ns, NULL);
     if (v) nvmtl_air_nir_note(ps->_function, 1, YES, nil, ns);
+    return v;
+}
+
+// Round 24: the threadgroup-memory variant, on the road, of a kernel whose pipeline without lengths took the SPIR-V road
+// only for a void threadgroup argument (ps->_roadTg); nil (and *why) sends the variant to the SPIR-V road as before
+NVMTLComputePipelineState *nvmtl_air_nir_variant_sized(NVMTLComputePipelineState *ps, NSDictionary *samplers, NSDictionary *tgLen,
+                                                       NSString **why)
+{
+    if (!ps || ps->_road == 1 || !ps->_roadTg || !ps->_function || !tgLen.count || !nvmtl_air_nir_on()) return nil;
+    if (atomic_load_explicit(&g_air_nir_fallen, memory_order_acquire)) { *why = @"a GPU fault turned the road off in this process"; return nil; }
+    NSDictionary *words = nil;
+    if (samplers.count && !g_air_nir_v5) { *why = @"a pixel-coordinate sampler is bound and this NVK's frontend takes no sampler state (older than version 5)"; return nil; }
+    if (samplers.count && !(words = nvmtl_air_nir_sampler_words_all(samplers, why))) return nil;
+    uint64_t ns = 0;
+    NVMTLComputePipelineState *v = nvmtl_air_nir_make(ps->_function, tgLen, words, why, &ns, NULL);
+    if (v) {
+        nvmtl_air_nir_note(ps->_function, 1, YES, nil, ns);
+        nvmtl_air_nir_line("air-nir: kernel %s: its threadgroup-memory variant takes the road (its pipeline without lengths "
+                           "took the SPIR-V road for a void threadgroup argument)", ps->_function->_fname.UTF8String ?: "?");
+    }
     return v;
 }
 
