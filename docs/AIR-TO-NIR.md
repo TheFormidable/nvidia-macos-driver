@@ -2959,10 +2959,87 @@ the desktop's 456 records equal, 13 asking, 37 decided by the frontend (round 21
 equal, 57 different (the reflections made without constants), 14 not reflected, 19 refused; no kept answer different
 anywhere. The fault counters stayed 0.
 
+## RenderBox's Tables, alpha_effect, primitive_image, the path vertex stages and CoreAnimation's gates (round 23)
+
+Round 23 takes what round 22 left of the kept-buffer port on the desktop, in five pieces, each the exact copy of the
+translator's decision. At its start 13 of the desktop's 456 recorded functions had their SPIR-V made once for a
+kept-buffer answer; at its end 1 does, CoreAnimation's `fixed_frag_lpf_cpf` (WindowServer's one retry at boot), for a
+reason the port cannot copy (below).
+
+- **A block of no runtime array** (RenderBox's Tables: two fixed arrays of halves per transfer function, indexed with a
+  colour's bits). `kept_roots` keeps only a root whose block holds a runtime array, so the answer is the block's type
+  as `stage_input` makes it: the emitter's pointee for the parameter (`pointer_pointees.rs`), the parameter raw by none
+  of `raw_buffer.rs`' rules over its whole call component, no record array. `air_k23_no_rta` decides there and nowhere
+  else, and `k23_block_check.py` compares the block with the translator's own module on every record it decides (the
+  cache 6, WindowServer 2, the desktop 6: none different). Round 12's "surely not kept" rule now decides only where this
+  types the block: a written module (a load wider than the member its GEP points at, which makes the buffer raw) showed
+  it answering "not kept" where the translator keeps.
+- **Textures and samplers passed to helpers** (`alpha_effect`): a helper's parameter that is the same argument at every
+  live call is that argument (`air_k23_handle_aliases`).
+- **A disabled texture sampled in a helper** (`primitive_image`'s noise texture): the translator binds it to a zero
+  pointer and folds its sample to a null result (`lower_null_texture_result`), no data; `air_k23_null_texture` follows it
+  into the helpers.
+- **The path vertex stages** (iconservicesagent's `path_edges_vertex` and four more): their buffers raw by
+  `infer_raw_buffer_params`' source-count and vector-load rules, `raw_only_induction_phi` (`air_k23_raw_induction`), a raw
+  buffer whose layout's first member is a scalar, a branch's survival on `forward_eval`'s Bottom and on known constants
+  (`air_k22_alive`, `air_k23_eval`), and `prune_constant_cfg`'s drop (`air_k23_dead`).
+- **Gates the translator keeps** (`fixed_frag_lpf_cpf`'s `dest_2` and `point_coord`; a gated argument was the first stop
+  of 32 functions over the sweep lists): a gate the static initializer computes through a phi has no value for
+  `static_init_int_global_values`, so meta's fragment parse binds the argument as its kind, whatever the gate's value at
+  run time, a system value excepted (dropped: `stage_input`'s ZeroValue, which `const_zero` makes an `OpUndef`). The port
+  takes such arguments (`air_k23_kept_gate`); the road now binds a dropped system value as an undef where it read the
+  real one (r_k23e: points drawn with a gated point coordinate gave other bytes than the SPIR-V road).
+
+**`fixed_frag_lpf_cpf` stays asked.** Its entry (546 blocks; 2,568 once `inline_pointer_select_consumers` splices the
+helpers the entry passes function-constant-gated pointer selects to) is past the planner's budget: emitted without a
+plan, then constructed by `reloop_nest` (2,361 blocks in, 4,086 out). Measured on its record, the answer (buffer 8 kept,
+buffer 7 not) does not read the constructed function: buffer 7 (the GammaLUTs) is not kept by its block type, two fixed
+arrays; buffer 8's index reaches the constant buffer's loads through arithmetic the nesting keeps. But which module
+answers depends on the construction succeeding. Were it to fail, the translator would build every buffer raw
+(`construct_raw_relooper`: buffer 7 a word array, a runtime array, its uses not pruned), then try the wrapper's retries
+by the error's text. Made to fail with a scratch hook (never shipped), that next attempt refuses a constant-buffer cursor
+passed to `apply_color_opcode_noinline` and no module is made, so today's answer is the first tier's. Whether the
+construction succeeds is decided by its input, the translator's own emitted entry, instruction by instruction
+(`repair_dominance` refuses a pointer or image value whose dominance the nesting breaks, the relooper bails on values it
+cannot spill, `owned_cfg` checks every instruction). The road makes no such function, and an exact copy of it would be
+the translator's emitter and passes for the whole UberShader rewritten in C, not a port of a decision; proving the
+other way round, that every later attempt fails, needs the raw emitter's first error and its text, the same emitter
+again. So that record asks the translator once, as before.
+
+### Tested (round 23)
+
+| test | what | tolerance |
+|---|---|---|
+| r_k23a | RenderBox's `Gradient::color_out` shape: the Tables passed to a helper that picks one array by a run-time mode and reads it at an index of data: not kept, decided by the road, no SPIR-V made, the same bytes on both roads; the NVK before asks | 1e-6 |
+| r_k23b | `alpha_effect`'s shape: a texture and a sampler handed to a helper Apple's compiler does not inline, beside the Tables: likewise | 2e-3 |
+| r_k23c | `primitive_image`'s shape: a disabled noise texture sampled in a helper under a state bit: likewise | 2e-3 |
+| r_k23d | the path vertex stages' search, as a fragment: a raw buffer of segments searched through a pointer phi, its middle's offset data: kept, decided by the road and read through its descriptor, no SPIR-V made, the same bytes on both roads; the NVK before asks | 1e-5 |
+| r_k23e | `fixed_frag_lpf_cpf`'s gated arguments as a point draw: a point coordinate under a gate computed through a phi (true by the constants), which the translator binds to an undef, and two buffers beside it (one not kept, one kept): decided by the road, no SPIR-V made, the same bytes on both roads; the NVK before asks, and the road's binding before wrote other bytes | 1e-6 (z and w not checked: the dumps compared) |
+| kept-port-stress/gen_tables.py | 26 modules of fixed-array blocks and their refusals (raw by widening, record arrays, layouts, selects, textures): 9 decided the same as the translator, 17 ask, failed 0 | exact |
+| kept-port-stress/gen_nulltex.py | 12 records: a disabled texture sampled, read or passed on (7 decided the same as the translator), its value used as an index, mixed with a bound one or queried (5 ask) | exact |
+| kept-port-stress/gen_path.py | 10 records of cursors and searches over raw buffers (6 decided the same as the translator, 4 ask: typed cursors, a layout's array) | exact |
+| kept-port-stress/gen_gate.py | 18 records: each kind of argument under a gate computed through a phi (15 decided the same as the translator; the array of textures asks); the NVK before asks all | exact |
+| the desktop's 13 asking records | 12 decided by the frontend, the same as the translator (the Tables 5, `alpha_effect`, `primitive_image`, the path stages 5); `fixed_frag_lpf_cpf` asks | exact |
+| the earlier sets, with the round's last NVK | gen.py 37 decided, gen_fc.py 56, gen_call.py 5, gen_chain.py 185 modules, gen_cursor.py 13, gen_byteview.py 9: none different, none failed | exact |
+
+On the card at the round's last code (2026-12-01, `w30/cp-runs.sh`; the four fault counters 0 before and after every
+run; WindowServer logged no GPU line): 218 tests on the road and 217 on the SPIR-V road, twice and warm; under
+`PLUGIN_RUN_CORRUPT=1` all fail but the 4 refusal tests; robust compute 115 of 115 on both; without SPIR-V 205, and the
+same 13 whose SPIR-V is made for a kept-buffer answer (the descriptor retries); 83 render dumps the same on both roads;
+the tile, fetch-by-copies and amplified sets the same; the marker, warm-up, log-line and crash scripts passing; the
+round's 5 tests on both roads, failing corrupted and passing without SPIR-V. Host tests: 88 checks, 5 refusal arms, the
+switch registry with 0 problems. The translator's tests (unchanged this round): 2612 passed and the 26 known failures.
+The kept-port-stress sets with the round's last NVK: none different, none failed. Sweeps (`w27/airsweep`, the round's
+last NVK): the cache 5,960 equal and 4,852 refused, 2 crashes, its 274 kept answers decided the same as the translator
+(270 before), 164 asking; WindowServer 195 of 211 (8 decided); the constant sets 26 and 193 equal (CoreAnimation's: 2
+decided, 31 asking); the desktop's 456 records equal, 1 asking, 49 decided by the frontend (round 22: 13 and 37); the
+plugin form 4,652 equal, 57 different (the reflections made without constants), 14 not reflected, 19 refused, 10
+decided; no kept answer different anywhere. The fault counters stayed 0.
+
 ## Phases
 
 The sections above are the record, round by round, and each keeps the numbers of its day. This is where the phases
-stand now (2026-11-30, the end of round 22).
+stand now (2026-12-01, the end of round 23).
 
 1. **The frontend and its tests** (rounds 1 and 2): done. `nvk/air/nvk_air_to_nir.c` reads compute kernels, vertex,
    fragment and tile functions, with their function constants, and gives their reflection; mesh and object stages
@@ -2989,14 +3066,16 @@ What still reads the translator, and what neither road takes:
 
 - **Kept buffers.** A function that indexes a buffer with data needs the translator's answer to which buffers it keeps
   as storage-buffer descriptors. The frontend decides that answer itself, as an exact copy of the translator's
-  decision, for 270 of the 446 functions of the cache that ask and for 37 of the 50 desktop records that do (rounds 16
-  to 18, 21 and 22: `mask_color`, RenderBox's gradients, the mesh pipeline's generated vertex function); the others are
-  asked again with the translator's module at their first pipeline (the descriptor retry). After a boot of 3.0.44
-  these retries were the only SPIR-V made on the desktop: 26 functions in six processes; of the desktop's records, 43
-  asked at 3.0.45 and 13 at 3.0.46 (RenderBox's Tables and three helpers, CoreAnimation's `fixed_frag_lpf_cpf`, the
-  path vertex functions' typed cursors). The rest of the port is the translator's
-  SPIR-V stage (the helpers it splices, its constant folding and its construction of control flow), copied as it is
-  and compared with the translator before the road trusts it; never a rule of our own.
+  decision, for 274 of the 438 functions of the cache that ask and for 49 of the 50 desktop records that do (rounds 16
+  to 18 and 21 to 23: `mask_color`, RenderBox's gradients, Tables and helpers, the path vertex stages, the mesh
+  pipeline's generated vertex function); the others are asked again with the translator's module at their first
+  pipeline (the descriptor retry). After a boot of 3.0.44 these retries were the only SPIR-V made on the desktop: 26
+  functions in six processes; of the desktop's records, 43 asked at 3.0.45, 13 at 3.0.46 and 1 at 3.0.47:
+  CoreAnimation's `fixed_frag_lpf_cpf`, whose answer depends on the translator's construction of its 2,361-block entry
+  succeeding, which only the translator's own emitted function decides (round 23). What the other asking functions stop
+  at, by count, is in round 23's report; each is the translator's SPIR-V stage (the helpers it splices, its constant
+  folding, its typing of blocks), copied as it is and compared with the translator before the road trusts it, or left
+  where it cannot be copied exactly; never a rule of our own.
 - **Reflections.** 57 functions of the cache whose buffer access the translator's folding of function constants
   decides are made with the translator (the same port closes them).
 - **Refused by the road, made on the SPIR-V road:** MPS's 16 `cnnConvWinograd_*` kernels (a `void` threadgroup pointer
