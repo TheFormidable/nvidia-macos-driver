@@ -1,5 +1,20 @@
 # Changelog
 
+## After 3.0.49 (in the tree, not packaged)
+
+**The AIR-to-NIR frontend leaves NVK's directory.** Mesa's `AGENTS.md` asks AI agents not to change `src/nouveau`;
+the frontend, written by agents, was copied into `src/nouveau/vulkan`. It now sits in `src/compiler/air`, beside the
+other frontends to NIR, and is compiled into the Vulkan runtime that `libvulkan_nouveau` links whole
+(`nvk/mesa-air-runtime.patch`, last in the 3.0 chain), so the plugin finds the same exports in the same library.
+
+- `nvk/air/nvk_air_to_nir.c` is `nvk/air/air_to_nir.c`; it includes no NVK or NAK header and reaches the driver
+  only through Mesa's common runtime: `vk_device` for the handle and robustness, and the device's shader ops for the
+  NIR options and the UBO and SSBO address formats (the answers NVK gives its own SPIR-V road).
+- `nvk/nvk-air-nir.patch` keeps only the NVMTL engine's driconf entry; its two lines in NVK's `meson.build` are gone.
+- Checked on Linux (host NVK on the drm shim as an RTX 5050): `tools/air-nir/run.sh` gives the same output before
+  and after the move, line for line (41 translated, 21 refused, the same NAK instruction and cycle counts). Not
+  built for macOS yet: the next package's build is the first.
+
 ## 3.0.49
 
 **Plan-2 on the Mac** (not released; packaged and signed for the owner's RTX 5050, not installed). On top of 3.0.48.

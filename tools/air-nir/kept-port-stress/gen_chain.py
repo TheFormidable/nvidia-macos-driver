@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Round 21, part C1b of the kept-buffer port (nvk_air_to_nir.c air_k21_*): a helper past the translator's plan budget
+"""Round 21, part C1b of the kept-buffer port (air_to_nir.c air_k21_*): a helper past the translator's plan budget
 that a call's constants fold to a straight line.
 
 Writes AIR modules as LLVM text (no Apple compiler: they run on Linux too, run_chain.sh) and cases.txt, one line per

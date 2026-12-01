@@ -8,8 +8,8 @@
  * AIR is LLVM bitcode with Apple's conventions: kernel arguments described by !air.kernel metadata (a vertex or fragment
  * function's by !air.vertex or !air.fragment, with its outputs), builtins named
  * air.<function>.<type>, address spaces 0 thread, 1 device, 2 constant, 3 threadgroup. This file reads it with LLVM's C
- * API (from the LLVM library the plugin already ships, opened at run time, so NVK links no LLVM) and builds NIR with
- * nir_builder, in NVK's own copy of the compiler, for the plugin to hand to vkCreateComputePipelines (or
+ * API (from the LLVM library the plugin already ships, opened at run time, so the driver links no LLVM) and builds NIR
+ * with nir_builder, in the driver's own copy of the compiler, for the plugin to hand to vkCreateComputePipelines (or
  * vkCreateGraphicsPipelines) through VkPipelineShaderStageNirCreateInfoMESA. The interface, and the descriptor and push-constant contract the result
  * reads, are in nvmtl_air_nir_abi.h.
  *
@@ -28,11 +28,17 @@
  * Anything outside what this translates is refused with a message, never guessed: the caller keeps using the
  * SPIR-V translator for it.
  */
-#include "nvk_device.h"
-#include "nvk_physical_device.h"
-#include "nvk_shader.h"
+/*
+ * Where it lives: src/compiler/air in Mesa's tree, beside the other frontends to NIR, and built into the Vulkan
+ * runtime (src/vulkan/runtime), which a Vulkan driver links whole, so the driver's library carries the exports below
+ * with no line of its own. It reaches the driver only through Mesa's common runtime: the device's shader ops give the
+ * NIR options and the buffer address formats the driver's own SPIR-V road uses (get_nir_options, get_spirv_options),
+ * and the device gives the robustness it was created with. No driver header is included.
+ */
+#include "vk_device.h"
+#include "vk_physical_device.h"
+#include "vk_shader.h"
 
-#include "nak.h"
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_builtin_builder.h"
@@ -19765,17 +19771,20 @@ air_gl_uniform(struct air_tr *t)
 }
 
 static nir_shader *
-air_translate(struct air_tr *t, const struct nvk_physical_device *pdev, const struct vk_pipeline_robustness_state *rs)
+air_translate(struct air_tr *t, struct vk_device *dev, const struct vk_pipeline_robustness_state *rs)
 {
    LLVMValueRef args_node = NULL;
    t->function = air_find_kernel(t, &args_node);
    t->layout = L.LLVMGetModuleDataLayout(t->module);
 
-   const nir_shader_compiler_options *options = nak_nir_options(pdev->nak);
    const bool kernel = t->stage == NVMTL_AIR_NIR_STAGE_KERNEL;
+   const mesa_shader_stage stage = kernel ? MESA_SHADER_COMPUTE : t->tess ? MESA_SHADER_TESS_EVAL :
+                                   t->stage == NVMTL_AIR_NIR_STAGE_VERTEX ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT;
+   /* the driver's own answers for this stage and robustness, as its SPIR-V road gets them (vk_pipeline.c) */
+   const nir_shader_compiler_options *options = dev->shader_ops->get_nir_options(dev->physical, stage, rs);
+   const struct spirv_to_nir_options spirv = dev->shader_ops->get_spirv_options(dev->physical, stage, rs);
    t->set = t->stage == NVMTL_AIR_NIR_STAGE_FRAGMENT ? NVMTL_AIR_NIR_FRAGMENT_SET : 0;
-   t->nir = nir_shader_create(NULL, kernel ? MESA_SHADER_COMPUTE : t->tess ? MESA_SHADER_TESS_EVAL :
-                                    t->stage == NVMTL_AIR_NIR_STAGE_VERTEX ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT, options);
+   t->nir = nir_shader_create(NULL, stage, options);
    if (t->tess) {
       /* the modes the plugin sets on the translator's module (nvmtl_tess_patch_tese), as spirv_to_nir reads them;
        * 0, the translator's own: SpacingEqual, VertexOrderCcw */
@@ -19813,13 +19822,13 @@ air_translate(struct air_tr *t, const struct nvk_physical_device *pdev, const st
 
    if (t->req->flags & NVMTL_AIR_NIR_TABLE_SSBO) {
       t->table_mode = nir_var_mem_ssbo;
-      t->table_format = nvk_ssbo_addr_format(pdev, rs);
+      t->table_format = spirv.ssbo_addr_format;
    } else {
       t->table_mode = nir_var_mem_ubo;
-      t->table_format = nvk_ubo_addr_format(pdev, rs);
+      t->table_format = spirv.ubo_addr_format;
    }
    t->table_type = glsl_array_type(glsl_uint64_t_type(), NVMTL_AIR_NIR_MAX_BUFFERS, 8);
-   t->ssbo_format = nvk_ssbo_addr_format(pdev, rs);
+   t->ssbo_format = spirv.ssbo_addr_format;
    if ((t->req->flags & NVMTL_AIR_NIR_DESCRIPTORS) &&
        t->req->size >= offsetof(struct nvmtl_air_nir_request, descriptor_buffers) + sizeof t->req->descriptor_buffers) {
       t->desc_given = true;
@@ -20132,15 +20141,22 @@ nvmtl_air_nir_deserialize_v1(void *device, const void *data, size_t size)
 {
    if (!device || !data || !size)
       return NULL;
-   VK_FROM_HANDLE(nvk_device, dev, (VkDevice)device);
-   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+   VK_FROM_HANDLE(vk_device, dev, (VkDevice)device);
+   if (!dev->shader_ops || !dev->shader_ops->get_nir_options)
+      return NULL;
+   /* A driver's NIR options vary by stage and robustness only (vk_shader.h), and the stage is read from the blob:
+    * it is read with the compute stage's, then given its own stage's at the device's robustness (the blob was made by
+    * nvmtl_air_to_nir_v1 on this device). nir_deserialize only stores the pointer. */
+   struct vk_pipeline_robustness_state rs;
+   vk_pipeline_robustness_state_fill(&dev->robustness_state, &rs, NULL, NULL);
    struct blob_reader r;
    blob_reader_init(&r, data, size);
-   nir_shader *nir = nir_deserialize(NULL, nak_nir_options(pdev->nak), &r);
+   nir_shader *nir = nir_deserialize(NULL, dev->shader_ops->get_nir_options(dev->physical, MESA_SHADER_COMPUTE, &rs), &r);
    if (!nir || r.overrun || r.current != r.end) {
       ralloc_free(nir);
       return NULL;
    }
+   nir->options = dev->shader_ops->get_nir_options(dev->physical, nir->info.stage, &rs);
    return nir;
 }
 
@@ -20171,8 +20187,11 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
       snprintf(message, message_len, "bad request");
       return res->status = NVMTL_AIR_NIR_BAD_REQUEST;
    }
-   VK_FROM_HANDLE(nvk_device, dev, (VkDevice)device);
-   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+   VK_FROM_HANDLE(vk_device, dev, (VkDevice)device);
+   if (!dev->shader_ops || !dev->shader_ops->get_nir_options || !dev->shader_ops->get_spirv_options) {
+      snprintf(message, message_len, "the device gives no shader options");
+      return res->status = NVMTL_AIR_NIR_BAD_REQUEST;
+   }
    if (!air_llvm_open(req->llvm_library, message, message_len))
       return res->status = NVMTL_AIR_NIR_NO_LLVM;
 
@@ -20182,7 +20201,7 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
       VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT, NULL, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT,
       VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT };
-   vk_pipeline_robustness_state_fill(&dev->vk.robustness_state, &rs,
+   vk_pipeline_robustness_state_fill(&dev->robustness_state, &rs,
                                      (req->flags & NVMTL_AIR_NIR_UNCHECKED) ? &unchecked : NULL, NULL);
 
    /* on the heap: what changes between setjmp and longjmp must not live in this frame */
@@ -20254,7 +20273,7 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
       }
       if (!(req->flags & NVMTL_AIR_NIR_NO_PASSES))
          air_run_passes(t, ctx, fold);
-      t->out = air_translate(t, pdev, &rs);
+      t->out = air_translate(t, dev, &rs);
       t->status = NVMTL_AIR_NIR_OK;
    } else if (t->nir) {
       ralloc_free(t->nir);

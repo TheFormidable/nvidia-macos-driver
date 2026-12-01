@@ -1976,7 +1976,7 @@ mod tests {
 
 /// asin(x) as atan2(x, sqrt(max(1 - x * x, 0))) and acos(x) as atan2(sqrt(max(1 - x * x, 0)), x), a half in 32 bits:
 /// GLSL.std.450's Asin and Acos are polynomial approximations ~1e-4 off near +-1, outside the few ulp Metal's tables
-/// give them, and the AIR-to-NIR frontend (nvk_air_to_nir.c) computes them this way, through the same Atan2
+/// give them, and the AIR-to-NIR frontend (air_to_nir.c) computes them this way, through the same Atan2
 fn lower_metal_asin_acos(ctx: &mut Ctx, res: Word, rty: Word, x: Word, asin: bool) -> Vec<Instruction> {
     let fty = super::rawbyte_unary::float_equivalent(ctx, rty);
     let lanes = match type_def_of(ctx, fty) {

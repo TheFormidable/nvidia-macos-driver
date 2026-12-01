@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Round 17, part 7 of the kept-buffer port (nvk_air_to_nir.c air_k16_cfg: a loop entered from a conditional branch):
+// Round 17, part 7 of the kept-buffer port (air_to_nir.c air_k16_cfg: a loop entered from a conditional branch):
 // loops of a run-time count, so Apple's compiler guards each (the guard's arm is the loop's header, its other arm the
 // loop's exit, which forest_loop_merges splits): one in the entry, one in a helper with branches, as RenderBox's path
 // helpers walk their segments. A constant buffer read at the counters: the translator keeps no descriptor, and with part

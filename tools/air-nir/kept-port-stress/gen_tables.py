@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Round 23, piece 1 of the kept-buffer port (nvk_air_to_nir.c air_k23_*): a buffer whose block, as the translator types
+"""Round 23, piece 1 of the kept-buffer port (air_to_nir.c air_k23_*): a buffer whose block, as the translator types
 it (passes/stage_input/mod.rs, the "buffer" role), holds no runtime array, so the translator's wrapper never keeps it
 (wrapper buffer_addresses.rs kept_roots, holds_runtime_array), however data indexes it: RenderBox's Tables (a structure
 of two arrays of 4096 halves, one picked by a select, indexed with a colour's bits).

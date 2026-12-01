@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Round 22, piece 1, part c of the kept-buffer port (nvk_air_to_nir.c air_k22_*): a raw buffer's byte cursors in
+"""Round 22, piece 1, part c of the kept-buffer port (air_to_nir.c air_k22_*): a raw buffer's byte cursors in
 pointer phis and selects (RenderBox's Gradient::color stops loop, its sample_stops_binary search), the kept decision
 part 1 makes for such a buffer (air_k22_kept), a helper called in a selection's header, and switches sharing a merge
 side by side (accumulator_shape).

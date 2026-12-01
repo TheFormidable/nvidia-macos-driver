@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Round 18, part 2 of the kept-buffer port (nvk_air_to_nir.c air_dd_before_passes' parameters that alias a buffer): a
+// Round 18, part 2 of the kept-buffer port (air_to_nir.c air_dd_before_passes' parameters that alias a buffer): a
 // device buffer and an index buffer passed, as the entry's arguments themselves, to a helper with branches (not inlined
 // by Apple's compiler) that reads the first at indices it loads from the second. The emitter passes the descriptors'
 // pointers and inline_all_emitted_helpers splices the helper: the access chain of the first is indexed with data, so its

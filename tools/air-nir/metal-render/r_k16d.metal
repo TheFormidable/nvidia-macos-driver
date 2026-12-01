@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Round 16, part 4 of the kept-buffer port (nvk_air_to_nir.c air_k16_cfg: loops in loops, selections in loops, merges
+// Round 16, part 4 of the kept-buffer port (air_to_nir.c air_k16_cfg: loops in loops, selections in loops, merges
 // selections share): a constant buffer read in an inner loop at an index of both counters, the inner loop's header a
 // selection whose arms merge with a nested one's at the loop's latch, after three nested ifs that merge at one block, as
 // SceneKit's 17-block post-tessellation vertex functions are. The frontend's pre-pass asks about the buffer (phis); the

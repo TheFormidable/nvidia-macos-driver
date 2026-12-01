@@ -241,7 +241,7 @@ static NSArray<NVMTLEmbeddedPlan *> *nvmtl_embedded_plan(NVMTLFunction *fn) {
         // the SPIR-V's declared bindings, read only when there is an argument-buffer resource to route. A function made
         // without the translator (its SPIR-V not made yet) is not translated for this: its pipelines on the road read
         // every argument-buffer texture through the heap but a written one that is one field (not an array), which the
-        // frontend binds at the embedded binding as the translator does (nvk_air_to_nir.c air_handle_texture); a SPIR-V
+        // frontend binds at the embedded binding as the translator does (air_to_nir.c air_handle_texture); a SPIR-V
         // module made later for it binds the same, and leaves at their own bindings only textures it never reads.
         NSArray *embedded = nvmtl_embedded_bindings(fn);
         const BOOL road = fn->_spirvLazy;

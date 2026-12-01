@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Round 22, piece 3 of the kept-buffer port (nvk_air_to_nir.c air_pre_sure_data, air_post_sure_data,
+"""Round 22, piece 3 of the kept-buffer port (air_to_nir.c air_pre_sure_data, air_post_sure_data,
 air_pre_byte_view_load): a buffer read through byte GEPs as values of other types, as the mesh pipeline's generated
 vertex function m2v_mesh_vs reads its buffer 30.
 

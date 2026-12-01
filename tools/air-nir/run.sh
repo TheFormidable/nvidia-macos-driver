@@ -7,7 +7,7 @@
 # !air.kernel). Text IR is assembled with llvm-as; bitcode is read with LLVM 18's libLLVM.
 #
 # Needs: NVK_HOST_W, the host build of this tree's NVK (src/build/src/nouveau/vulkan/libvulkan_nouveau.so under
-# it), with nvk/air copied into its src/nouveau/vulkan and nvk/nvk-air-nir.patch applied; llvm-as (18); a C
+# it), with nvk/air copied into its src/compiler/air and nvk/mesa-air-runtime.patch applied; llvm-as (18); a C
 # compiler with the Vulkan headers and loader. Exit 2 if a pipeline failed, 1 if the run could not start.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)

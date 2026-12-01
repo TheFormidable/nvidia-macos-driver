@@ -8,7 +8,7 @@
  * of one becomes "icmp eq i32 0, 0", and specialize_function_constant_metadata rewrites each gate whose global
  * meta/globals.rs static_init_int_global_values works out in that text (each static initializer's lines read as one
  * straight line; a value it cannot work out unknown; a global stored with an unknown value unknown at the end). NVK's
- * frontend has the same reading for its reflection (nvk_air_to_nir.c air_tx_*, round 13); this is that port again,
+ * frontend has the same reading for its reflection (air_to_nir.c air_tx_*, round 13); this is that port again,
  * line for line, without Mesa's allocator and tables, so the plugin can link it.
  *
  * nvfg_run reads the text with the given constants; nvfg_gate gives a gate node's value: 1 enabled, 0 disabled, -1 no

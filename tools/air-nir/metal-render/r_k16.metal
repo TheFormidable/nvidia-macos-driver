@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Round 16, part 1 of the kept-buffer port (nvk_air_to_nir.c air_k16_part1): two buffers the translator's module keeps no
+// Round 16, part 1 of the kept-buffer port (air_to_nir.c air_k16_part1): two buffers the translator's module keeps no
 // descriptor for, decided by the road without that module. The vertex stage reads its points through a helper Apple's
 // compiler leaves a function (noinline: RenderBox's path and stroke helpers are such), at an index built of the helper's
 // parameters, [[vertex_id]] and [[instance_id]]: the frontend's pre-pass asks about it (a helper's parameter), and the

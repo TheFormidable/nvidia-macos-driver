@@ -22,7 +22,7 @@ import pathlib, re, subprocess, sys, tempfile
 root = pathlib.Path(__file__).resolve().parent.parent
 rd = lambda p: (root / p).read_text()
 src = {p: rd(p) for p in ("plugin/NVMTLAirNir.m", "plugin/nvmtl_vk.c", "plugin/NVMTLDevice.m", "plugin/NVMTLObjects.m",
-                          "plugin/NVMTLLibraryLoad.m", "nvk/air/nvk_air_to_nir.c", "plugin/NVMTLEmbedded.m")}
+                          "plugin/NVMTLLibraryLoad.m", "nvk/air/air_to_nir.c", "plugin/NVMTLEmbedded.m")}
 fails = 0
 def arm(what, ok):
     global fails
@@ -171,7 +171,7 @@ def tile_twins(s):
             0 <= a < b < c and dt.find('[ce endEncoding];') < c)
 
 def text_ir_setjmp(s):
-    fe = strip_comments(s["nvk/air/nvk_air_to_nir.c"])
+    fe = strip_comments(s["nvk/air/air_to_nir.c"])
     f = body(fe, 'nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struct nvmtl_air_nir_result *res)\n{')
     a, b = f.find('if (setjmp(t->fail) == 0) {'), f.find('L.LLVMContextDispose(ctx);')
     region = f[a:b]
@@ -239,7 +239,7 @@ def fetch_road(s):
             and 'sl2[3] = g_fetchLayout; nsl = 4;' in nirp and 'if (cin && nvmtl_vk_fetch_texture_active() && nvmtl_vk_air_nir_version() < 13)' in nirp)
 
 def heap_arrays(s):
-    an, fe = strip_comments(s["plugin/NVMTLAirNir.m"]), strip_comments(s["nvk/air/nvk_air_to_nir.c"])
+    an, fe = strip_comments(s["plugin/NVMTLAirNir.m"]), strip_comments(s["nvk/air/air_to_nir.c"])
     fl = body(an, 'static uint32_t nvmtl_air_nir_flags(uint32_t extra, BOOL render)')
     return ('(g_air_nir_v6 && nvmtl_vk_bindless_heap() ? NVMTL_AIR_NIR_HEAP : 0)' in fl
             and 'tex->texture_non_uniform = x->heap_slot != NULL;' in fe
@@ -264,7 +264,7 @@ def render_link(s):
             and 'nvmtl_varying_remap(vf, ff, remap, have, &unmatched)' in lk)
 
 def fragment_set(s):
-    fe = strip_comments(s["nvk/air/nvk_air_to_nir.c"])
+    fe = strip_comments(s["nvk/air/air_to_nir.c"])
     return ('t->set = t->stage == NVMTL_AIR_NIR_STAGE_FRAGMENT ? NVMTL_AIR_NIR_FRAGMENT_SET : 0;' in fe and
             fe.count('.desc_set = t->set') == 3 and fe.count('descriptor_set = t->set') >= 2 and
             not re.search(r'desc(riptor)?_set = 0', fe))
@@ -341,7 +341,7 @@ def gpu_fault_hooks(s):
             'nvmtl_air_nir_render_bound(' in ob)
 
 def nan_to_zero(s):
-    nk = strip_comments(s["nvk/air/nvk_air_to_nir.c"])
+    nk = strip_comments(s["nvk/air/air_to_nir.c"])
     cv = body(nk, 'air_convert(struct air_tr *t,')
     f2 = body(nk, 'air_f2int(nir_builder *b,')
     return ('air_f2int(b, x, bits' in cv and 'case OP_FPTOSI: return air_f2int(' in nk and 'air_fisnan(b, x)' in f2 and
@@ -357,7 +357,7 @@ def ws_marker(s):
 
 # --- round 15: the translator's ignored globals, its static-initializer order, a handle stored into a local ----------
 def ignored_globals(s):
-    c = strip_comments(s["nvk/air/nvk_air_to_nir.c"])
+    c = strip_comments(s["nvk/air/air_to_nir.c"])
     ig = body(c, 'static bool\nair_translator_ignored_global(const char *line, size_t len)\n{')
     dd = body(c, 'static int\nair_dedupe_globals(const char *text, size_t size, char **out, size_t *out_n, char *why, size_t why_n)\n{')
     sp = body(c, 'air_fc_specialize(struct air_tr *t, LLVMContextRef ctx)\n{')
@@ -366,7 +366,7 @@ def ignored_globals(s):
             and 'strcmp(section, "air.static_init")' in sp)
 
 def local_handle_store(s):
-    c = strip_comments(s["nvk/air/nvk_air_to_nir.c"])
+    c = strip_comments(s["nvk/air/air_to_nir.c"])
     st = c[c.find('   case OP_STORE: {\n      struct air_val *p = air_get(t, L.LLVMGetOperand(inst, 1));'):]
     st = st[:st.find('   case OP_EXTRACTELEMENT:')]
     return ('p->kind == AIR_SCRATCH && air_local_field_static(L.LLVMGetOperand(inst, 1))' in st
@@ -377,7 +377,7 @@ CHECKS = [
     ("a GPU fault turns the road off in the process: the channel-rebuild and device-loss paths tell it, binds and dispatches switch to the SPIR-V twins", gpu_fault_hooks,
      ("plugin/nvmtl_vk.c", '    nvmtl_air_nir_gpu_fault("a channel rebuild dropped a command buffer");\n', '')),
     ("every float-to-integer conversion of the frontend turns a NaN into 0, as Metal and the translator do", nan_to_zero,
-     ("nvk/air/nvk_air_to_nir.c", '      return air_f2int(b, x, bits, kto == \'s\');', "      return kto == 's' ? nir_f2iN(b, x, bits) : nir_f2uN(b, x, bits);")),
+     ("nvk/air/air_to_nir.c", '      return air_f2int(b, x, bits, kto == \'s\');', "      return kto == 's' ? nir_f2iN(b, x, bits) : nir_f2uN(b, x, bits);")),
     ("WindowServer's crash marker is set before its first pipeline on the road and turns a later start off", ws_marker,
      ("plugin/NVMTLAirNir.m", '    nvmtl_air_nir_ws_arm();\n    NVMTLComputePipelineState *ps = [NVMTLComputePipelineState new];', '    NVMTLComputePipelineState *ps = [NVMTLComputePipelineState new];')),
     ("NVMTL_AIR_NIR is read once, in one place, through nvmtl_air_nir_switch", switch_once,
@@ -404,7 +404,7 @@ CHECKS = [
     ("a dispatch of a size the road does not run takes the kernel's SPIR-V twin (three dispatch paths)", size_twin,
      ("plugin/NVMTLObjects.m", '    selected = nvmtl_air_nir_for_size(selected, l);\n    if (nvmtl_vk_tg_reject(l, NULL,', '    if (nvmtl_vk_tg_reject(l, NULL,')),
     ("the frontend's text-IR parse changes nothing between setjmp and longjmp", text_ir_setjmp,
-     ("nvk/air/nvk_air_to_nir.c", '      if (buf && text) {', '      if (buf && text) {\n         buf = NULL;')),
+     ("nvk/air/air_to_nir.c", '      if (buf && text) {', '      if (buf && text) {\n         buf = NULL;')),
     ("newRenderPipelineState asks the road first, after the multiview variants, and goes on to the SPIR-V road unchanged", render_fallback,
      ("plugin/NVMTLDevice.m", '          return ps;\n      }\n', '      }\n')),
     ("every pipeline whose stages the SPIR-V road rewrites stays on it (A8, multiview, tessellation, GL, fetch, stencil, ...)",
@@ -417,7 +417,7 @@ CHECKS = [
      ("plugin/nvmtl_vk.c", 'out->fetch_mask = nvmtl_fbfetch_on() ? cin : 0;', 'out->fetch_mask = 0;')),
     ("an array element chosen at run time is read through the heap only when the plugin says it has one, non-uniform and "
      "clamped to the array", heap_arrays,
-     ("nvk/air/nvk_air_to_nir.c", 'tex->texture_non_uniform = x->heap_slot != NULL;', '')),
+     ("nvk/air/air_to_nir.c", 'tex->texture_non_uniform = x->heap_slot != NULL;', '')),
     ("render stages are translated with the device's robustness, ALIGN4, their varyings, and keyed by them", render_requests,
      ("plugin/NVMTLAirNir.m", '(g_compute_unchecked && !render ? NVMTL_AIR_NIR_UNCHECKED : 0)', '(g_compute_unchecked ? NVMTL_AIR_NIR_UNCHECKED : 0)')),
     ("both roads link varyings by the one remap (nvmtl_varying_remap)", render_link,
@@ -435,7 +435,7 @@ CHECKS = [
      ("plugin/NVMTLAirNir.m", 'if (samplePayload && samplePayload != [NSNull null] && !g_air_nir_v13)',
       'if (samplePayload && samplePayload != [NSNull null])')),
     ("the frontend puts a fragment stage's resources in set 1, a vertex stage's and a kernel's in set 0", fragment_set,
-     ("nvk/air/nvk_air_to_nir.c", '   x->var->data.descriptor_set = t->set;', '   x->var->data.descriptor_set = 0;')),
+     ("nvk/air/air_to_nir.c", '   x->var->data.descriptor_set = t->set;', '   x->var->data.descriptor_set = 0;')),
     ("newFunctionWithName: (and with constants) asks the frontend before the translator", lazy_first,
      ("plugin/NVMTLObjects.m", '        if (nvmtl_air_nir_lazy(lf)) return lf;\n', '')),
     ("the translator is left out only with the road on, no app profile, no check run (a development switch)", lazy_off,
@@ -452,9 +452,9 @@ CHECKS = [
      ("plugin/NVMTLAirNir.m", '    if (at) req.flags |= NVMTL_AIR_NIR_SAMPLER_STATES;', '')),
     ("the frontend leaves out the four globals the translator never reads and runs the static initializers in define "
      "order, never by @llvm.global_ctors (round 15)", ignored_globals,
-     ("nvk/air/nvk_air_to_nir.c", '      if (air_translator_ignored_global(line, len)) {', '      if (0) {')),
+     ("nvk/air/air_to_nir.c", '      if (air_translator_ignored_global(line, len)) {', '      if (0) {')),
     ("a texture or sampler handle stored into a local object's field is the translator's 64-bit null (round 15)",
-     local_handle_store, ("nvk/air/nvk_air_to_nir.c", 'air_store_mem(t, p, nir_imm_int64(&t->b, 0)', 'air_store(t, p, L.LLVMGetOperand(inst, 0)')),
+     local_handle_store, ("nvk/air/air_to_nir.c", 'air_store_mem(t, p, nir_imm_int64(&t->b, 0)', 'air_store(t, p, L.LLVMGetOperand(inst, 0)')),
 ]
 for what, check, (path, old, new) in CHECKS:
     arm(what, check(src))

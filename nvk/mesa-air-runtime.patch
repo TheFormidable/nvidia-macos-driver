@@ -1,0 +1,30 @@
+NullMoth: builds Metal AIR to NIR (nvk/air, copied to src/compiler/air by build/build_nvk.sh) into the Vulkan runtime,
+outside src/nouveau, as Mesa's AGENTS.md asks of AI agents. Last in the 3.0 chain.
+
+Generated-by: LLM
+
+--- a/src/compiler/meson.build
++++ b/src/compiler/meson.build
+@@ -65,6 +65,9 @@
+ 
+ subdir('spirv')
+ 
++# NullMoth: Metal AIR to NIR, compiled into the Vulkan runtime (src/vulkan/runtime/meson.build)
++subdir('air')
++
+ if with_clc
+   subdir('clc')
+ endif
+--- a/src/vulkan/runtime/meson.build
++++ b/src/vulkan/runtime/meson.build
+@@ -264,6 +264,10 @@
+   'vk_texcompress_etc2.c',
+ )
+ 
++# NullMoth: the AIR-to-NIR frontend (src/compiler/air); it reaches a driver only through this runtime's device and
++# shader ops, and its exports keep default visibility
++vulkan_runtime_files += files_air_to_nir
++
+ vulkan_runtime_deps = [
+   vulkan_lite_runtime_deps,
+   idep_nir,

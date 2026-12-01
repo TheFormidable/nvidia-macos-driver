@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Round 17, part 5 of the kept-buffer port (nvk_air_to_nir.c air_k16_graph, air_k16_part1's constant buffers): SceneKit's
+// Round 17, part 5 of the kept-buffer port (air_to_nir.c air_k16_graph, air_k16_part1's constant buffers): SceneKit's
 // 37-block post-tessellation shape. A switch whose default is its own block (kept, an OpSwitch) chooses a stride; a switch
 // without a default (its default is its merge: every switch is lowered, this one to a ladder of branches) reads a
 // constant buffer in a self loop in one case, in a self loop that exits into another self loop in another; then, inside

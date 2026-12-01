@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Round 18, part 2 of the kept-buffer port (nvk_air_to_nir.c air_k16_part1's calls): a device buffer passed, as the
+// Round 18, part 2 of the kept-buffer port (air_to_nir.c air_k16_part1's calls): a device buffer passed, as the
 // entry's argument itself, to a helper with branches and a loop (not inlined by Apple's compiler), as RenderBox's
 // stroke and path stages pass theirs. The emitter passes it as the descriptor's pointer (a parameter is never one of its
 // unmodeled pointers, so no byte cursor is refused and no call spliced), the helper's access chains are the buffer's,

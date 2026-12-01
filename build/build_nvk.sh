@@ -57,8 +57,10 @@
 #        already in 26.3, culls hidden fragments; off with NVK_ZCULL=0, in WindowServer and with NVRM_610_ZCULL=0),
 #        then nvk-u2f-exact (3.0.45: the 8- and 16-bit u2f32 that nvk-macos's NAK pass builds as fadd(0x4B000000 | x, -2^23)
 #        is built exact, so fast math no longer folds a constant added to it into -2^23 and loses its fraction),
-#        and last nvk-air-nir (after 3.0.20: builds nvk/air/nvk_air_to_nir.c, copied in after the chain, below: Metal AIR to
-#        NIR for compute kernels without SPIR-V, an export the plugin calls; NVK itself never runs it; docs/AIR-TO-NIR.md).
+#        then nvk-air-nir (after 3.0.20: the NVMTL engine's driconf entry, nvk_ssbo_align_4b, for the AIR-to-NIR road),
+#        and last mesa-air-runtime (after 3.0.49: builds Metal AIR to NIR, nvk/air copied to src/compiler/air after the
+#        chain, below, into the Vulkan runtime that NVK links whole, so libvulkan_nouveau carries the exports the plugin
+#        calls; nothing under src/nouveau names it, and NVK itself never runs it; docs/AIR-TO-NIR.md).
 #   2.9  nvk-macos, nvk-fixes-after-def16, nvk-620-kernel, nvk-recycle, nvk-slab, nvk-slabdef, nvk-hubfix,
 #        nvk-perf-boost-burst, nvk-rated-tdp, nvk-gps-maxpower, nvk-metal-wsi (VK_EXT_metal_surface: windows), nvk-card-select (NVK_ACCEL_ID),
 #        hwrt/ttu-nak + hwrt/ttu-rq (ray queries on the RT cores, compiled in, off unless NVK_HWRT_QUERY=1; docs/HWRT.md),
@@ -110,7 +112,7 @@ FLOOR=${NVK_FLOOR:-15.0}
 
 case $REL in
   3.0) FIXES=$NVK/nvk-fixes-after-def16.patch
-       CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-metal-wsi nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-mesa-26.3.0 nvk-nak-fixes-main nvk-nak-sched-main nvk-evwait nvk-fence nvk-channel-recover nvk-stream-uncached nvk-boost-policy nvk-mesa-main-2 nvk-nvrm-fixes nvk-local-map-vram nvk-gpu-caps nvk-desc-alloc nvk-surface-keep nvk-nak-switch-key nvk-tex-uhandle-safe nvk-nak-stats nvk-zcull nvk-nak-late-split hwrt/ttu-rq-split nvk-u2f-exact nvk-air-nir" ;;
+       CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-metal-wsi nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-mesa-26.3.0 nvk-nak-fixes-main nvk-nak-sched-main nvk-evwait nvk-fence nvk-channel-recover nvk-stream-uncached nvk-boost-policy nvk-mesa-main-2 nvk-nvrm-fixes nvk-local-map-vram nvk-gpu-caps nvk-desc-alloc nvk-surface-keep nvk-nak-switch-key nvk-tex-uhandle-safe nvk-nak-stats nvk-zcull nvk-nak-late-split hwrt/ttu-rq-split nvk-u2f-exact nvk-air-nir mesa-air-runtime" ;;
   2.9) FIXES=$NVK/nvk-fixes-after-def16.patch
        BASE=90a959eb   # the 2.9 package was built on this Mesa (mesa-26.3.0-rc3), whatever nvk/MESA_BASE names later
        CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-metal-wsi nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow" ;;
@@ -230,8 +232,10 @@ cp "$NVK/hwrt/nvk_hwrt.h" "$NVK/hwrt/nvk_hwrt_layout.h" "$NVK/curves/nvk_curve.h
 cp "$NVK/hwrt/encode_wide.comp" "$NVK/hwrt/encode_wide_body.h" "$S/src/nouveau/vulkan/bvh/"
 cp "$NVK/curves/curve_math.h" "$S/src/nouveau/vulkan/nvk_curve_math.h"
 sed 's/#include "curve_math.h"/#include "nvk_curve_math.h"/' "$NVK/curves/curve_nir.h" > "$S/src/nouveau/vulkan/nvk_curve_nir.h"
-# the AIR-to-NIR frontend that nvk-air-nir adds to the build; the plugin includes the same ABI header from nvk/air
-case " $CHAIN " in *" nvk-air-nir "*) cp "$NVK/air/nvk_air_to_nir.c" "$NVK/air/nvmtl_air_nir_abi.h" "$S/src/nouveau/vulkan/" ;; esac
+# the AIR-to-NIR frontend that mesa-air-runtime adds to the build, a frontend to NIR beside spirv (outside src/nouveau:
+# Mesa's AGENTS.md asks AI agents not to change that directory); the plugin includes the same ABI header from nvk/air
+case " $CHAIN " in *" mesa-air-runtime "*) mkdir -p "$S/src/compiler/air"
+  cp "$NVK/air/air_to_nir.c" "$NVK/air/nvmtl_air_nir_abi.h" "$NVK/air/meson.build" "$S/src/compiler/air/" ;; esac
 # the nvrm directory comes from nvk-macos.patch
 ln -s "$OUT/ogkm" "$S/src/nouveau/vulkan/nvkmd/nvrm/open-gpu-kernel-modules"
 python3 "$NVK/dlss/patch_dlss_cache.py" "$S"

@@ -17,7 +17,7 @@ NVK          Vulkan driver from Mesa, MIT (licenses/Mesa-license.rst). NullMoth'
              nvrm_fence_abi.h, nvrm_chan_note_abi.h, nvrm_boost_policy_abi.h and nvrm_gpu_capabilities_abi.h are
              copies of NullMoth's own headers for the interface between NVK and the NVRM kernel extension
              (nvrm_evwait.h also holds the event-wait policy), under PolyForm Noncommercial 1.0.0 (LICENSE) like the
-             kernel side they come from; src/nouveau/vulkan/nvk_air_to_nir.c and nvmtl_air_nir_abi.h (copied from
+             kernel side they come from; src/compiler/air/air_to_nir.c and nvmtl_air_nir_abi.h (copied from
              nvk/air) are NullMoth's own AIR-to-NIR frontend, under the same licence. Its design follows Stela, an
              AIR-to-NIR compiler under GPL-2.0-or-later; no code of Stela is used. Nothing of Mesa is relicensed.
              NAK's Rust crates (paste, proc-macro2, quote, rustc-hash, syn, unicode-ident; MIT and/or Apache-2.0): licenses/nvk-rust-crates.txt.

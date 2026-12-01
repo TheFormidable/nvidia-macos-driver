@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Round 17, part 8 of the kept-buffer port (nvk_air_to_nir.c air_k16_privatize): `if (a && b) X else Y`, Y shared by the
+// Round 17, part 8 of the kept-buffer port (air_to_nir.c air_k16_privatize): `if (a && b) X else Y`, Y shared by the
 // two tests (the inner test's arm is a block it does not dominate). structured_plan privatizes the deep shared
 // continuation first (privatize_deep_shared_continuations: Y cloned for the inner test, its merge's phi taking the
 // clone's value), then plans it with every phi an OpPhi: the translator's wrapper keeps no descriptor of the constant

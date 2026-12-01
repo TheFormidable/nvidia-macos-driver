@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Round 18, part 1 of the kept-buffer port (nvk_air_to_nir.c air_k18_build): a module with function constants and
+// Round 18, part 1 of the kept-buffer port (air_to_nir.c air_k18_build): a module with function constants and
 // branches. Before it plans the CFG the translator folds what the constants decide (static_init_foldable_global_values,
 // fold_static_initializer_constants, prune_constant_cfg_edges): the load of rk18_pick's global becomes its literal (the
 // index of w is no load: not data), the branch on rk18_twice goes to one arm (the other arm's blocks dropped), and the

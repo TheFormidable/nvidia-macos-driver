@@ -2,7 +2,7 @@
  * NullMoth NVIDIA driver for macOS
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
- * The interface between the Metal plugin and NVK's AIR-to-NIR frontend (nvk_air_to_nir.c).
+ * The interface between the Metal plugin and NVK's AIR-to-NIR frontend (air_to_nir.c).
  *
  * The plugin hands NVK a function's AIR (the LLVM bitcode of a Metal function) and gets back a NIR shader built in
  * NVK's own copy of the compiler. It then creates the compute pipeline with that shader in

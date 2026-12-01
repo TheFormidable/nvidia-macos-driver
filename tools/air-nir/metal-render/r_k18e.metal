@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Round 18 (nvk_air_to_nir.c air_k18_sfold): CoreAnimation's configuration structure. A constant structure the static
+// Round 18 (air_to_nir.c air_k18_sfold): CoreAnimation's configuration structure. A constant structure the static
 // initializer fills from function constants, read through `select (dyn == 0), @config, %config_buffer` as
 // FragmentShaderConfig is: the translator runs the static initializer and folds the loads of the fields it stored
 // (meta/globals.rs fold_static_init_struct_fields), so the index of w is a literal and the branch on the mode one arm;

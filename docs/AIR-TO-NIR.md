@@ -13,13 +13,26 @@ function the frontend translates: its SPIR-V is made only when something needs i
 translator"). NVMTL_AIR_NIR=0 turns all of it off, and so does the boot argument `nvairnir=0`; WindowServer takes
 the road since 3.0.24. "Phases", at the end, says where each phase stands now.
 
+**Where the frontend lives (after 3.0.49).** Mesa's `AGENTS.md` asks AI agents not to change `src/nouveau` (and a
+few other drivers' directories). The frontend was written by agents and used to be copied into `src/nouveau/vulkan`;
+it now sits beside the other frontends to NIR, in `src/compiler/air`, and is compiled into the Vulkan runtime
+(`src/vulkan/runtime`), which `libvulkan_nouveau` links whole, so its exports are there with no line under
+`src/nouveau`. It reaches the driver only through Mesa's common runtime: `vk_device` for the handle and its
+robustness, and the device's shader ops for the NIR options (`get_nir_options`) and the UBO and SSBO address
+formats (`get_spirv_options`), the same answers NVK gives its own SPIR-V road. Its output enters NVK as before,
+through `VkPipelineShaderStageNirCreateInfoMESA`, and only NVK's existing lowering consumes it: the frontend emits no
+NVIDIA- or NAK-specific intrinsic. On Linux the moved build gives the same NAK output as before for every fixture
+(`tools/air-nir/run.sh`: 41 translated, 21 refused, the same instruction and cycle counts). What still needs a change
+in NVK or NAK (raster order groups' ordering ticket, for one) is outside this move.
+
 ## Pieces
 
 | file | what |
 |---|---|
-| `nvk/air/nvk_air_to_nir.c` | the frontend, compiled into NVK (`libvulkan_nouveau.dylib`) |
+| `nvk/air/air_to_nir.c` | the frontend; in Mesa's tree it is `src/compiler/air`, built into the Vulkan runtime that NVK links whole, so it ends in `libvulkan_nouveau.dylib` |
 | `nvk/air/nvmtl_air_nir_abi.h` | the interface between the plugin and NVK: request, result, layout contract |
-| `nvk/nvk-air-nir.patch` | adds both to NVK's build; last in the 3.0 chain of `build/build_nvk.sh`, which copies the files in |
+| `nvk/air/meson.build`, `nvk/mesa-air-runtime.patch` | add the frontend to the build outside `src/nouveau` (`src/compiler/meson.build`, `src/vulkan/runtime/meson.build`); last in the 3.0 chain of `build/build_nvk.sh`, which copies `nvk/air` to `src/compiler/air` |
+| `nvk/nvk-air-nir.patch` | the NVMTL engine's driconf entry (`nvk_ssbo_align_4b`) |
 | `tools/air-nir/` | `run.sh`, `airtest.c` and two fixtures: the Linux test |
 | `tools/air-nir/metal/`, `airrun.c`, `run-mac.sh` | the test on the card (macOS): Metal kernels, run and checked against the CPU |
 | `tools/air-nir/airsweep.c`, `sweep.py` | every compute kernel of the plugin's AIR cache through the frontend and NAK, no dispatch |
@@ -702,7 +715,7 @@ road) and `r_rleblit_nan` (the blit with a NaN offset: on the 3.0.23 NVK one Xid
 harness, as in Terminal) reproduce it; both pass on both roads now.
 
 **The translator's Metal rewrites, and the frontend's match of each** (the coordinator's audit; translator file, then
-the frontend's place in `nvk/air/nvk_air_to_nir.c`):
+the frontend's place in `nvk/air/air_to_nir.c`):
 
 | rewrite in the translator | the frontend before | now | test |
 |---|---|---|---|
@@ -781,7 +794,7 @@ input-attachment layout) in the pipeline layout, binds the open pass's colour vi
 before each draw (`fetch_mask`), and draws a small triangle list one triangle at a time so later triangles read earlier
 ones (`nvmtl_fetch_split`); with fetch off (WindowServer) set 3 holds the zeroed dummy image (`fetch_zero`); with fetch
 emulated by copies (`NVMTL_FETCH_COPY=1`, WindowServer's `nvfetchcopy=1`) the module is rewritten to texel fetches of
-copies (`nvmtl_fetch_copy.h`). Now: the frontend makes the same read, as NIR (`nvk/air/nvk_air_to_nir.c`, the
+copies (`nvmtl_fetch_copy.h`). Now: the frontend makes the same read, as NIR (`nvk/air/air_to_nir.c`, the
 `air.render_target` branch of `air_bind_stage_input`): an image variable `glsl_image_type(SUBPASS, ...)` at set 3,
 binding 192 + n, `data.index` n, and one `image_deref_input_attachment_load` at the entry with base n, range 1, offset
 (0, 0), what `spirv_to_nir` and `vk_nir_lower_input_attachment_loads` make of that `OpImageRead`, so NVK lowers it as it
@@ -3056,7 +3069,7 @@ docs/notes/plan2-progress.md has the measurements.
 The sections above are the record, round by round, and each keeps the numbers of its day. This is where the phases
 stand now (2026-12-01, the end of round 23).
 
-1. **The frontend and its tests** (rounds 1 and 2): done. `nvk/air/nvk_air_to_nir.c` reads compute kernels, vertex,
+1. **The frontend and its tests** (rounds 1 and 2): done. `nvk/air/air_to_nir.c` reads compute kernels, vertex,
    fragment and tile functions, with their function constants, and gives their reflection; mesh and object stages
    reach it lowered by the plugin (round 20).
 2. **The plugin asks the road first for every compute pipeline** (round 3): done.

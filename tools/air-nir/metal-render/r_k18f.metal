@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Round 18 (nvk_air_to_nir.c air_k18_uop): air.is_function_constant_defined of a constant the request does not give,
+// Round 18 (air_to_nir.c air_k18_uop): air.is_function_constant_defined of a constant the request does not give,
 // beside one it gives. The translator's specialization leaves that call a call (a value: its branch stays conditional
 // when it plans) and makes a given one's `icmp eq i32 0, 0`, which the fold substitutes; the frontend's own
 // specialization has replaced both with their value. The view reads each use as the translator's text has it: its

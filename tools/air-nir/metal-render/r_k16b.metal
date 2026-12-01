@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Round 16, part 2 of the kept-buffer port (nvk_air_to_nir.c air_k16_cfg): two buffers the translator's module keeps no
+// Round 16, part 2 of the kept-buffer port (air_to_nir.c air_k16_cfg): two buffers the translator's module keeps no
 // descriptor for, in a fragment with a self loop and a selection, decided by the road without that module. The constant
 // block is read at an index of the loop's counter (a phi: the frontend's pre-pass asks about it; the translator's
 // structured plan keeps it an OpPhi, which its wrapper follows to 0 and an add), and a device byte buffer inside an if at

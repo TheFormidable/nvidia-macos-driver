@@ -2,7 +2,7 @@
  * NullMoth NVIDIA driver for macOS
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
- * airtest FILE.bc...: each AIR bitcode file through NVK's AIR-to-NIR export (nvk/air/nvk_air_to_nir.c), then
+ * airtest FILE.bc...: each AIR bitcode file through NVK's AIR-to-NIR export (nvk/air/air_to_nir.c), then
  * vkCreateComputePipelines with the NIR and the layout the plugin uses for translated kernels (set 0 binding 640 the
  * buffer-address table, 48 bytes of push constants), as NAK compiles it. Prints the export's message and NAK's
  * instruction count per file, and "ok N, refused N, failed N"; exit 2 if any file failed (a pipeline NVK would not

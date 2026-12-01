@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Round 16, part 3 of the kept-buffer port (nvk_air_to_nir.c air_k16_cfg's do-while loops): a constant buffer read in
+// Round 16, part 3 of the kept-buffer port (air_to_nir.c air_k16_cfg's do-while loops): a constant buffer read in
 // two nested loops, kept loops (unroll disabled), at an index of both counters. Apple's compiler makes the outer loop a
 // do-while of three blocks (its header, the inner loop, its latch) and the inner one a self loop whose exit is that latch,
 // as SceneKit's post-tessellation vertex functions are. The frontend's pre-pass asks about the buffer (phis); the

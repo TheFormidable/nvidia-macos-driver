@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #
 # k23_block_check.py GRAMMAR.json LOG (round 23, piece 1): the block types the kept-buffer port decided a buffer by
-# (nvk_air_to_nir.c air_k23_no_rta, its "air-nir: k23 buffer B block T: no runtime array" lines under
+# (air_to_nir.c air_k23_no_rta, its "air-nir: k23 buffer B block T: no runtime array" lines under
 # NVMTL_AIR_NIR_DEBUG=1), against the translator's own module for the same record: LOG is airsweep's output (stdout
 # and stderr together) run with AIRSWEEP_SPV_DIR, so each record's BEGIN line is followed by the port's lines and the
 # SPV line of the translator's module. For each decided buffer, the StorageBuffer variables at set 0, binding B of

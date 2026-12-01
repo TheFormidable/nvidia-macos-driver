@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * airrun NVK.dylib LLVM.dylib AIRDIR [TEST...]: runs Metal kernels through NVK's AIR-to-NIR export
- * (nvk/air/nvk_air_to_nir.c) on the card and checks what they compute (macOS only).
+ * (nvk/air/air_to_nir.c) on the card and checks what they compute (macOS only).
  *
  * For each test below it reads AIRDIR/<test>.air (xcrun -sdk macosx metal -c of tools/air-nir/metal/<test>.metal,
  * tools/air-nir/run-mac.sh), translates it with nvmtl_air_to_nir_v1, creates the compute pipeline with the plugin's

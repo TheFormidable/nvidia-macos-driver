@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Round 17, part 6 of the kept-buffer port (nvk_air_to_nir.c air_k16_part1's helpers with branches): a helper with
+// Round 17, part 6 of the kept-buffer port (air_to_nir.c air_k16_part1's helpers with branches): a helper with
 // branches and a loop (not inlined by Apple's compiler), called from a block ending in a branch, as RenderBox's blend
 // helpers are; the entry reads a constant buffer at a self loop's counter. The translator plans the helper as it plans
 // the entry, splices it at the call (inline_multiblock), its phis OpPhi: its wrapper keeps no descriptor, and with part 6
