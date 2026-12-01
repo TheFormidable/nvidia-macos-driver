@@ -466,6 +466,7 @@ struct air_tr {
    uint32_t pre_part3;          /* ... and part 3 (a do-while loop of more than one block in it) */
    uint32_t pre_part4;          /* ... and part 4 (loops in loops, selections in loops, shared merges) */
    const char *k16_why;         /* ... or why the port did not decide them */
+   struct set *k23_null;        /* round 23, piece 3: the image calls on a disabled texture (a zero result, no data) */
    const char *k18_why;         /* round 18: why air_k18_build gave no view */
    const char *k18_arg;         /* ... the first argument the port does not cover */
    struct util_dynarray *k18_defs; /* ... the uses of the air.is_function_constant_defined calls (struct air_k18_def) */
@@ -2844,6 +2845,7 @@ static bool air_k18_incoming(const struct air_tr *t, LLVMBasicBlockRef from, LLV
 static unsigned air_k18_succs(const struct air_tr *t, LLVMValueRef term, LLVMBasicBlockRef *out, unsigned max);
 static bool air_k18_on_literal(const struct air_tr *t, LLVMValueRef term);
 static LLVMValueRef air_k18_value(const struct air_tr *t, LLVMValueRef v, bool *literal);
+static int air_k23_k18_int(const struct air_tr *t, LLVMValueRef v, uint64_t *out, LLVMValueRef *local);
 static bool air_k18_one_block(const struct air_tr *t, LLVMValueRef fn);
 static int air_k18_gate(struct air_tr *t, LLVMValueRef node);
 static const struct air_k18_def *air_k18_defuse(const struct air_tr *t, LLVMValueRef user, unsigned op);
@@ -3105,9 +3107,12 @@ struct air_k16 {
    struct hash_table *param_of; /* a helper's parameter -> (its index + 1) */
    struct hash_table *param_fn; /* a helper's parameter -> its function */
    struct set *raw;             /* round 22, part 1c: the raw cursors' phis and selects ported (air_k22_cursor) */
+   bool bottom;                 /* round 23, piece 4: air_k22_sure asked for forward_eval's Bottom alone (stage inputs too) */
+   struct set *dead23;          /* round 23, piece 4: the blocks prune_constant_cfg surely drops (air_k23_dead) */
 };
 
 static unsigned air_k16_carry(const struct air_tr *t, LLVMValueRef phi);
+static bool air_k23_dead(struct air_k16 *k, LLVMBasicBlockRef b);
 static bool air_k16_boundary(const struct air_tr *t, LLVMValueRef phi);
 
 /* the AIR math calls part 1 ports: one OpExtInst or one conversion (the narrow and bfloat float formats excepted) */
@@ -3238,6 +3243,7 @@ air_k16_index(struct air_k16 *k, LLVMValueRef v, struct set *seen, unsigned *ids
          return false;   /* part 8: its value is a cloned region's too, the clones' ids not counted */
       for (unsigned i = 0; i < L.LLVMCountIncoming(v); i++)
          if (air_k18_incoming(k->p->t, L.LLVMGetIncomingBlock(v, i), L.LLVMGetInstructionParent(v)) &&
+             !air_k23_dead(k, L.LLVMGetIncomingBlock(v, i)) &&
              !air_k16_index(k, L.LLVMGetIncomingValue(v, i), seen, ids, depth + 1))
             return false;   /* round 18: an incoming of an edge the folding dropped is gone (rebuild_phi_incomings) */
       return true;
@@ -4974,6 +4980,67 @@ air_k22_identity_cast(LLVMValueRef i)
           air_k22_ptr_as(L.LLVMGetOperand(i, 0), &b) && a == b;
 }
 
+/* a type holding a pointer (raw_buffer.rs type_contains_pointer) */
+static bool
+air_k23_holds_pointer(LLVMTypeRef ty, unsigned depth)
+{
+   if (depth > 16)
+      return true;
+   switch (L.LLVMGetTypeKind(ty)) {
+   case TY_POINTER:
+      return true;
+   case TY_VECTOR: case TY_ARRAY:
+      return air_k23_holds_pointer(L.LLVMGetElementType(ty), depth + 1);
+   case TY_STRUCT:
+      for (unsigned i = 0; i < L.LLVMCountStructElementTypes(ty); i++)
+         if (air_k23_holds_pointer(L.LLVMStructGetTypeAtIndex(ty, i), depth + 1))
+            return true;
+      return false;
+   default:
+      return false;
+   }
+}
+
+/* struct { T[0] } (raw_buffer.rs is_zero_wrapper_type) */
+static bool
+air_k23_zero_wrapper(LLVMTypeRef ty)
+{
+   return L.LLVMGetTypeKind(ty) == TY_STRUCT && L.LLVMCountStructElementTypes(ty) == 1 &&
+          L.LLVMGetTypeKind(L.LLVMStructGetTypeAtIndex(ty, 0)) == TY_ARRAY &&
+          L.LLVMGetArrayLength2(L.LLVMStructGetTypeAtIndex(ty, 0)) == 0;
+}
+
+/* Round 23, piece 4: a raw buffer with a layout. stage_input/mod.rs types an entry buffer whose pointee is the raw
+ * block (is_raw_uint_buffer_block) and that has air.struct_type_info (meta's buffer layout) and access chains as the
+ * raw block (BufWrap::Collapsed of it, flat_scalar_element / all_device_buffers_raw / flat_raw_buffer_params), else
+ * as the layout's own structure where one of its access chains walks that structure's path (has_struct_chain:
+ * buffer_access_chains_match_struct_path, buffer_has_struct_path_access_chain), else as the raw block (Direct). The raw
+ * form's access chains are [0, word] of a uint (memory/word_access.rs): they walk the layout's path only where its
+ * first member is an array or a vector of 32-bit unsigned integers. So where the first member of air.struct_type_info is
+ * a scalar (no array count) or a structure, the block is the raw block, a runtime array, as without a layout (RenderBox's
+ * Path::CubicSegment: int count, float recip_n, packed_float2 p1, p2, p3). */
+static bool
+air_k23_layout_raw_block(struct air_tr *t, LLVMValueRef node)
+{
+   LLVMValueRef *ops;
+   if (!node || !L.LLVMIsAMDNode(node))
+      return false;
+   const unsigned n = air_md_operands(node, &ops, t->mem);
+   const char *first = n ? air_md_string(ops[0]) : NULL;
+   if (first && !strcmp(first, "air.struct_type_info"))
+      return true;   /* a nested structure: an index of data into it walks no path */
+   uint64_t count;
+   const char *name = n >= 5 ? air_md_string(ops[3]) : NULL;
+   if (!name || !air_md_int(ops[2], &count) || count != 0)
+      return false;
+   static const char *const scalars[] = { "float", "half", "int", "uint", "short", "ushort", "char", "uchar", "bool",
+                                          "long", "ulong" };
+   for (unsigned i = 0; i < ARRAY_SIZE(scalars); i++)
+      if (!strcmp(name, scalars[i]))
+         return true;
+   return false;
+}
+
 /* the parameters of the module's live functions the emitter surely binds raw (above) */
 static struct set *
 air_k22_raw_params(struct air_tr *t, struct set *insts)
@@ -5049,6 +5116,78 @@ air_k22_raw_params(struct air_tr *t, struct set *insts)
          LLVMTypeRef ty = L.LLVMTypeOf(op == OP_LOAD ? i : L.LLVMGetOperand(i, 0));
          if (be && !(L.LLVMGetTypeKind(ty) == TY_INTEGER && L.LLVMGetIntTypeWidth(ty) == 8))
             _mesa_set_add(raw, be->data);
+      }
+      /* round 23, piece 4: the sources of each root (infer_raw_buffer_params' sources: the source type of every GEP of a
+       * root, the type of every load through the parameter itself or an identity bitcast of it, the type of a stored
+       * value holding a pointer): more than one of them that is no zero wrapper (struct { T[0] }), or one holding a
+       * pointer, makes it raw (RenderBox's path vertex stages read their CubicSegment buffer both as segments and as
+       * float2 pairs); and so does a vector load through a root whose element is one of them or theirs
+       * (vector_load_roots, buffer_source_matches_vector_load_elem) */
+      struct hash_table *srcs = _mesa_pointer_hash_table_create(t->mem);   /* root -> struct util_dynarray of types */
+      struct util_dynarray vloads;
+      util_dynarray_init(&vloads, t->mem);
+      set_foreach(insts, e) {
+         LLVMValueRef i = (LLVMValueRef)e->key;
+         if (L.LLVMGetBasicBlockParent(L.LLVMGetInstructionParent(i)) != g)
+            continue;
+         const int op = L.LLVMGetInstructionOpcode(i);
+         LLVMValueRef root = NULL;
+         LLVMTypeRef ty = NULL;
+         if (op == OP_GEP) {
+            struct hash_entry *re = _mesa_hash_table_search(roots, L.LLVMGetOperand(i, 0));
+            root = re ? re->data : NULL;
+            ty = L.LLVMGetGEPSourceElementType(i);
+         } else if (op == OP_LOAD) {
+            LLVMValueRef d = air_k22_param_of(L.LLVMGetOperand(i, 0));
+            if (d && _mesa_hash_table_search(roots, d))
+               root = d, ty = L.LLVMTypeOf(i);
+            struct hash_entry *re = _mesa_hash_table_search(roots, L.LLVMGetOperand(i, 0));
+            if (re && L.LLVMGetTypeKind(L.LLVMTypeOf(i)) == TY_VECTOR && L.LLVMGetVectorSize(L.LLVMTypeOf(i)) > 1) {
+               util_dynarray_append(&vloads, (LLVMValueRef)re->data);
+               util_dynarray_append(&vloads, i);
+            }
+         } else if (op == OP_STORE) {
+            struct hash_entry *re = _mesa_hash_table_search(roots, L.LLVMGetOperand(i, 1));
+            if (re && air_k23_holds_pointer(L.LLVMTypeOf(L.LLVMGetOperand(i, 0)), 0))
+               root = re->data, ty = L.LLVMTypeOf(L.LLVMGetOperand(i, 0));
+         }
+         if (!root || !ty)
+            continue;
+         struct hash_entry *se = _mesa_hash_table_search(srcs, root);
+         struct util_dynarray *d = se ? se->data : NULL;
+         if (!d) {
+            d = rzalloc(t->mem, struct util_dynarray);
+            util_dynarray_init(d, t->mem);
+            _mesa_hash_table_insert(srcs, root, d);
+         }
+         bool have = false;
+         util_dynarray_foreach(d, LLVMTypeRef, x)
+            have |= *x == ty;
+         if (!have)
+            util_dynarray_append(d, ty);
+      }
+      hash_table_foreach(srcs, se) {
+         unsigned n = 0;
+         bool ptr = false;
+         util_dynarray_foreach((struct util_dynarray *)se->data, LLVMTypeRef, x) {
+            n += !air_k23_zero_wrapper(*x);
+            ptr |= air_k23_holds_pointer(*x, 0);
+         }
+         if (n > 1 || ptr)
+            _mesa_set_add(raw, se->key);
+      }
+      for (unsigned q = 0; q + 1 < util_dynarray_num_elements(&vloads, LLVMValueRef); q += 2) {
+         LLVMValueRef root = *util_dynarray_element(&vloads, LLVMValueRef, q);
+         LLVMTypeRef elem = L.LLVMGetElementType(L.LLVMTypeOf(*util_dynarray_element(&vloads, LLVMValueRef, q + 1)));
+         struct hash_entry *se = _mesa_hash_table_search(srcs, root);
+         if (!se)
+            continue;
+         util_dynarray_foreach((struct util_dynarray *)se->data, LLVMTypeRef, x) {
+            LLVMTypeRef sx = *x;
+            if ((L.LLVMGetTypeKind(sx) == TY_VECTOR && L.LLVMGetVectorSize(sx) > 1 && L.LLVMGetElementType(sx) == elem) ||
+                sx == elem)
+               _mesa_set_add(raw, root);
+         }
       }
    }
    /* propagate_raw_buffer_params over raw_param_call_edges (the argument the caller's parameter, through identity
@@ -5318,7 +5457,8 @@ air_k22_raw_ids(struct air_k16 *k, LLVMValueRef v, struct set *seen, unsigned *i
          if (air_k16_boundary(k->p->t, v))
             return false;
          for (unsigned q = 0; q < L.LLVMCountIncoming(v); q++) {
-            if (!air_k18_incoming(k->p->t, L.LLVMGetIncomingBlock(v, q), L.LLVMGetInstructionParent(v)))
+            if (!air_k18_incoming(k->p->t, L.LLVMGetIncomingBlock(v, q), L.LLVMGetInstructionParent(v)) ||
+                air_k23_dead(k, L.LLVMGetIncomingBlock(v, q)))
                continue;
             *ids += 2;
             if (!air_k22_raw_ids(k, L.LLVMGetIncomingValue(v, q), seen, ids, depth + 1))
@@ -5349,6 +5489,79 @@ air_k22_through_raw(struct air_k16 *k, LLVMValueRef v)
 #define K22_NO(why) do { t->k16_why = (why); return false; } while (0)
 
 /* v (a pointer phi or select of a live helper or the entry) as the class above */
+/* Round 23, piece 4: emitter/pointers/phi_merge.rs raw_only_induction_phi, as it reads phi P's incomings when it emits P
+ * (raw_induction_arm): an incoming already emitted raw of P's root holds (raw_offsets: the root parameter, a forward
+ * edge's value, a value whose block strictly dominates P's: every pointer of the class's network derives from the raw
+ * root, so the emitter made it raw); P itself, or a value being proved, holds; a GEP not yet emitted holds as its base
+ * does (forward_geps); a select holds where one arm is P and the other a chain of GEPs down to P
+ * (forward_select_recurrence_gep, forward_gep_chain_rooted_at); a phi as all its incomings do; anything else not. */
+static bool
+air_k23_induction_arm(struct air_k16 *k, LLVMValueRef phi, LLVMValueRef root, LLVMValueRef x, struct set *proving,
+                      unsigned depth)
+{
+   struct air_tr *t = k->p->t;
+   if (depth > 32)
+      return false;
+   if (x == phi || _mesa_set_search(proving, x))
+      return true;
+   if (L.LLVMIsAArgument(x))
+      return x == root;
+   if (L.LLVMIsAConstantPointerNull(x))
+      return true;   /* LlValue::Zero */
+   if (!L.LLVMIsAInstruction(x))
+      return false;
+   LLVMBasicBlockRef pb = L.LLVMGetInstructionParent(phi), xb = L.LLVMGetInstructionParent(x);
+   LLVMValueRef fn = L.LLVMGetBasicBlockParent(pb);
+   if (xb != pb && air_k22_dominates(t, fn, xb, pb))
+      return true;   /* emitted before P, raw */
+   _mesa_set_add(proving, x);
+   switch (L.LLVMGetInstructionOpcode(x)) {
+   case OP_GEP:
+      return air_k23_induction_arm(k, phi, root, L.LLVMGetOperand(x, 0), proving, depth + 1);
+   case OP_SELECT: {
+      if (L.LLVMGetTypeKind(L.LLVMTypeOf(x)) != TY_POINTER)
+         return false;
+      LLVMValueRef a = L.LLVMGetOperand(x, 1), b = L.LLVMGetOperand(x, 2);
+      LLVMValueRef adv = a == phi ? b : b == phi ? a : NULL;
+      for (unsigned d = 0; adv && d < 64; d++) {
+         if (!L.LLVMIsAInstruction(adv) || L.LLVMGetInstructionOpcode(adv) != OP_GEP)
+            return false;
+         adv = L.LLVMGetOperand(adv, 0);
+         if (adv == phi)
+            return true;
+      }
+      return false;
+   }
+   case OP_PHI:
+      for (unsigned q = 0; q < L.LLVMCountIncoming(x); q++)
+         if (air_k18_incoming(t, L.LLVMGetIncomingBlock(x, q), xb) &&
+             !air_k23_induction_arm(k, phi, root, L.LLVMGetIncomingValue(x, q), proving, depth + 1))
+            return false;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+air_k23_raw_induction(struct air_k16 *k, LLVMValueRef phi, LLVMValueRef root)
+{
+   struct air_tr *t = k->p->t;
+   LLVMBasicBlockRef pb = L.LLVMGetInstructionParent(phi);
+   LLVMValueRef fn = L.LLVMGetBasicBlockParent(pb);
+   struct set *proving = _mesa_pointer_set_create(t->mem);
+   for (unsigned q = 0; q < L.LLVMCountIncoming(phi); q++) {
+      LLVMBasicBlockRef from = L.LLVMGetIncomingBlock(phi, q);
+      if (!air_k18_incoming(t, from, pb))
+         continue;
+      if (!air_k22_dominates(t, fn, pb, from))
+         continue;   /* a forward edge: its value emitted before P, raw */
+      if (!air_k23_induction_arm(k, phi, root, L.LLVMGetIncomingValue(phi, q), proving, 0))
+         return false;
+   }
+   return true;
+}
+
 static bool
 air_k22_cursor(struct air_k16 *k, struct set *multi, struct set *rawp, LLVMValueRef v)
 {
@@ -5486,7 +5699,10 @@ air_k22_cursor(struct air_k16 *k, struct set *multi, struct set *rawp, LLVMValue
       /* Uniform (one pointee): seed_network_pointees passes over a network of no pointee or of i8 alone; any other
        * one may enter network_pointees (raw_only_induction_phi then decides: not ported) */
       const bool byte_only = nty == 1 && L.LLVMGetTypeKind(seen_ty[0]) == TY_INTEGER && L.LLVMGetIntTypeWidth(seen_ty[0]) == 8;
-      if (nty == 1 && !byte_only)
+      /* round 23, piece 4: emit_raw_pointer_phi takes a phi of network_pointees too where raw_only_induction_phi holds
+       * (RenderBox's path vertex stages: a binary search over their CubicSegment buffer, a phi of the segments' cursor
+       * and its select recurrence); either way the phi is raw then (air_k23_raw_induction) */
+      if (nty == 1 && !byte_only && !air_k23_raw_induction(k, v, root))
          K22_NO("a pointer phi whose network has one access pointee (network_pointees)");
    }
    /* its uses */
@@ -5554,6 +5770,11 @@ air_k22_sure(struct air_k16 *k, LLVMValueRef v, struct set *visiting, unsigned d
       const unsigned index = (unsigned)(uintptr_t)pe->data - 1;
       return call && index < L.LLVMGetNumArgOperands(call) && air_k22_sure(k, L.LLVMGetOperand(call, index), visiting, depth + 1);
    }
+   /* round 23, piece 4: for a branch's survival (air_k22_alive) what counts is forward_eval's Bottom alone: a stage
+    * input is an OpLoad of an Input variable, which it never evaluates (no data to data_dependent, so not for a kept
+    * buffer's index) */
+   if (k->bottom && _mesa_set_search(k->inputs, v))
+      return true;
    if (!L.LLVMIsAInstruction(v) || !_mesa_set_search(k->p->insts, v))
       return false;
    const int op = L.LLVMGetInstructionOpcode(v);
@@ -5606,6 +5827,8 @@ air_k22_sure(struct air_k16 *k, LLVMValueRef v, struct set *visiting, unsigned d
       const char *name = callee && L.LLVMIsAFunction(callee) && L.LLVMIsDeclaration(callee) ? air_name(callee, NULL) : "";
       if (!air_starts(name, "air.") && !air_starts(name, "llvm."))
          return false;
+      if (k->p->t->k23_null && _mesa_set_search(k->p->t->k23_null, v))
+         return false;   /* round 23, piece 3: a disabled texture's sample, a constant (lower_null_texture_result) */
       for (unsigned i = 0; i < L.LLVMGetNumArgOperands(v); i++)
          if (air_k22_sure(k, L.LLVMGetOperand(v, i), visiting, depth + 1))
             return true;
@@ -5677,6 +5900,220 @@ air_k22_postdom(const struct air_tr *t, LLVMBasicBlockRef b, LLVMBasicBlockRef a
 }
 
 /* the blocks of fn's copy in the final module that surely survive (NULL: none known), memoized in `memo` */
+/* Round 23, piece 4: the value an integer (or bool) v surely has, the function constants given: a literal of the
+ * folding view (air_k18_sub), a helper's parameter through its one call's argument (the splice), and integer arithmetic,
+ * comparisons, selects, extractvalue of an insertvalue chain over them. Where forward_eval folds the branch on it, it
+ * folds it to this value; where it does not, both successors stay: either way the successor this value picks surely
+ * survives prune_constant_cfg (RenderBox's path vertex stages branch on a bit of the shader state a function constant
+ * gives, passed to the helper in a RenderState aggregate). */
+static bool
+air_k23_eval(struct air_k16 *k, LLVMValueRef v, uint64_t *out, bool strict, unsigned depth)
+{
+   struct air_tr *t = k->p->t;
+   if (!v || depth > 32)
+      return false;
+   LLVMTypeRef ty = L.LLVMTypeOf(v);
+   if (L.LLVMGetTypeKind(ty) != TY_INTEGER || L.LLVMGetIntTypeWidth(ty) > 64)
+      return false;
+   const unsigned w = L.LLVMGetIntTypeWidth(ty);
+   const uint64_t mask = w == 64 ? ~0ull : (1ull << w) - 1;
+   if (L.LLVMIsAConstantInt(v)) {
+      *out = L.LLVMConstIntGetZExtValue(v) & mask;
+      return true;
+   }
+   LLVMValueRef local = NULL;
+   switch (air_k23_k18_int(t, v, out, &local)) {
+   case 1:
+      *out &= mask;
+      return true;
+   case 2:
+      return air_k23_eval(k, local, out, strict, depth + 1);
+   case 3:
+      return false;
+   default:
+      break;
+   }
+   struct hash_entry *pe = _mesa_hash_table_search(k->param_of, v);
+   if (pe) {
+      struct hash_entry *fe = _mesa_hash_table_search(k->param_fn, v);
+      LLVMValueRef call = fe ? air_k22_one_call(k, fe->data) : NULL;
+      const unsigned index = (unsigned)(uintptr_t)pe->data - 1;
+      return call && index < L.LLVMGetNumArgOperands(call) && air_k23_eval(k, L.LLVMGetOperand(call, index), out, strict, depth + 1);
+   }
+   if (!L.LLVMIsAInstruction(v) || !_mesa_set_search(k->p->insts, v))
+      return false;
+   const int op = L.LLVMGetInstructionOpcode(v);
+   uint64_t a = 0, b = 0;
+   switch (op) {
+   case OP_EXTRACTVALUE: {
+      unsigned n = L.LLVMGetNumIndices(v);
+      const unsigned *idx = L.LLVMGetIndices(v);
+      LLVMValueRef agg = L.LLVMGetOperand(v, 0);
+      /* strict: emitted_inline's resolve_inserted_object resolves an extract of a spliced parameter only */
+      if (strict && !_mesa_hash_table_search(k->param_of, agg))
+         return false;
+      for (unsigned d = 0; d < 32; d++) {
+         struct hash_entry *ae = _mesa_hash_table_search(k->param_of, agg);
+         if (ae) {
+            struct hash_entry *fe = _mesa_hash_table_search(k->param_fn, agg);
+            LLVMValueRef call = fe ? air_k22_one_call(k, fe->data) : NULL;
+            const unsigned index = (unsigned)(uintptr_t)ae->data - 1;
+            if (!call || index >= L.LLVMGetNumArgOperands(call))
+               return false;
+            agg = L.LLVMGetOperand(call, index);
+            continue;
+         }
+         if (!L.LLVMIsAInstruction(agg) || !_mesa_set_search(k->p->insts, agg) ||
+             L.LLVMGetInstructionOpcode(agg) != OP_INSERTVALUE)
+            return false;
+         const unsigned m = L.LLVMGetNumIndices(agg);
+         const unsigned *jdx = L.LLVMGetIndices(agg);
+         unsigned common = 0;
+         while (common < n && common < m && idx[common] == jdx[common])
+            common++;
+         if (common == n && common == m)
+            return air_k23_eval(k, L.LLVMGetOperand(agg, 1), out, strict, depth + 1);
+         if (common < n && common < m) {
+            agg = L.LLVMGetOperand(agg, 0);   /* another place: the aggregate it was inserted into */
+            continue;
+         }
+         return false;   /* a part of the inserted value, or the value of a part: not followed */
+      }
+      return false;
+   }
+   case OP_ZEXT: case OP_SEXT: case OP_TRUNC: case OP_FREEZE: {
+      LLVMValueRef x = L.LLVMGetOperand(v, 0);
+      if (!air_k23_eval(k, x, &a, strict, depth + 1))
+         return false;
+      /* strict: forward_eval folds an OpUConvert or OpSConvert of 0 alone (a freeze is a copy) */
+      if (strict && op != OP_FREEZE && a != 0)
+         return false;
+      if (op == OP_SEXT) {
+         const unsigned xw = L.LLVMGetIntTypeWidth(L.LLVMTypeOf(x));
+         if (xw < 64 && (a >> (xw - 1) & 1))
+            a |= ~((1ull << xw) - 1);
+      }
+      *out = a & mask;
+      return true;
+   }
+   case OP_SELECT: {
+      uint64_t c;
+      if (!air_k23_eval(k, L.LLVMGetOperand(v, 0), &c, strict, depth + 1))
+         return false;
+      return air_k23_eval(k, L.LLVMGetOperand(v, c ? 1 : 2), out, strict, depth + 1);
+   }
+   case OP_ICMP: {
+      LLVMValueRef x = L.LLVMGetOperand(v, 0);
+      /* strict: forward_eval folds OpIEqual and OpINotEqual of integers (a bool compared, or an order: not here) */
+      if (strict && ((L.LLVMGetICmpPredicate(v) != ICMP_EQ && L.LLVMGetICmpPredicate(v) != ICMP_NE) ||
+                     L.LLVMGetTypeKind(L.LLVMTypeOf(x)) != TY_INTEGER || L.LLVMGetIntTypeWidth(L.LLVMTypeOf(x)) < 8))
+         return false;
+      if (L.LLVMGetTypeKind(L.LLVMTypeOf(x)) != TY_INTEGER || !air_k23_eval(k, x, &a, strict, depth + 1) ||
+          !air_k23_eval(k, L.LLVMGetOperand(v, 1), &b, strict, depth + 1))
+         return false;
+      const unsigned xw = L.LLVMGetIntTypeWidth(L.LLVMTypeOf(x));
+      const int64_t sa = xw == 64 ? (int64_t)a : (a >> (xw - 1) & 1) ? (int64_t)(a | ~((1ull << xw) - 1)) : (int64_t)a;
+      const int64_t sb = xw == 64 ? (int64_t)b : (b >> (xw - 1) & 1) ? (int64_t)(b | ~((1ull << xw) - 1)) : (int64_t)b;
+      bool r;
+      switch (L.LLVMGetICmpPredicate(v)) {
+      case ICMP_EQ: r = a == b; break;
+      case ICMP_NE: r = a != b; break;
+      case ICMP_UGT: r = a > b; break;
+      case ICMP_UGE: r = a >= b; break;
+      case ICMP_ULT: r = a < b; break;
+      case ICMP_ULE: r = a <= b; break;
+      case ICMP_SGT: r = sa > sb; break;
+      case ICMP_SGE: r = sa >= sb; break;
+      case ICMP_SLT: r = sa < sb; break;
+      case ICMP_SLE: r = sa <= sb; break;
+      default: return false;
+      }
+      *out = r;
+      return true;
+   }
+   case OP_AND: case OP_OR: case OP_XOR: case OP_ADD: case OP_SUB: case OP_MUL: case OP_SHL: case OP_LSHR:
+      /* strict: no OpShiftLeftLogical in forward_eval, and an i1 xor is no bitwise one */
+      if (strict && (op == OP_SHL || (op == OP_XOR && w == 1)))
+         return false;
+      if (!air_k23_eval(k, L.LLVMGetOperand(v, 0), &a, strict, depth + 1) || !air_k23_eval(k, L.LLVMGetOperand(v, 1), &b, strict, depth + 1))
+         return false;
+      switch (op) {
+      case OP_AND: *out = a & b; break;
+      case OP_OR: *out = a | b; break;
+      case OP_XOR: *out = (a ^ b) & mask; break;
+      case OP_ADD: *out = (a + b) & mask; break;
+      case OP_SUB: *out = (a - b) & mask; break;
+      case OP_MUL: *out = (a * b) & mask; break;
+      case OP_SHL: if (b >= w) return false; *out = (a << b) & mask; break;
+      default: if (b >= w) return false; *out = a >> b; break;
+      }
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Round 23, piece 4: block b is one prune_constant_cfg surely drops (constfold/prune.rs: fold_branches folds an
+ * OpBranchConditional whose condition forward_eval makes a constant, prune_unreachable drops the blocks no longer
+ * reached from the function's entry; the helpers spliced into the entry, a helper's parameter its one call's argument):
+ * a block of the view no path from its function's entry block reaches when every conditional branch whose condition
+ * air_k23_eval's strict reading (forward_eval's own folds alone) makes a constant takes only the successor it picks. An
+ * OpSwitch is never folded. Its instructions are not in the module the wrapper reads (RenderBox's path_exterior_vertex,
+ * its shader state picking the float2 reading of its segments, the binary search over them dropped). */
+static bool
+air_k23_dead(struct air_k16 *k, LLVMBasicBlockRef b)
+{
+   struct air_tr *t = k->p->t;
+   if (!k->dead23) {
+      k->dead23 = _mesa_pointer_set_create(t->mem);
+      for (LLVMValueRef fn = L.LLVMGetFirstFunction(t->module); fn; fn = L.LLVMGetNextFunction(fn)) {
+         if (L.LLVMIsDeclaration(fn) || !air_k18_live_fn(t, fn))
+            continue;
+         struct set *reach = _mesa_pointer_set_create(t->mem);
+         LLVMBasicBlockRef stack[1024];
+         unsigned top = 0;
+         stack[top++] = L.LLVMGetEntryBasicBlock(fn);
+         _mesa_set_add(reach, stack[0]);
+         bool full = false;
+         while (top) {
+            LLVMBasicBlockRef a = stack[--top];
+            LLVMValueRef term = L.LLVMGetBasicBlockTerminator(a);
+            if (!term)
+               continue;
+            LLVMBasicBlockRef s[K16_MAX_CASES + 2];
+            unsigned n = air_k18_succs(t, term, s, ARRAY_SIZE(s));
+            if (n > ARRAY_SIZE(s)) {
+               full = true;   /* a switch of more targets than read here: nothing is claimed dead in fn */
+               break;
+            }
+            uint64_t cv;
+            if (!air_k18_one(t, term) && L.LLVMGetInstructionOpcode(term) == OP_BR && L.LLVMIsConditional(term) &&
+                air_k23_eval(k, L.LLVMGetCondition(term), &cv, true, 0)) {
+               s[0] = L.LLVMGetSuccessor(term, cv ? 0 : 1);
+               n = 1;
+            }
+            for (unsigned q = 0; q < n; q++)
+               if (air_k18_live_block(t, s[q]) && !_mesa_set_search(reach, s[q])) {
+                  if (top == ARRAY_SIZE(stack)) {
+                     full = true;
+                     break;
+                  }
+                  _mesa_set_add(reach, s[q]);
+                  stack[top++] = s[q];
+               }
+            if (full)
+               break;
+         }
+         if (full)
+            continue;
+         for (LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(fn); bb; bb = L.LLVMGetNextBasicBlock(bb))
+            if (air_k18_live_block(t, bb) && !_mesa_set_search(reach, bb))
+               _mesa_set_add(k->dead23, bb);
+      }
+   }
+   return b && _mesa_set_search(k->dead23, b);
+}
+
 static struct set *
 air_k22_alive(struct air_k16 *k, struct hash_table *memo, LLVMValueRef fn, unsigned depth)
 {
@@ -5710,6 +6147,8 @@ air_k22_alive(struct air_k16 *k, struct hash_table *memo, LLVMValueRef fn, unsig
          bool all = false;
          if (n > ARRAY_SIZE(s))
             n = 0;
+         const bool was = k->bottom;
+         k->bottom = true;   /* round 23, piece 4: fold_branches folds a condition forward_eval makes a constant */
          if (air_k18_one(t, term) || (top == OP_BR && !L.LLVMIsConditional(term)))
             all = true;
          else if (top == OP_BR)
@@ -5718,11 +6157,22 @@ air_k22_alive(struct air_k16 *k, struct hash_table *memo, LLVMValueRef fn, unsig
             struct hash_entry *be = t->k16_blocks ? _mesa_hash_table_search(t->k16_blocks, a) : NULL;
             all = (be && ((const struct k16_blk *)be->data)->sw) || air_k22_sure(k, L.LLVMGetOperand(term, 0), visiting, 0);
          }
+         k->bottom = was;
          for (unsigned q = 0; all && q < n; q++)
             if (air_k18_live_block(t, s[q]) && !_mesa_set_search(alive, s[q])) {
                _mesa_set_add(alive, s[q]);
                changed = true;
             }
+         /* round 23, piece 4: a conditional branch on a value of known constant: the successor it picks */
+         uint64_t cv;
+         if (!all && n == 2 && top == OP_BR && L.LLVMIsConditional(term) &&
+             air_k23_eval(k, L.LLVMGetCondition(term), &cv, false, 0)) {
+            LLVMBasicBlockRef pick = L.LLVMGetSuccessor(term, cv ? 0 : 1);
+            if (air_k18_live_block(t, pick) && !_mesa_set_search(alive, pick)) {
+               _mesa_set_add(alive, pick);
+               changed = true;
+            }
+         }
          if (!acyclic)
             continue;
          for (LLVMBasicBlockRef b = L.LLVMGetFirstBasicBlock(fn); b; b = L.LLVMGetNextBasicBlock(b))
@@ -5847,13 +6297,436 @@ air_k22_kept(struct air_k16 *k, struct hash_table *memo, uint32_t bit)
          continue;
       LLVMValueRef fn = L.LLVMGetBasicBlockParent(L.LLVMGetInstructionParent(ld));
       struct set *alive = air_k22_alive(k, memo, fn, 0);
-      if (!alive || !_mesa_set_search(alive, L.LLVMGetInstructionParent(ld)) || !air_k22_live(k, alive, ld, 0))
-         continue;
-      struct set *seen = _mesa_pointer_set_create(k->p->t->mem);
-      if (air_k22_addr_sure(k, memo, L.LLVMGetOperand(ld, 0), seen, 0))
-         return true;
+      const char *why = NULL;
+      if (!alive || !_mesa_set_search(alive, L.LLVMGetInstructionParent(ld)))
+         why = !alive ? (air_k22_one_call(k, fn) ? "its function's call not surely alive" : "its function not called once")
+                      : ralloc_asprintf(k->p->t->mem, "its block not surely alive (%u alive)", alive->entries);
+      else if (!air_k22_live(k, alive, ld, 0))
+         why = "its value not surely live";
+      if (!why) {
+         struct set *seen = _mesa_pointer_set_create(k->p->t->mem);
+         if (air_k22_addr_sure(k, memo, L.LLVMGetOperand(ld, 0), seen, 0))
+            return true;
+         why = "its address not surely indexed with data";
+      }
+      if (getenv("NVMTL_AIR_NIR_DEBUG")) {
+         char *txt = L.LLVMPrintValueToString(ld);
+         fprintf(stderr, "air-nir: k22 kept %#x: `%.80s` in %.60s: %s\n", bit, txt ? txt : "?", air_name(fn, NULL), why);
+         if (txt)
+            L.LLVMDisposeMessage(txt);
+      }
    }
    return false;
+}
+
+/* ---- Round 23, piece 1: a buffer's block, as the translator types it, holding no runtime array -----------------------
+ * kept_roots keeps only a root whose block holds a runtime array (wrapper buffer_addresses.rs holds_runtime_array: an
+ * OpTypeRuntimeArray at any depth of the variable's pointee). The block of an entry buffer is stage_input/mod.rs's
+ * (build_stage_input, the "buffer" role): the pointee of the entry's OpFunctionParameter as the emitter types it
+ * (emitter/functions.rs param_type_id: raw_buffer_block_type, struct { uint[] }, for a parameter in raw_buffer_params;
+ * else function_param_pointees, which names only a called function's parameters, never the entry's; else
+ * ir.ptr_pointees); a raw block is the block itself (is_raw_uint_buffer_block: a runtime array); a structure is
+ * BufWrap::RecordArray (a runtime array of it) where struct_buffer_needs_record_array finds an access chain of the
+ * parameter that does not walk the structure's own path, else the structure itself (BufWrap::Direct). So a structure
+ * pointee without a zero-length array (the emitter's OpTypeRuntimeArray, types.rs) on a parameter that is not raw, whose
+ * chains walk its path, is a block of no runtime array: never kept, whatever indexes it (RenderBox's Tables, an array of
+ * 4096 halves of each transfer function indexed with a colour's bits).
+ * The rules, as the native IR reads the module's text (ir/parse.rs: every instruction of every defined function, before
+ * the emitter prunes a function or a block), for a fragment or vertex stage (no KernMeta: metadata_pointees.rs, the
+ * metadata byte and data buffers and the function-constant buffer locations are all empty):
+ * - the pointee (ir/pointer_pointees.rs infer_pointer_pointees): a function's own vote, the source type of the first
+ *   GEP of the parameter itself (a load or store of it would vote too: not ported), else the one type its GEPs read
+ *   through it, else, over the call edges of a parameter passed as an argument itself (param_call_edges), the one
+ *   pointee of the callees it is passed to, round by round;
+ * - not raw (ir/raw_buffer.rs): infer_raw_buffer_params over each function the parameter reaches (a byte GEP and a
+ *   load or store of another type through it, an acceleration-structure query, a memcpy, a vector load of a source's
+ *   element, more than one GEP source type not a zero wrapper through its roots (the parameter, GEPs of roots: a select
+ *   is no root there), a pointee holding a pointer); infer_call_connected_raw_buffer_params (an edge whose two
+ *   pointees differ in layout); propagate_raw_buffer_params over raw_param_call_edges both ways (so the whole call
+ *   component, through every caller's parameter); and the emitter's own two of the entry (functions.rs:
+ *   reinterpret_mix_buffer_params, empty without function-constant buffer locations; cross_member_widening_load_roots,
+ *   a load wider than a structure member's scalar a GEP points at: none where every load reads the type its GEP points
+ *   at and every GEP walks its base's pointee);
+ * - inline.rs inline_pointer_select_consumers, which would splice a helper into the entry before all this, takes only a
+ *   pointer select the entry passes to a defined function: none in the entry.
+ * The class decided (anything else is not decided, and the translator is asked as before): the parameter in device
+ * memory; every function of its call component reaching it only as GEPs of first index 0 that read the type their base
+ * points at (no byte GEP, through arrays and structures only), selects of two such GEPs that point at one type, loads of
+ * a scalar of the type their pointer points at, and calls passing the parameter itself to a defined function (each
+ * call of such a function passing a parameter of its caller there); one pointee, a structure (not packed) whose leaves
+ * are scalars or vectors of half, float or integers of 8 to 64 bits through arrays of one or more elements, for every
+ * function of the component that has one, the entry's among them. Its access chains in the entry once the emitter
+ * inlined its helpers then walk the structure's path (first index 0 dropped, access_chain_matches_direct_struct_path),
+ * so no record array; part 1's gates hold the primary tier (no raw construction). */
+#define K23_MAX 32
+#define K23_NO(why) do { *whyp = (why); return false; } while (0)
+
+struct k23_member {
+   LLVMValueRef fn, param;
+   LLVMTypeRef vote;     /* the source type of its GEPs of the parameter itself, or NULL */
+   LLVMTypeRef pointee;  /* as infer_pointer_pointees leaves it, or NULL */
+   uint64_t callees;     /* the members it passes the parameter to */
+};
+
+/* a type of the class's blocks: scalars and vectors of half, float or integers of 8 to 64 bits, arrays of one or more
+ * elements, structures (not packed, one member or more) of them; no pointer, no zero-length array */
+static bool
+air_k23_type_ok(LLVMTypeRef ty, unsigned depth)
+{
+   if (depth > 16)
+      return false;
+   switch (L.LLVMGetTypeKind(ty)) {
+   case TY_HALF: case TY_FLOAT:
+      return true;
+   case TY_INTEGER: {
+      const unsigned w = L.LLVMGetIntTypeWidth(ty);
+      return w == 8 || w == 16 || w == 32 || w == 64;
+   }
+   case TY_VECTOR: {
+      const unsigned n = L.LLVMGetVectorSize(ty);
+      LLVMTypeRef e = L.LLVMGetElementType(ty);
+      return n >= 2 && n <= 4 && L.LLVMGetTypeKind(e) != TY_VECTOR && air_k23_type_ok(e, depth + 1);
+   }
+   case TY_ARRAY:
+      return L.LLVMGetArrayLength2(ty) >= 1 && air_k23_type_ok(L.LLVMGetElementType(ty), depth + 1);
+   case TY_STRUCT: {
+      const unsigned n = L.LLVMCountStructElementTypes(ty);
+      if (!n || L.LLVMIsPackedStruct(ty))
+         return false;
+      for (unsigned i = 0; i < n; i++)
+         if (!air_k23_type_ok(L.LLVMStructGetTypeAtIndex(ty, i), depth + 1))
+            return false;
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+/* a type all of whose leaves are i8 (alloca.rs is_pure_byte_image) */
+static bool
+air_k23_byte_image(LLVMTypeRef ty, unsigned depth)
+{
+   if (depth > 16)
+      return false;
+   switch (L.LLVMGetTypeKind(ty)) {
+   case TY_INTEGER:
+      return L.LLVMGetIntTypeWidth(ty) == 8;
+   case TY_ARRAY:
+      return L.LLVMGetArrayLength2(ty) > 0 && air_k23_byte_image(L.LLVMGetElementType(ty), depth + 1);
+   case TY_STRUCT: {
+      const unsigned n = L.LLVMCountStructElementTypes(ty);
+      for (unsigned i = 0; i < n; i++)
+         if (!air_k23_byte_image(L.LLVMStructGetTypeAtIndex(ty, i), depth + 1))
+            return false;
+      return n > 0;
+   }
+   default:
+      return false;
+   }
+}
+
+/* the type a GEP of the class points at: its first index the constant 0, the others walking arrays (any index) and
+ * structures (a constant member); NULL otherwise */
+static LLVMTypeRef
+air_k23_gep_result(LLVMValueRef gep)
+{
+   if (L.LLVMGetTypeKind(L.LLVMTypeOf(gep)) != TY_POINTER || L.LLVMGetNumOperands(gep) < 2)
+      return NULL;
+   LLVMValueRef first = L.LLVMGetOperand(gep, 1);
+   if (!L.LLVMIsAConstantInt(first) || L.LLVMConstIntGetZExtValue(first) != 0)
+      return NULL;   /* a record array's index (an OpPtrAccessChain) */
+   LLVMTypeRef ty = L.LLVMGetGEPSourceElementType(gep);
+   for (int o = 2; o < L.LLVMGetNumOperands(gep); o++) {
+      LLVMValueRef ix = L.LLVMGetOperand(gep, o);
+      if (L.LLVMGetTypeKind(L.LLVMTypeOf(ix)) != TY_INTEGER)
+         return NULL;
+      if (L.LLVMGetTypeKind(ty) == TY_ARRAY) {
+         ty = L.LLVMGetElementType(ty);
+      } else if (L.LLVMGetTypeKind(ty) == TY_STRUCT) {
+         if (!L.LLVMIsAConstantInt(ix) || L.LLVMConstIntGetZExtValue(ix) >= L.LLVMCountStructElementTypes(ty))
+            return NULL;
+         ty = L.LLVMStructGetTypeAtIndex(ty, (unsigned)L.LLVMConstIntGetZExtValue(ix));
+      } else {
+         return NULL;   /* into a vector or a scalar: not ported */
+      }
+   }
+   return ty;
+}
+
+/* the type v points at, v derived from the parameter: a GEP of the class, or a select of two that point at one type */
+static LLVMTypeRef
+air_k23_points_at(LLVMValueRef v)
+{
+   if (!L.LLVMIsAInstruction(v))
+      return NULL;
+   if (L.LLVMGetInstructionOpcode(v) == OP_GEP)
+      return air_k23_gep_result(v);
+   if (L.LLVMGetInstructionOpcode(v) == OP_SELECT) {
+      LLVMValueRef a = L.LLVMGetOperand(v, 1), b = L.LLVMGetOperand(v, 2);
+      if (!L.LLVMIsAInstruction(a) || !L.LLVMIsAInstruction(b) || L.LLVMGetInstructionOpcode(a) != OP_GEP ||
+          L.LLVMGetInstructionOpcode(b) != OP_GEP)
+         return NULL;
+      LLVMTypeRef ta = air_k23_gep_result(a), tb = air_k23_gep_result(b);
+      return ta && ta == tb ? ta : NULL;
+   }
+   return NULL;
+}
+
+/* v derived from x through GEPs and selects of the class (raw: through GEPs only, infer_raw_buffer_params' roots) */
+static bool
+air_k23_from(LLVMValueRef v, LLVMValueRef x, bool raw, unsigned depth)
+{
+   if (v == x)
+      return true;
+   if (depth > 64 || !L.LLVMIsAInstruction(v))
+      return false;
+   if (L.LLVMGetInstructionOpcode(v) == OP_GEP)
+      return air_k23_from(L.LLVMGetOperand(v, 0), x, raw, depth + 1);
+   if (!raw && L.LLVMGetInstructionOpcode(v) == OP_SELECT)
+      return air_k23_from(L.LLVMGetOperand(v, 1), x, raw, depth + 1) &&
+             air_k23_from(L.LLVMGetOperand(v, 2), x, raw, depth + 1);
+   return false;
+}
+
+static int
+air_k23_member(struct k23_member *m, unsigned *n, LLVMValueRef fn, LLVMValueRef param)
+{
+   for (unsigned i = 0; i < *n; i++)
+      if (m[i].fn == fn && m[i].param == param)
+         return (int)i;
+   if (*n >= K23_MAX)
+      return -1;
+   m[*n] = (struct k23_member){ fn, param, NULL, NULL, 0 };
+   return (int)(*n)++;
+}
+
+/* the uses of member i's parameter in its function, as the class reads them; its vote, and its GEP source types through
+ * infer_raw_buffer_params' roots (more than one: raw) */
+static bool
+air_k23_walk(struct air_tr *t, struct k23_member *m, unsigned *n, unsigned i, const char **whyp)
+{
+   LLVMValueRef x = m[i].param;
+   struct util_dynarray work, raw_src;
+   util_dynarray_init(&work, t->mem);
+   util_dynarray_init(&raw_src, t->mem);
+   struct set *seen = _mesa_pointer_set_create(t->mem);
+   util_dynarray_append(&work, x);
+   _mesa_set_add(seen, x);
+   while (util_dynarray_num_elements(&work, LLVMValueRef)) {
+      LLVMValueRef v = util_dynarray_pop(&work, LLVMValueRef);
+      for (LLVMUseRef u = L.LLVMGetFirstUse(v); u; u = L.LLVMGetNextUse(u)) {
+         LLVMValueRef user = L.LLVMGetUser(u);
+         if (!L.LLVMIsAInstruction(user))
+            K23_NO("a use that is no instruction");
+         const int op = L.LLVMGetInstructionOpcode(user);
+         int at = -1;
+         for (int o = 0; o < L.LLVMGetNumOperands(user); o++)
+            if (L.LLVMGetOperand(user, o) == v) {
+               if (at >= 0 && op != OP_CALL)
+                  K23_NO("a pointer used twice by one instruction");
+               at = o;
+            }
+         switch (op) {
+         case OP_GEP: {
+            if (at != 0)
+               K23_NO("a pointer as a GEP index");
+            LLVMTypeRef src = L.LLVMGetGEPSourceElementType(user);
+            if (!air_k23_gep_result(user))
+               K23_NO("a GEP of a first index other than 0, or into a vector");
+            if (L.LLVMGetTypeKind(src) == TY_INTEGER && L.LLVMGetIntTypeWidth(src) == 8)
+               K23_NO("a byte GEP");
+            if (!air_k23_type_ok(src, 0))
+               K23_NO("a GEP of a type not ported");
+            if (v == x) {
+               if (m[i].vote && m[i].vote != src)
+                  K23_NO("GEPs of the parameter of two source types");
+               m[i].vote = src;
+            } else if (air_k23_points_at(v) != src) {
+               K23_NO("a GEP of another type than its base points at");
+            }
+            if (air_k23_from(v, x, true, 0)) {
+               bool have = false;
+               util_dynarray_foreach(&raw_src, LLVMTypeRef, s)
+                  have |= *s == src;
+               if (!have)
+                  util_dynarray_append(&raw_src, src);
+            }
+            if (!_mesa_set_search(seen, user)) {
+               _mesa_set_add(seen, user);
+               util_dynarray_append(&work, user);
+            }
+            break;
+         }
+         case OP_SELECT:
+            if (at == 0 || L.LLVMGetTypeKind(L.LLVMTypeOf(user)) != TY_POINTER || !air_k23_points_at(user) ||
+                !air_k23_from(user, x, false, 0))
+               K23_NO("a select of pointers not two GEPs of the parameter of one type");
+            if (!_mesa_set_search(seen, user)) {
+               _mesa_set_add(seen, user);
+               util_dynarray_append(&work, user);
+            }
+            break;
+         case OP_LOAD: {
+            LLVMTypeRef lt = L.LLVMTypeOf(user);
+            if (v == x)
+               K23_NO("a load of the parameter itself");
+            if (L.LLVMGetTypeKind(lt) == TY_VECTOR || L.LLVMGetTypeKind(lt) == TY_STRUCT ||
+                L.LLVMGetTypeKind(lt) == TY_ARRAY || !air_k23_type_ok(lt, 0) || air_k23_points_at(v) != lt)
+               K23_NO("a load of another type than a scalar its pointer points at");
+            break;
+         }
+         case OP_CALL: {
+            LLVMValueRef callee = L.LLVMGetCalledValue(user);
+            if (v != x)
+               K23_NO("a pointer derived from the parameter passed to a call");
+            if (!callee || !L.LLVMIsAFunction(callee) || L.LLVMIsDeclaration(callee))
+               K23_NO("the parameter passed to a declaration");
+            for (unsigned a = 0; a < L.LLVMGetNumArgOperands(user); a++) {
+               if (L.LLVMGetOperand(user, a) != x)
+                  continue;
+               if (a >= L.LLVMCountParams(callee))
+                  K23_NO("the parameter passed past a callee's parameters");
+               const int c = air_k23_member(m, n, callee, L.LLVMGetParam(callee, a));
+               if (c < 0)
+                  K23_NO("a call component of more than 32 parameters");
+               m[i].callees |= 1ull << c;
+            }
+            if (callee == x)
+               K23_NO("the parameter called");
+            break;
+         }
+         default:
+            K23_NO("a use not ported (a store, phi, cast, comparison or return)");
+         }
+      }
+   }
+   if (util_dynarray_num_elements(&raw_src, LLVMTypeRef) > 1)
+      K23_NO("GEP source types of more than one (infer_raw_buffer_params: raw)");
+   return true;
+}
+
+/* the block of bit b's entry parameter q holds no runtime array; *block its type */
+static bool
+air_k23_no_rta(struct air_tr *t, LLVMValueRef entry, LLVMValueRef q, LLVMTypeRef *block, const char **whyp)
+{
+   *block = NULL;
+   if (L.LLVMGetTypeKind(L.LLVMTypeOf(q)) != TY_POINTER || L.LLVMGetPointerAddressSpace(L.LLVMTypeOf(q)) != 1)
+      K23_NO("not a device buffer");
+   struct k23_member m[K23_MAX];
+   unsigned n = 0;
+   air_k23_member(m, &n, entry, q);
+   for (unsigned i = 0; i < n; i++) {
+      if (m[i].fn != entry) {
+         /* every call of a helper of the component passes a parameter of its caller there (the caller joins it) */
+         unsigned idx = 0;
+         while (idx < L.LLVMCountParams(m[i].fn) && L.LLVMGetParam(m[i].fn, idx) != m[i].param)
+            idx++;
+         for (LLVMUseRef u = L.LLVMGetFirstUse(m[i].fn); u; u = L.LLVMGetNextUse(u)) {
+            LLVMValueRef c = L.LLVMGetUser(u);
+            if (!L.LLVMIsAInstruction(c) || L.LLVMGetInstructionOpcode(c) != OP_CALL || L.LLVMGetCalledValue(c) != m[i].fn)
+               K23_NO("a helper of the component used other than called");
+            if (idx >= L.LLVMGetNumArgOperands(c))
+               K23_NO("a call with fewer arguments");
+            LLVMValueRef arg = L.LLVMGetOperand(c, idx);
+            LLVMValueRef caller = L.LLVMGetBasicBlockParent(L.LLVMGetInstructionParent(c));
+            if (!L.LLVMIsAArgument(arg))
+               K23_NO("a helper of the component called with a pointer that is no parameter of its caller");
+            bool own = false;
+            for (unsigned k = 0; k < L.LLVMCountParams(caller); k++)
+               own |= L.LLVMGetParam(caller, k) == arg;
+            if (!own)
+               K23_NO("a helper of the component called with another function's parameter");
+            const int ci = air_k23_member(m, &n, caller, arg);
+            if (ci < 0)
+               K23_NO("a call component of more than 32 parameters");
+         }
+      }
+      if (!air_k23_walk(t, m, &n, i, whyp))
+         return false;
+   }
+   /* inline_pointer_select_consumers: no pointer select of the entry passed to a defined function */
+   for (LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(entry); bb; bb = L.LLVMGetNextBasicBlock(bb))
+      for (LLVMValueRef i = L.LLVMGetFirstInstruction(bb); i; i = L.LLVMGetNextInstruction(i)) {
+         if (L.LLVMGetInstructionOpcode(i) != OP_CALL)
+            continue;
+         LLVMValueRef callee = L.LLVMGetCalledValue(i);
+         if (!callee || !L.LLVMIsAFunction(callee) || L.LLVMIsDeclaration(callee))
+            continue;
+         for (unsigned a = 0; a < L.LLVMGetNumArgOperands(i); a++) {
+            LLVMValueRef arg = L.LLVMGetOperand(i, a);
+            if (L.LLVMIsAInstruction(arg) && L.LLVMGetInstructionOpcode(arg) == OP_SELECT &&
+                L.LLVMGetTypeKind(L.LLVMTypeOf(arg)) == TY_POINTER)
+               K23_NO("the entry passes a pointer select to a helper (inline_pointer_select_consumers)");
+         }
+      }
+   /* the pointees: each member's own vote, then over the call edges round by round (pointer_pointees.rs: a caller's
+    * parameter without one takes the one pointee of the callees it is passed to that have one) */
+   for (unsigned i = 0; i < n; i++)
+      m[i].pointee = m[i].vote;
+   for (bool changed = true; changed; ) {
+      changed = false;
+      LLVMTypeRef next[K23_MAX];
+      for (unsigned i = 0; i < n; i++) {
+         next[i] = m[i].pointee;
+         if (m[i].pointee)
+            continue;
+         LLVMTypeRef one = NULL;
+         bool many = false;
+         u_foreach_bit64(c, m[i].callees) {
+            if (!m[c].pointee)
+               continue;
+            many |= one && one != m[c].pointee;
+            one = m[c].pointee;
+         }
+         if (one && !many)
+            next[i] = one, changed = true;
+      }
+      for (unsigned i = 0; i < n; i++)
+         m[i].pointee = next[i];
+   }
+   LLVMTypeRef s = m[0].pointee;
+   if (!s)
+      K23_NO("no pointee for the entry's parameter");
+   for (unsigned i = 0; i < n; i++)
+      if (m[i].pointee && m[i].pointee != s)
+         K23_NO("pointees of two types in the call component (infer_call_connected_raw_buffer_params)");
+   if (L.LLVMGetTypeKind(s) != TY_STRUCT || !air_k23_type_ok(s, 0) || air_k23_byte_image(s, 0))
+      K23_NO("a pointee that is no structure of the class");
+   *block = s;
+   return true;
+}
+
+/* a type as the checker prints the translator's (tools/air-nir/k23_block_check.py): h f i8 i16 i32 i64, vN<e>,
+ * [N x e], {a,b} */
+static void
+air_k23_type_str(struct air_tr *t, char **s, LLVMTypeRef ty, unsigned depth)
+{
+   switch (L.LLVMGetTypeKind(ty)) {
+   case TY_HALF: ralloc_strcat(s, "h"); break;
+   case TY_FLOAT: ralloc_strcat(s, "f"); break;
+   case TY_INTEGER: ralloc_asprintf_append(s, "i%u", L.LLVMGetIntTypeWidth(ty)); break;
+   case TY_VECTOR:
+      ralloc_asprintf_append(s, "v%u", L.LLVMGetVectorSize(ty));
+      air_k23_type_str(t, s, L.LLVMGetElementType(ty), depth + 1);
+      break;
+   case TY_ARRAY:
+      ralloc_asprintf_append(s, "[%llu x ", (unsigned long long)L.LLVMGetArrayLength2(ty));
+      air_k23_type_str(t, s, L.LLVMGetElementType(ty), depth + 1);
+      ralloc_strcat(s, "]");
+      break;
+   case TY_STRUCT:
+      ralloc_strcat(s, "{");
+      for (unsigned i = 0; i < L.LLVMCountStructElementTypes(ty); i++) {
+         if (i)
+            ralloc_strcat(s, ",");
+         air_k23_type_str(t, s, L.LLVMStructGetTypeAtIndex(ty, i), depth + 1);
+      }
+      ralloc_strcat(s, "}");
+      break;
+   default:
+      ralloc_strcat(s, "?");
+   }
 }
 
 /* Round 17, part 5, the kept decision of a constant buffer (air_k17_kept_typing): kept_roots keeps a root whose block
@@ -5869,6 +6742,55 @@ air_k22_kept(struct air_k16 *k, struct hash_table *memo, uint32_t bit)
  * components, nothing stored through it, no phi, select, call or store of the pointer (bad_use), and the function's CFG
  * in the class the port covers (no construction spills a value). The road reads it as a descriptor of 32-bit words
  * (descriptor_elem_bits 32, no guarded store), as round 12's rule does an unsized device buffer. */
+/* Round 23, piece 2: a helper's parameter that every live call passes one texture or sampler argument of the entry
+ * (alpha_effect<AlphaEffectVertex>(..., texture2d<half> image_tex, sampler image_smp, ...)), or such a parameter of its
+ * caller. The emitter passes the handle as it is (an argument of no pointee: no GEP, load or store of it, so neither
+ * infer_pointer_pointees nor infer_raw_buffer_params gives it one, and an image call is no alias_call of theirs), and
+ * inline_all_emitted_helpers splices the helper into the entry, where its image instructions read the entry's own
+ * texture and sampler, as an image call of the argument in the entry does. Such a parameter is added to the handles (its
+ * uses then checked as the entry's: sampled or read, or passed on to another such parameter of the same argument);
+ * returns parameter -> the entry's argument. */
+static struct hash_table *
+air_k23_handle_aliases(struct air_pre *p, LLVMValueRef entry, struct set *handles)
+{
+   struct air_tr *t = p->t;
+   struct hash_table *root = _mesa_pointer_hash_table_create(t->mem);
+   set_foreach(handles, e)
+      _mesa_hash_table_insert(root, e->key, (void *)e->key);
+   for (bool changed = true; changed; ) {
+      changed = false;
+      for (LLVMValueRef g = L.LLVMGetFirstFunction(t->module); g; g = L.LLVMGetNextFunction(g)) {
+         if (L.LLVMIsDeclaration(g) || g == entry || !air_k18_live_fn(t, g))
+            continue;
+         for (unsigned q = 0; q < L.LLVMCountParams(g); q++) {
+            LLVMValueRef param = L.LLVMGetParam(g, q);
+            if (_mesa_hash_table_search(root, param) || L.LLVMGetTypeKind(L.LLVMTypeOf(param)) != TY_POINTER)
+               continue;
+            void *r = NULL;
+            bool ok = true, any = false;
+            set_foreach(p->insts, e) {
+               LLVMValueRef c = (LLVMValueRef)e->key;
+               if (L.LLVMGetInstructionOpcode(c) != OP_CALL || L.LLVMGetCalledValue(c) != g)
+                  continue;
+               any = true;
+               LLVMValueRef arg = q < L.LLVMGetNumArgOperands(c) ? L.LLVMGetOperand(c, q) : NULL;
+               struct hash_entry *he = arg ? _mesa_hash_table_search(root, arg) : NULL;
+               if (!he || (r && he->data != r))
+                  ok = false;
+               else
+                  r = he->data;
+            }
+            if (ok && any) {
+               _mesa_hash_table_insert(root, param, r);
+               _mesa_set_add(handles, param);
+               changed = true;
+            }
+         }
+      }
+   }
+   return root;
+}
+
 static uint32_t
 air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set *inputs, struct set *handles, bool args_ok,
               uint32_t asked, uint32_t nbufs, uint32_t kc, uint32_t rta, uint32_t *kept, unsigned *part)
@@ -5883,6 +6805,7 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
    }
    struct air_k16 k = { p, entry, false, inputs, _mesa_pointer_hash_table_create(t->mem),
                         _mesa_pointer_hash_table_create(t->mem), _mesa_pointer_hash_table_create(t->mem) };
+   struct hash_table *halias = air_k23_handle_aliases(p, entry, handles);
    /* part 1: every function one block; part 2: the entry a CFG of the class air_k16_cfg ports, every helper one block;
     * part 6 (round 17): a helper with branches, its CFG of that class too (emit_function plans every function alike);
     * part 7 (round 21): a helper past the plan's budget, a straight line at each of its calls (air_k21_build) */
@@ -5984,6 +6907,13 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
             continue;
          LLVMValueRef callee = op == OP_CALL ? L.LLVMGetCalledValue(i) : NULL;
          const char *name = callee && L.LLVMIsAFunction(callee) && L.LLVMIsDeclaration(callee) ? air_name(callee, NULL) : "";
+         /* round 23, piece 2: passed to a helper's parameter that is the same argument (air_k23_handle_aliases) */
+         struct hash_entry *pa = callee && L.LLVMIsAFunction(callee) && !L.LLVMIsDeclaration(callee) &&
+                                 (unsigned)o < L.LLVMGetNumArgOperands(i) && (unsigned)o < L.LLVMCountParams(callee) ?
+                                 _mesa_hash_table_search(halias, L.LLVMGetParam(callee, (unsigned)o)) : NULL;
+         struct hash_entry *oa = _mesa_hash_table_search(halias, L.LLVMGetOperand(i, o));
+         if (pa && oa && pa->data == oa->data)
+            continue;
          if (!air_starts(name, "air.sample_texture_") && !air_starts(name, "air.read_texture_") &&
              !air_starts(name, "air.get_width_texture") && !air_starts(name, "air.get_height_texture"))
             K16_NO("a texture or sampler used other than sampled or read");
@@ -6079,6 +7009,8 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
       unsigned at_ids = 0;
       set_foreach(p->insts, e) {
          LLVMValueRef i = (LLVMValueRef)e->key;
+         if (air_k23_dead(&k, L.LLVMGetInstructionParent(i)))
+            continue;   /* round 23, piece 4: not in the module the wrapper reads */
          at = i;
          const int op = L.LLVMGetInstructionOpcode(i);
          for (int o = 0; ok && o < L.LLVMGetNumOperands(i); o++) {
@@ -6155,6 +7087,33 @@ air_k16_part1(struct air_pre *p, LLVMValueRef entry, unsigned stage, struct set 
       }
    }
    t->pre_kept22 = kept22;
+   /* round 23, piece 1: an asked buffer whose block, as the translator types it, holds no runtime array
+    * (air_k23_no_rta): kept_roots never keeps it, however it is used or indexed */
+   uint32_t typed23 = 0;
+   u_foreach_bit(b, asked & nbufs & ~covered & ~kept22) {
+      const uint32_t bit = 1u << b;
+      LLVMValueRef q = NULL;
+      unsigned nq = 0;
+      for (unsigned i = 0; i < L.LLVMCountParams(entry); i++)
+         if (air_pre_mask(p->ptr, L.LLVMGetParam(entry, i)) == bit)
+            q = L.LLVMGetParam(entry, i), nq++;
+      const char *why = "more than one parameter of the buffer";
+      LLVMTypeRef block = NULL;
+      if (nq == 1 && air_k23_no_rta(t, entry, q, &block, &why))
+         typed23 |= bit;
+      if (getenv("NVMTL_AIR_NIR_DEBUG")) {
+         char *ts = ralloc_strdup(t->mem, "");
+         if (block)
+            air_k23_type_str(t, &ts, block, 0);
+         if (block)
+            fprintf(stderr, "air-nir: k23 buffer %u block %s: no runtime array\n", b, ts);
+         else
+            fprintf(stderr, "air-nir: k23 buffer %u not typed: %s\n", b, why);
+      }
+   }
+   covered |= typed23;
+   if (typed23 && !(asked & nbufs & ~covered & ~kept22))
+      t->k16_why = NULL;   /* every asked buffer decided */
    *kept = kc | kept22;
    *part = covered || kc || kept22 ? (chain->entries ? 7 : helpers ? 6 : shape) : 0;
    return covered;
@@ -6194,6 +7153,93 @@ air_k21_zero_derived(LLVMValueRef v, LLVMValueRef root, struct set *seen, unsign
    default:
       return false;
    }
+}
+
+/* the entry argument a texture value stands for: itself, or a helper's parameter every live call passes one such
+ * argument (round 23, piece 3); NULL otherwise */
+static LLVMValueRef
+air_k23_resolve_null(struct air_tr *t, struct set *insts, LLVMValueRef entry, LLVMValueRef v)
+{
+   for (unsigned depth = 0; depth < 16 && v && L.LLVMIsAArgument(v); depth++) {
+      LLVMValueRef fn = NULL;
+      unsigned index = 0;
+      for (LLVMValueRef g = L.LLVMGetFirstFunction(t->module); g && !fn; g = L.LLVMGetNextFunction(g))
+         for (unsigned i = 0; i < L.LLVMCountParams(g) && !fn; i++)
+            if (L.LLVMGetParam(g, i) == v)
+               fn = g, index = i;
+      if (!fn || fn == entry)
+         return v;
+      LLVMValueRef one = NULL;
+      set_foreach(insts, e) {
+         LLVMValueRef c = (LLVMValueRef)e->key;
+         if (L.LLVMGetInstructionOpcode(c) != OP_CALL || L.LLVMGetCalledValue(c) != fn)
+            continue;
+         LLVMValueRef a = index < L.LLVMGetNumArgOperands(c) ? L.LLVMGetOperand(c, index) : NULL;
+         if (!a || (one && a != one))
+            return NULL;
+         one = a;
+      }
+      v = one;
+   }
+   return v && L.LLVMIsAArgument(v) ? v : NULL;
+}
+
+/* Round 23, piece 3: the uses of a disabled texture argument the port follows (RenderBox's primitive_image passes its
+ * noise texture, under image_dither, to Image::sample, which samples it in a block the shader state decides). The
+ * translator binds it as meta's variant_absent_texture (meta/mod.rs: a texture whose function-constant gate
+ * specialize_function_constant_metadata disabled) to ZeroPointer (stage_input/mod.rs zero_private_var, recorded in
+ * variant_absent_texture_values); once the helpers are spliced into the entry, an air.sample_texture_* or
+ * air.read_texture_* call on it is lower_null_texture_result (air_calls/images/sample.rs, write_read.rs:
+ * recovered_image_for_private_operand finds no image for a variant-absent texture): an OpCompositeConstruct of a null
+ * colour and an undef, no image instruction, so data_dependent never finds data in it. Followed: such a call with the
+ * argument as its texture, and the argument passed to a defined helper whose every live call passes it there, its
+ * parameter used the same way. The calls are recorded in t->k23_null: no data to the kept-buffer walks (air_k22_sure;
+ * air_k16_index ports no image call), so no decision rests on their value either way. */
+static bool
+air_k23_null_texture(struct air_tr *t, struct set *insts, LLVMValueRef entry, LLVMValueRef v, LLVMValueRef root,
+                     unsigned depth)
+{
+   if (depth > 16)
+      return false;
+   for (LLVMUseRef u = L.LLVMGetFirstUse(v); u; u = L.LLVMGetNextUse(u)) {
+      LLVMValueRef user = L.LLVMGetUser(u);
+      if (!L.LLVMIsAInstruction(user) || !_mesa_set_search(insts, user))
+         continue;
+      if (L.LLVMGetInstructionOpcode(user) != OP_CALL)
+         return false;
+      LLVMValueRef callee = L.LLVMGetCalledValue(user);
+      if (!callee || !L.LLVMIsAFunction(callee))
+         return false;
+      if (L.LLVMIsDeclaration(callee)) {
+         const char *name = air_name(callee, NULL);
+         if (!(air_starts(name, "air.sample_texture_") || air_starts(name, "air.read_texture_")) ||
+             L.LLVMGetNumArgOperands(user) < 2 || L.LLVMGetOperand(user, 0) != v)
+            return false;
+         for (unsigned i = 1; i < L.LLVMGetNumArgOperands(user); i++)
+            if (L.LLVMGetOperand(user, i) == v)
+               return false;
+         if (!t->k23_null)
+            t->k23_null = _mesa_pointer_set_create(t->mem);
+         _mesa_set_add(t->k23_null, user);
+         continue;
+      }
+      for (unsigned i = 0; i < L.LLVMGetNumArgOperands(user); i++) {
+         if (L.LLVMGetOperand(user, i) != v)
+            continue;
+         if (i >= L.LLVMCountParams(callee))
+            return false;
+         /* every live call of the helper passes the argument itself there */
+         set_foreach(insts, e) {
+            LLVMValueRef c = (LLVMValueRef)e->key;
+            if (L.LLVMGetInstructionOpcode(c) == OP_CALL && L.LLVMGetCalledValue(c) == callee &&
+                (i >= L.LLVMGetNumArgOperands(c) || air_k23_resolve_null(t, insts, entry, L.LLVMGetOperand(c, i)) != root))
+               return false;
+         }
+         if (!air_k23_null_texture(t, insts, entry, L.LLVMGetParam(callee, i), root, depth + 1))
+            return false;
+      }
+   }
+   return true;
 }
 
 static bool
@@ -6307,6 +7353,7 @@ air_dd_before_passes(struct air_tr *t)
    uint32_t nunsure = 0, nbufs = 0;   /* buffers whose block the translator may not type a runtime array; every buffer */
    uint32_t cnst = 0;                 /* round 17: unsized constant buffers of no structure (air_k17_kept_typing) */
    uint32_t layout_bufs = 0;          /* round 22: buffers with air.struct_type_info */
+   uint32_t layout_m0_not = 0;        /* round 23: ... of them, the ones whose first member is not air_k23_layout_raw_block's */
    /* round 16, part 1: the stage inputs the translator reads with an OpLoad of an Input variable, and whether every
     * argument is of a kind part 1 ports (a buffer or one of those inputs, none under a function constant) */
    struct set *k16_inputs = _mesa_pointer_set_create(t->mem), *k16_handles = _mesa_pointer_set_create(t->mem);
@@ -6349,7 +7396,10 @@ air_dd_before_passes(struct air_tr *t)
          bool used = false;
          /* round 21: the uses the port follows (air_k21_zero_uses) are not "used" */
          struct set *k21_done = k16_present == 0 && !value ? _mesa_pointer_set_create(t->mem) : NULL;
-         if (k16_present == 0 && !value && !air_k21_zero_uses(t, p.insts, k21_done, kp, kp, 0))
+         /* round 23, piece 3: a disabled texture sampled or read, here or in a helper (air_k23_null_texture) */
+         const bool null_tex = k16_present == 0 && !value && !strcmp(k16_kind, "air.texture") &&
+                               air_k23_null_texture(t, p.insts, f, kp, kp, 0);
+         if (k16_present == 0 && !value && !null_tex && !air_k21_zero_uses(t, p.insts, k21_done, kp, kp, 0))
             for (LLVMUseRef u = L.LLVMGetFirstUse(kp); u && !used; u = L.LLVMGetNextUse(u)) {
                LLVMValueRef user = L.LLVMGetUser(u);
                if (!_mesa_set_search(p.insts, user))
@@ -6420,20 +7470,25 @@ air_dd_before_passes(struct air_tr *t)
       if (strcmp(kind, "air.buffer"))
          continue;
       uint32_t bit = 0;
-      bool sized = false, layout = false;
+      bool sized = false, layout = false, layout_m0 = false;
       for (unsigned k = first; k < c; k++) {
          const char *key = air_md_string(ops[k]);
          uint64_t loc;
          if (key && !strcmp(key, "air.buffer_size"))
             sized = true;
-         if (key && !strcmp(key, "air.struct_type_info"))
+         if (key && !strcmp(key, "air.struct_type_info")) {
             layout = true;
+            /* round 23, piece 4: its first member a scalar or a structure (air_k23_layout_raw_block) */
+            layout_m0 = k + 1 < c && air_k23_layout_raw_block(t, ops[k + 1]);
+         }
          if (k + 1 < c && key && !strcmp(key, "air.location_index") && air_md_int(ops[k + 1], &loc) && loc < NVMTL_AIR_NIR_MAX_BUFFERS)
             bit = 1u << loc;
       }
       air_pre_or(p.ptr, param, bit);
       if (layout)
          layout_bufs |= bit;
+      if (layout && !layout_m0)
+         layout_m0_not |= bit;
       /* round 12: only an unsized device buffer is a block the translator surely gives a runtime array */
       if (bit && (sized || L.LLVMGetTypeKind(L.LLVMTypeOf(param)) != TY_POINTER ||
                   L.LLVMGetPointerAddressSpace(L.LLVMTypeOf(param)) != 1 || (nunsure & bit)))
@@ -6611,6 +7666,36 @@ air_dd_before_passes(struct air_tr *t)
    /* and the ones it surely does not keep: every access a field of the first element (no runtime array is walked:
     * lightfield_frag's calibration block, indexed only inside a member array), nothing that is not sure */
    t->pre_sure_not = nbufs & ~first_var & ~bad & ~sure;
+   /* round 23, piece 1: that rule is the translator's only where the block holds no runtime array (an access chain
+    * of a block that holds one, raw or wrapped, keeps the root when any of its indices is data, not only the runtime
+    * array's: kept_roots, data_dependent over every index). A written module of a load wider than the member its GEP
+    * points at (cross_member_widening_load_roots makes the buffer raw, struct { uint[] }) was decided not kept by it
+    * where the translator keeps it. So each such buffer is decided only where air_k23_no_rta types its block, the
+    * translator's own rule; a kernel's (KernMeta's pointees and byte buffers, not ported) is asked. */
+   {
+      const uint32_t r12 = t->pre_sure_not;
+      t->pre_sure_not = 0;
+      u_foreach_bit(b, r12) {
+         LLVMValueRef q = NULL;
+         unsigned nq = 0;
+         for (unsigned i = 0; i < params; i++)
+            if (air_pre_mask(p.ptr, L.LLVMGetParam(f, i)) == (1u << b))
+               q = L.LLVMGetParam(f, i), nq++;
+         const char *why = stage == 0 ? "a kernel" : "more than one parameter of the buffer";
+         LLVMTypeRef block = NULL;
+         if (stage != 0 && nq == 1 && air_k23_no_rta(t, f, q, &block, &why))
+            t->pre_sure_not |= 1u << b;
+         if (getenv("NVMTL_AIR_NIR_DEBUG") && (t->pre_wanted >> b & 1)) {
+            char *ts = ralloc_strdup(t->mem, "");
+            if (block)
+               air_k23_type_str(t, &ts, block, 0);
+            if (block)
+               fprintf(stderr, "air-nir: k23 buffer %u block %s: no runtime array (every GEP at its first element)\n", b, ts);
+            else
+               fprintf(stderr, "air-nir: k23 buffer %u at its first element, not typed: %s\n", b, why);
+         }
+      }
+   }
    /* round 16: the parts of the translator's decision ported (air_k16_*) */
    unsigned part = 0;
    /* round 17, part 5: the constant buffers the translator types as a runtime array and keeps, decided with the
@@ -6619,7 +7704,7 @@ air_dd_before_passes(struct air_tr *t)
    uint32_t kept = 0;
    t->pre_kept22 = 0;
    const uint32_t ported = air_k16_part1(&p, f, stage, k16_inputs, k16_handles, k16_ok && k16_args == params,
-                                         t->pre_wanted & ~t->pre_sure & ~kc, nbufs, kc, nbufs & ~nunsure & ~layout_bufs,
+                                         t->pre_wanted & ~t->pre_sure & ~kc, nbufs, kc, nbufs & ~nunsure & ~layout_m0_not,
                                          &kept, &part);
    t->pre_sure_not |= ported;
    t->pre_sure |= kept;
@@ -15937,6 +17022,37 @@ air_k18_value(const struct air_tr *t, LLVMValueRef v, bool *literal)
    const struct air_k18_val *s = air_k18_sub(t, v);
    *literal = s && s->k != K18_LOCAL;
    return s ? (s->k == K18_LOCAL ? s->local : NULL) : v;
+}
+
+/* round 23, piece 4 (air_k23_eval): v in the folding view: 1, an integer or bool literal (*out); 2, another value it
+ * stands for (*local); 3, a literal of another kind; 0, not folded */
+static int
+air_k23_k18_int(const struct air_tr *t, LLVMValueRef v, uint64_t *out, LLVMValueRef *local)
+{
+   if (t->k18 && v && _mesa_set_search(t->k18->zero, v)) {
+      *out = 0;
+      return 1;
+   }
+   if (t->k18 && v && t->k18->pre && _mesa_hash_table_search(t->k18->pre, v)) {
+      const struct air_k18_val *pv = _mesa_hash_table_search(t->k18->pre, v)->data;
+      if (pv && (pv->k == K18_BOOL || pv->k == K18_INT || pv->k == K18_SINT)) {
+         *out = pv->v;
+         return 1;
+      }
+      return 3;
+   }
+   const struct air_k18_val *sv = air_k18_sub(t, v);
+   if (!sv)
+      return 0;
+   if (sv->k == K18_BOOL || sv->k == K18_INT || sv->k == K18_SINT) {
+      *out = sv->v;
+      return 1;
+   }
+   if (sv->k == K18_LOCAL) {
+      *local = sv->local;
+      return 2;
+   }
+   return 3;
 }
 
 /* the buffers of a pointer select the fold folded to one of the entry's arguments: the argument's */

@@ -2066,6 +2066,113 @@ rk22d_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k23a (round 23, piece 1): RenderBox's Tables, a structure of two fixed arrays read through a select ------- */
+static uint32_t rk23_w[4];
+static uint16_t rk23_tab[2][64];
+static void
+rk23_tables(struct rrun *r)
+{
+   memset(rk23_w, 0, sizeof rk23_w);
+   rk23_w[0] = rnd() % 64;
+   rk23_w[1] = rnd() % 2;
+   for (unsigned a = 0; a < 2; a++)
+      for (unsigned i = 0; i < 64; i++)
+         rk23_tab[a][i] = f2h(0.25f + (float)(rnd() % 28) * 0.0625f);
+   r->fbuf[0] = rbuf(rk23_w, sizeof rk23_w);
+   r->fbuf[4] = rbuf(rk23_tab, sizeof rk23_tab);
+}
+static void
+rk23a_setup(struct rrun *r)
+{
+   setup_quad(r);
+   rk23_tables(r);
+}
+static bool
+rk23a_check(struct rrun *r)
+{
+   const unsigned ix = rk23_w[0] & 63u, m = rk23_w[1];
+   const float v[4] = { h2f(rk23_tab[m & 1u][ix]), h2f(rk23_tab[(m + 1u) & 1u][(ix + 1u) & 63u]), (float)ix, 1.0f };
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++)
+         if (!rwant(r, 0, px, py, v, 4, 1e-6f))
+            return false;
+   return true;
+}
+
+/* ---- r_k23b (round 23, piece 2): a texture and a sampler passed to a helper, beside piece 1's Tables ------------- */
+static void
+rk23b_setup(struct rrun *r)
+{
+   rt_setup(r);
+   rk23_tables(r);
+}
+static bool
+rk23b_check(struct rrun *r)
+{
+   const float k = h2f(rk23_tab[rk23_w[1] & 1u][rk23_w[0] & 63u]);
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const float u = px_u(px), w = px_w(py);
+         float v[4];
+         for (unsigned c = 0; c < 4; c++)
+            v[c] = h2f(f2h(h2f(f2h(rt_texel(r, (int)(u * 16), (int)(w * 16), c))) * k));
+         if (!rwant(r, 0, px, py, v, 4, 2e-3f))
+            return false;
+      }
+   return true;
+}
+
+/* ---- r_k23c (round 23, piece 3): a disabled texture passed to a helper that samples it under a state bit ---------- */
+static const struct fcset fc_k23c = { 2, { { 0, 1, { 0 } }, { 1, 4, { 0x00, 0x00, 0x00, 0x00 } } } };
+
+/* ---- r_k23d (round 23, piece 4): a raw buffer of segments searched through a pointer phi, kept ------------------ */
+static const struct fcset fc_k23d = { 1, { { 0, 4, { 0x00, 0x00, 0x00, 0x00 } } } };
+struct rk23d_seg { int32_t count; float recip_n, p1[2], p2[2], p3[2]; };
+static uint32_t rk23d_w[4];
+static struct rk23d_seg rk23d_segs[9];
+static void
+rk23d_setup(struct rrun *r)
+{
+   setup_quad(r);
+   memset(rk23d_w, 0, sizeof rk23d_w);
+   rk23d_w[0] = rnd() % 8;
+   memset(rk23d_segs, 0, sizeof rk23d_segs);
+   rk23d_segs[0].count = 8;
+   for (unsigned i = 0; i < 9; i++) {
+      if (i)
+         rk23d_segs[i].count = (int32_t)(2 * (i - 1));
+      rk23d_segs[i].recip_n = 0.5f + (float)(rnd() % 4) * 0.25f;
+      for (unsigned c = 0; c < 2; c++) {
+         rk23d_segs[i].p1[c] = (float)(int)(rnd() % 64) * 0.125f;
+         rk23d_segs[i].p2[c] = (float)(int)(rnd() % 64) * 0.125f;
+         rk23d_segs[i].p3[c] = (float)(int)(rnd() % 64) * 0.125f;
+      }
+   }
+   r->fbuf[0] = rbuf(rk23d_w, sizeof rk23d_w);
+   r->fbuf[1] = rbuf(rk23d_segs, sizeof rk23d_segs);
+}
+static bool
+rk23d_check(struct rrun *r)
+{
+   const int key = (int)(rk23d_w[0] & 255u);
+   int n = rk23d_segs[0].count;
+   unsigned p = 1;
+   while (n > 1) {
+      const int h = n >> 1;
+      const unsigned q = p + (unsigned)h;
+      const bool left = rk23d_segs[q].count > key;
+      p = left ? p : q;
+      n = left ? h : n - h;
+   }
+   const float v[4] = { rk23d_segs[p].p1[0] + rk23d_segs[p - 1].p3[0] * rk23d_segs[p].recip_n,
+                        rk23d_segs[p].p1[1] + rk23d_segs[p - 1].p3[1] * rk23d_segs[p].recip_n, 0.0f, 1.0f };
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++)
+         if (!rwant(r, 0, px, py, v, 4, 1e-5f))
+            return false;
+   return true;
+}
+
 /* ---- r_k18c (round 18): a device buffer passed to a helper with branches, whose buffer part 2 of the port decides -- */
 
 static float rk18c_s[5][4], rk18c_w[2][4];
@@ -3674,6 +3781,30 @@ static const struct rtest rtests[] = {
      "buffer; the middle's offset is data, so the translator keeps the stops a storage-buffer descriptor, and with "
      "round 22's piece 1 the road decides it kept and reads it through its descriptor (no SPIR-V made: "
      "PLUGIN_RUN_NO_SPIRV=1)", .road = true },
+   { "r_k23a", "r_k23a", "rk23a_vs", "rk23a_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL,
+     rk23a_setup, rk23a_check, "1e-6 (halves); RenderBox's Gradient::color_out shape: a structure of two fixed arrays "
+     "of halves (its Tables) passed to a helper that picks one by a run-time mode (a select of two pointers) and reads "
+     "it at an index from data; the translator types the block as the structure itself (no runtime array), so it never "
+     "keeps it, and with round 23's piece 1 the road types it the same way and decides it (no SPIR-V made: "
+     "PLUGIN_RUN_NO_SPIRV=1)", .road = true },
+   { "r_k23b", "r_k23b", "rk23b_vs", "rk23b_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL,
+     rk23b_setup, rk23b_check, "2e-3 (a half product); RenderBox's alpha_effect shape: a texture and a sampler the "
+     "fragment passes to a helper Apple's compiler does not inline, which samples it, beside piece 1's Tables; the "
+     "emitter passes the handles and inlines the helper, so its sample is the entry's own, and with round 23's piece 2 "
+     "the road reads the helper's parameters as the entry's texture and sampler and decides the buffer (no SPIR-V "
+     "made: PLUGIN_RUN_NO_SPIRV=1)", .road = true },
+   { "r_k23c", "r_k23c", "rk23c_vs", "rk23c_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_k23c, NULL,
+     rk23b_setup, rk23b_check, "2e-3 (a half product); RenderBox's primitive_image shape: a noise texture a function "
+     "constant leaves out, passed with the image texture to a helper that samples it only under a bit of a state "
+     "another constant gives, beside piece 1's Tables; the translator folds the disabled texture's sample to a null "
+     "result (no data), and with round 23's piece 3 the road follows it into the helper and decides the buffer (no "
+     "SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", .road = true },
+   { "r_k23d", "r_k23d", "rk23d_vs", "rk23d_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_k23d, NULL,
+     rk23d_setup, rk23d_check, "1e-5 (a product and a sum); RenderBox's path vertex stages, as a fragment: a buffer of "
+     "segments a helper reads both as segments and as float2 pairs (raw), searched through a pointer phi and its "
+     "select recurrence, the reading picked by a bit of a state a function constant gives; the search survives and its "
+     "middle's offset is data, so the translator keeps the segments, and with round 23's piece 4 the road decides the "
+     "same and reads them through their descriptor (no SPIR-V made: PLUGIN_RUN_NO_SPIRV=1)", .road = true },
    { "r_k18c", "r_k18c", "rk18c_vs", "rk18c_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk18c_setup,
      rk18c_check, "1e-6 (exact sums); a device buffer passed, as the entry's argument itself, to a helper with branches "
      "and a loop (not inlined by Apple's compiler) that reads it at the loop's counter and a constant: the emitter passes "
