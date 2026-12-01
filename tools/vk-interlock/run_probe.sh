@@ -16,11 +16,13 @@
 #   2  SET_PIXEL_SHADER_INTERLOCK_CONTROL (0x1224 of the 3D class, clb197.h on) alone, four values
 #   3  the shader header's READS_INTERLOCK_TICKET alone, without and with the method
 #   4  the ordering ticket read at begin (S2R 0x0f), without and with the method; the tickets are printed
+#   5  (plan-2) the tickets fragment by fragment by quad, partial coverage, the 16-bit wrap, 4x MSAA, the dispenser, and
+#      plan-1's wait with its words in device-local and host-visible memory
 # The script stops at the first run that ends in a GPU fault or a timeout (exit 3 of the program, or the 30 s limit) and
 # says which. Its output is the result: nothing here passes or fails.
 #
 # Environment: PROBE_VULKAN_INCLUDE the Vulkan headers (default: the Mesa tree next to NVK.dylib in build_nvk.sh's out
-# dir); PROBE_WORK the folder for the binary (default: a temporary folder); PROBE_STAGES (default "0 1 2 3 4").
+# dir); PROBE_WORK the folder for the binary (default: a temporary folder); PROBE_STAGES (default "0 1 2 3 4 5").
 set -u
 NVK=${1:?usage: run_probe.sh NVK.dylib [PROBE_NVK.dylib]}
 PROBE=${2:-}
@@ -30,7 +32,7 @@ VKINC=${PROBE_VULKAN_INCLUDE:-$(cd "$(dirname "$NVK")" && pwd)/mesa/include}
 W=${PROBE_WORK:-$(mktemp -d)}
 mkdir -p "$W"
 cc -O1 -g -I"$VKINC" -o "$W/interlock_probe" "$HERE/interlock_probe.c" || { echo "run_probe.sh: interlock_probe does not build" >&2; exit 2; }
-STAGES=${PROBE_STAGES:-0 1 2 3 4}
+STAGES=${PROBE_STAGES:-0 1 2 3 4 5}
 
 # one run: a label, the library, the environment (as VAR=value words), the program's run names
 one() {
@@ -66,5 +68,13 @@ if has 4; then
   one "stage 4: the ticket read" "$PROBE" "NVK_PROBE_INTERLOCK=1 NAK_PROBE_INTERLOCK=3" lock-tickets lock-sum lock-hash lock-disjoint
   one "stage 4: the ticket read and the control method (2)" "$PROBE" "NVK_PROBE_INTERLOCK=1 NAK_PROBE_INTERLOCK=3 NVK_PROBE_INTERLOCK_CTRL=2" lock-tickets lock-sum lock-hash lock-disjoint
   one "stage 4: the ticket read and the control method (6, 8x8 tiles)" "$PROBE" "NVK_PROBE_INTERLOCK=1 NAK_PROBE_INTERLOCK=3 NVK_PROBE_INTERLOCK_CTRL=6" lock-tickets lock-sum lock-hash
+fi
+if has 5; then
+  # plan-2: the tickets fragment by fragment (by quad), the runs an ordering must pass, and plan-1's wait where it can be
+  # exact, its words in device-local memory and then host-visible
+  one "stage 5: the tickets by quad, control 6" "$PROBE" "NVK_PROBE_INTERLOCK=1 NAK_PROBE_INTERLOCK=3 NVK_PROBE_INTERLOCK_CTRL=6 PROBE_TS=2 PROBE_REPEAT=1" rec-partial rec-rects rec-full rec-wrap order-rects order-partial order-wrap order-msaa
+  one "stage 5: the tickets by quad, control 6, dispenser 0:100" "$PROBE" "NVK_PROBE_INTERLOCK=1 NAK_PROBE_INTERLOCK=3 NVK_PROBE_INTERLOCK_CTRL=6 NVK_PROBE_TICKET=0:100 PROBE_TS=2 PROBE_REPEAT=2 PROBE_ANALYSE_ALL=1" rec-partial rec-full
+  one "stage 5: plan-1's wait, device-local words" "$PROBE" "NVK_PROBE_INTERLOCK=1 NAK_PROBE_INTERLOCK=3 NVK_PROBE_INTERLOCK_CTRL=6" w1-full w1-msaa
+  one "stage 5: plan-1's wait, host-visible words" "$PROBE" "NVK_PROBE_INTERLOCK=1 NAK_PROBE_INTERLOCK=3 NVK_PROBE_INTERLOCK_CTRL=6 PROBE_WORDS=host" w1-full w1-msaa
 fi
 echo "=== all stages ran"
