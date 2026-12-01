@@ -2957,6 +2957,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     }
     NSError *le = nil; id<MTLFunction> kfn = nvmtl_link_kernel(d, &le);
     if (!kfn) { if (err) *err = le; if (r) *r = nil; return nil; }
+    id<MTLFunction> const linkedFrom = kfn;   // what the link made (the descriptor's function when nothing was linked)
     MTLStageInputOutputDescriptor *stageIn = NVMTL_SINCE(10.12, MTLStageInputOutputDescriptor *, d.stageInputDescriptor, nil);
     if (stageIn && [(id)kfn isKindOfClass:[NVMTLFunction class]]) {
         NSError *se = nil; NVMTLFunction *sf = nvmtl_kernel_with_stage_in((NVMTLFunction *)kfn, stageIn, &se);
@@ -2971,7 +2972,10 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
         ((NVMTLComputePipelineState *)ps)->_askT = NVMTL_SINCE(10.14, NSUInteger, d.maxTotalThreadsPerThreadgroup, 0);
         ((NVMTLComputePipelineState *)ps)->_reqTG = nvmtl_desc_size(d, @selector(requiredThreadsPerThreadgroup));
         ((NVMTLComputePipelineState *)ps)->_label = [d.label copy]; }
-    if (r) *r = ps ? (MTLComputePipelineReflection *)nvmtl_compute_reflection(kfn) : nil;
+    // a kernel linked with visible or private functions is reflected as the descriptor's function (Metal's reflection of
+    // the pipeline is its kernel's arguments, the table among them), not as the linked module made from it
+    id<MTLFunction> reflFn = (linkedFrom != d.computeFunction && !stageIn && [(id)d.computeFunction isKindOfClass:[NVMTLFunction class]]) ? d.computeFunction : kfn;
+    if (r) *r = ps ? (MTLComputePipelineReflection *)nvmtl_compute_reflection(reflFn) : nil;
     return ps;
 }
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o

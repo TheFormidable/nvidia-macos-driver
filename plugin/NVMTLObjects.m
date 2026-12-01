@@ -3334,18 +3334,42 @@ static NSArray *nvmtl_stage_in_arguments(MTLRenderPipelineDescriptor *d)
     }];
     return out;
 }
+static NSArray *nvmtl_reflection_arguments(NVMTLFunction *fn);
 id nvmtl_render_reflection(MTLRenderPipelineDescriptor *d)
 {
     NVMTLRenderPipelineReflection *r = [NVMTLRenderPipelineReflection new];
-    r->_v = [nvmtl_stage_in_arguments(d) arrayByAddingObjectsFromArray:nvmtl_arguments_for_function((NVMTLFunction *)d.vertexFunction)];
-    r->_f = nvmtl_arguments_for_function((NVMTLFunction *)d.fragmentFunction);
+    r->_v = [nvmtl_stage_in_arguments(d) arrayByAddingObjectsFromArray:nvmtl_reflection_arguments((NVMTLFunction *)d.vertexFunction)];
+    r->_f = nvmtl_reflection_arguments((NVMTLFunction *)d.fragmentFunction);
     return r;
+}
+/* The arguments a pipeline's reflection hands out: the function's, with a visible function table argument (its AIR says
+   air.visible_function_table) as a table binding at its index, as Metal reflects it, instead of the buffer the shader
+   reads it through. Metal's debug layer checks each dispatch's bindings against this reflection; with the buffer it
+   found the bound table wrong ("incorrect Buffer binding at index 3 for t[0]", vft_k, vft_h, vft_tex: plan-1). The
+   function's own argument list, which the encoders read, is not changed. */
+static NSArray *nvmtl_reflection_arguments(NVMTLFunction *fn)
+{
+    NSArray *args = nvmtl_arguments_for_function(fn);
+    if (![(id)fn isKindOfClass:[NVMTLFunction class]]) return args;
+    NSDictionary *names = nvmtl_air_names(fn)[@"args"];
+    NSMutableArray *out = nil;
+    for (NSUInteger i = 0; i < args.count; i++) {
+        NVMTLArgument *a = args[i];
+        NSString *vname = a->_type == MTLBindingTypeBuffer ? names[[NSString stringWithFormat:@"vft:%lu", (unsigned long)a->_index]] : nil;
+        if (!vname) continue;
+        if (!out) out = [args mutableCopy];
+        NVMTLArgument *t = [NVMTLArgument new];
+        t->_type = MTLBindingTypeVisibleFunctionTable; t->_index = a->_index; t->_active = a->_active; t->_arrayLength = 1;
+        t->_access = MTLBindingAccessReadOnly; t->_name = vname;
+        out[i] = t;
+    }
+    return out ?: args;
 }
 void nvmtl_gl_tag_compute_reflection(id r, id fn);
 id nvmtl_compute_reflection(id<MTLFunction> fn)
 {
     NVMTLComputePipelineReflection *r = [NVMTLComputePipelineReflection new];
-    r->_a = nvmtl_arguments_for_function((NVMTLFunction *)fn);
+    r->_a = nvmtl_reflection_arguments((NVMTLFunction *)fn);
     nvmtl_gl_tag_compute_reflection(r, fn);
     return r;
 }

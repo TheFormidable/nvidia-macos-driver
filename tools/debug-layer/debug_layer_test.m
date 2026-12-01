@@ -14,7 +14,12 @@
 //              NVMTL_AIR_NIR) the frontend's reflection, with NVMTL_AIR_NIR=0 the translator's
 //   commit     a committed command buffer answers isCommitted (it answered NO: "waitUntilCompleted on uncommitted
 //              command buffer" after every commit)
+//   vft        (plan-2) a kernel linked with visible functions (dl_vft.metal, METALLIB2): through the layer the pipeline's
+//              reflection names its table argument as a visible function table at its index (it was the linked
+//              kernel's 8-byte buffer: "incorrect Buffer binding at index 3 for t[0]" at every dispatch), and a
+//              dispatch through the layer with the table bound gives the CPU's values
 // One line per check, "pass N fail M" at the end; exit 1 when one fails. Its debug-layer messages go to stderr.
+// Usage: debug_layer_test PLUGIN NVK.dylib METALLIB OUTDIR [METALLIB2] (METALLIB2: dl_vft.metal's; without it no vft check)
 // Build: clang -fobjc-arc -framework Foundation -framework Metal -framework IOKit -o debug_layer_test debug_layer_test.m
 // (tools/debug-layer/run.sh compiles dl_types.metal and runs it on both roads).
 #import <Foundation/Foundation.h>
@@ -127,6 +132,74 @@ int main(int argc, char **argv)
    }
    check("textypes", ps && seen == 9 && !bad, "%d texture arguments, %d of another type (index:type, ! wrong):%s%s%s", seen, bad, got,
          ps ? "" : " - no pipeline: ", ps ? "" : (e.localizedDescription.UTF8String ?: (fn ? "?" : lib ? "no function" : "no library")));
+   /* vft (plan-2) */
+   if (argc >= 6) {
+      NSError *ve = nil;
+      id<MTLLibrary> vl = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(argv[5])] error:&ve];
+      id<MTLFunction> kf = [vl newFunctionWithName:@"dl_vft"], fa = [vl newFunctionWithName:@"dl_a"], fb = [vl newFunctionWithName:@"dl_b"];
+      MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+      cd.computeFunction = kf;
+      MTLLinkedFunctions *lfs = [MTLLinkedFunctions linkedFunctions];
+      lfs.functions = fa && fb ? @[ fa, fb ] : @[];
+      cd.linkedFunctions = lfs;
+      MTLComputePipelineReflection *vr = nil;
+      id<MTLComputePipelineState> vps = kf && fa && fb ? [dev newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo reflection:&vr error:&ve] : nil;
+      long ttype = -1, btype = -1; const char *tname = "-";
+      for (id<MTLBinding> a in vr.bindings) if (a.index == 3 && a.type != MTLBindingTypeTexture && a.type != MTLBindingTypeSampler) { ttype = (long)a.type; tname = a.name.UTF8String ?: "?"; }
+      {  /* the plugin's own answer, without the layer */
+         MTLComputePipelineReflection *br = nil; NSError *be2 = nil;
+         id<MTLLibrary> bl = [base newLibraryWithURL:[NSURL fileURLWithPath:@(argv[5])] error:&be2];
+         MTLComputePipelineDescriptor *bd = [MTLComputePipelineDescriptor new];
+         bd.computeFunction = [bl newFunctionWithName:@"dl_vft"];
+         MTLLinkedFunctions *bfs = [MTLLinkedFunctions linkedFunctions];
+         id<MTLFunction> ba = [bl newFunctionWithName:@"dl_a"], bb = [bl newFunctionWithName:@"dl_b"];
+         bfs.functions = ba && bb ? @[ ba, bb ] : @[];
+         bd.linkedFunctions = bfs;
+         id<MTLComputePipelineState> bps = bd.computeFunction && ba && bb ? [base newComputePipelineStateWithDescriptor:bd options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo reflection:&br error:&be2] : nil;
+         for (id<MTLBinding> a in br.bindings) if (a.index == 3 && a.type != MTLBindingTypeTexture && a.type != MTLBindingTypeSampler) btype = (long)a.type;
+         printf("vft-base   the plugin's own reflection (no layer): table argument type %ld%s\n", btype, bps ? "" : " (no pipeline)");
+      }
+      check("vft-refl", vps && ttype == MTLBindingTypeVisibleFunctionTable, "the table argument at index 3: type %ld (%s; %d is a visible function table), name %s%s%s",
+            ttype, ttype == MTLBindingTypeBuffer ? "a buffer" : ttype == MTLBindingTypeVisibleFunctionTable ? "a visible function table" : "?",
+            (int)MTLBindingTypeVisibleFunctionTable, tname, vps ? "" : " - no pipeline: ", vps ? "" : (ve.localizedDescription.UTF8String ?: "?"));
+      /* a dispatch through the layer: out[i] = t[sel[i]](in[i], i) + t[1](in[i], 0), slots a b */
+      bool ok = false; char why[160] = "no pipeline or table (nothing dispatched)";
+      id<MTLVisibleFunctionTable> tab = nil;
+      if (vps) {
+         MTLVisibleFunctionTableDescriptor *td2 = [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
+         td2.functionCount = 2;
+         tab = [vps newVisibleFunctionTableWithDescriptor:td2];
+         id<MTLFunctionHandle> ha = [vps functionHandleWithFunction:fa], hb = [vps functionHandleWithFunction:fb];
+         if (tab && ha && hb) { [tab setFunction:ha atIndex:0]; [tab setFunction:hb atIndex:1]; } else tab = nil;
+      }
+      if (vps && tab) {
+         enum { N = 64 };
+         id<MTLBuffer> bo = [dev newBufferWithLength:N * 4 options:MTLResourceStorageModeShared], bi = [dev newBufferWithLength:N * 4 options:MTLResourceStorageModeShared],
+                       bs = [dev newBufferWithLength:N * 4 options:MTLResourceStorageModeShared];
+         float *in = bi.contents; uint32_t *sel = bs.contents;
+         for (int i = 0; i < N; i++) { in[i] = (float)i * 0.5f; sel[i] = (uint32_t)(i & 1); }
+         memset(bo.contents, 0, N * 4);
+         id<MTLCommandQueue> cq = [dev newCommandQueue];
+         id<MTLCommandBuffer> cb = [cq commandBuffer];
+         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+         [ce setComputePipelineState:vps];
+         [ce setBuffer:bo offset:0 atIndex:0]; [ce setBuffer:bi offset:0 atIndex:1]; [ce setBuffer:bs offset:0 atIndex:2];
+         [ce setVisibleFunctionTable:tab atBufferIndex:3];
+         [ce dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(N, 1, 1)];
+         [ce endEncoding];
+         [cb commit];
+         [cb waitUntilCompleted];
+         const float *o = bo.contents; int bad = 0, first = -1;
+         for (int i = 0; i < N; i++) {
+            const float x = in[i], w = (sel[i] ? x - (float)i : x * 2.0f + 1.0f) + x;   /* t[1](x, 0) = x - 0 */
+            if (fabsf(o[i] - w) > 1e-5f) { bad++; if (first < 0) first = i; }
+         }
+         ok = cb.status == MTLCommandBufferStatusCompleted && !bad;
+         snprintf(why, sizeof why, "status %ld, %d of %d values wrong%s", (long)cb.status, bad, N, bad ? " (first shown in the driver log)" : "");
+         if (first >= 0) printf("vft-run    value %d: %g\n", first, o[first]);
+      }
+      check("vft-run", ok, "a dispatch through the layer with the table bound: %s (the layer's messages on stderr)", why);
+   }
    /* commit */
    {
       id<MTLCommandQueue> cq = [base newCommandQueue];

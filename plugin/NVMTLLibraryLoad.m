@@ -2392,6 +2392,86 @@ static void nvmtl_air_plain_struct(NSDictionary *nodes, NSString *node, NSIntege
     }
     if (ms.count) plain[@(loc)] = ms;
 }
+/* Plan-2 (Metal's debug layer): which parameters of an AIR text's functions are visible function tables. The library's
+   text carries a kernel's table as an 8-byte air.buffer (the translator's form for the link), so the metadata no
+   longer says so. In a linked kernel's text the table's calls go through the link's dispatcher named after the
+   parameter; before the link the parameter is the first operand of a table intrinsic in its function, or is handed to
+   a defined function whose parameter is one (vft_h's helper). nvmtl_air_param_is_table answers, for the argument
+   metadata line of fname's parameter (its first number), whether it is such a parameter. Text only, cached per text. */
+static NSDictionary *nvmtl_air_table_params(NSString *ll)
+{
+    static NSCache *cache; static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSCache new]; cache.countLimit = 64; });
+    NSDictionary *hit = [cache objectForKey:ll]; if (hit) return hit;
+    NSMutableDictionary *params = [NSMutableDictionary new], *bodies = [NSMutableDictionary new], *found = [NSMutableDictionary new];
+    NSString *cur = nil; NSMutableString *body = nil;
+    for (NSString *line in [ll componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"define "]) {
+            NSRange at = [line rangeOfString:@" @"], op = at.location == NSNotFound ? at : [line rangeOfString:@"(" options:0 range:NSMakeRange(at.location, line.length - at.location)];
+            if (op.location == NSNotFound) continue;
+            cur = [[line substringWithRange:NSMakeRange(at.location + 2, op.location - at.location - 2)] stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\""]];
+            NSMutableArray *names = [NSMutableArray new]; int depth = 0; NSUInteger start = op.location + 1;
+            for (NSUInteger i = op.location + 1; i < line.length; i++) {   // the parameter list: each one's last token
+                unichar c = [line characterAtIndex:i];
+                if (c == '(') depth++;
+                else if ((c == ',' && !depth) || (c == ')' && !depth--)) {
+                    NSArray *w = [[line substringWithRange:NSMakeRange(start, i - start)] componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                    NSString *last = w.lastObject; [names addObject:[last hasPrefix:@"%"] ? last : @""];
+                    start = i + 1;
+                    if (c == ')') break;
+                }
+            }
+            params[cur] = names; body = [NSMutableString new]; bodies[cur] = body; found[cur] = [NSMutableIndexSet new];
+            continue;
+        }
+        if (cur && [line hasPrefix:@"}"]) { cur = nil; continue; }
+        if (cur) { [body appendString:line]; [body appendString:@"\n"]; }
+    }
+    static NSArray *intr; static dispatch_once_t o2;
+    dispatch_once(&o2, ^{ intr = @[@"@air.get_function_pointer_visible_function_table(", @"@air.get_size_visible_function_table(", @"@air.is_null_visible_function_table("]; });
+    for (int round = 0, changed = 1; changed && round < 8; round++) {
+        changed = 0;
+        for (NSString *f in bodies) {
+            NSArray *names = params[f]; NSMutableIndexSet *set = found[f];
+            for (NSString *l in [bodies[f] componentsSeparatedByString:@"\n"]) {
+                NSRange call = [l rangeOfString:@" @"]; if (call.location == NSNotFound) continue;
+                NSRange op = [l rangeOfString:@"(" options:0 range:NSMakeRange(call.location, l.length - call.location)]; if (op.location == NSNotFound) continue;
+                NSString *callee = [l substringWithRange:NSMakeRange(call.location + 2, op.location - call.location - 2)];
+                BOOL isIntr = NO; for (NSString *x in intr) isIntr |= [l rangeOfString:x].location != NSNotFound && [x hasPrefix:[@"@" stringByAppendingString:callee]];
+                NSIndexSet *calleeSet = found[callee];
+                if (!isIntr && !calleeSet.count) continue;
+                NSMutableArray *ops = [NSMutableArray new]; int depth = 0; NSUInteger start = op.location + 1;
+                for (NSUInteger i = op.location + 1; i < l.length; i++) {
+                    unichar c = [l characterAtIndex:i];
+                    if (c == '(') depth++;
+                    else if ((c == ',' && !depth) || (c == ')' && !depth--)) {
+                        NSArray *w = [[l substringWithRange:NSMakeRange(start, i - start)] componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                        [ops addObject:w.lastObject ?: @""]; start = i + 1;
+                        if (c == ')') break;
+                    }
+                }
+                for (NSUInteger j = 0; j < ops.count; j++) {
+                    if (!(isIntr ? j == 0 : [calleeSet containsIndex:j])) continue;
+                    NSUInteger pi = [names indexOfObject:ops[j]];
+                    if (pi != NSNotFound && ![set containsIndex:pi]) { [set addIndex:pi]; changed = 1; }
+                }
+            }
+        }
+    }
+    [cache setObject:found forKey:ll];
+    return found;
+}
+static BOOL nvmtl_air_param_is_table(NSString *ll, NSString *fname, NSString *metaLine)
+{
+    NSRange r = [metaLine rangeOfString:@"!{i32 "]; if (r.location == NSNotFound) return NO;
+    const NSInteger pi = [[metaLine substringFromIndex:r.location + r.length] integerValue];
+    // a linked kernel: the link's dispatcher of the table that was parameter pi (the translator's
+    // "metal2vulkan.linked.table.p<parameter>.dispatch.<n>", linked_functions.rs)
+    if ([ll rangeOfString:[NSString stringWithFormat:@"@metal2vulkan.linked.table.p%ld.", (long)pi]].location != NSNotFound) return YES;
+    if ([ll rangeOfString:@"_visible_function_table("].location == NSNotFound) return NO;
+    NSIndexSet *set = nvmtl_air_table_params(ll)[fname];
+    return pi >= 0 && [set containsIndex:(NSUInteger)pi];
+}
 NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
 {
     if (!fn) return nil;
@@ -2427,6 +2507,9 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
             if ([line rangeOfString:@"!\"air.buffer\""].location != NSNotFound || [line rangeOfString:@"!\"air.indirect_buffer\""].location != NSNotFound) kind = @"buffer";
             else if ([line rangeOfString:@"!\"air.texture\""].location != NSNotFound) kind = @"texture";
             else if ([line rangeOfString:@"!\"air.sampler\""].location != NSNotFound) kind = @"sampler";
+            // plan-2: a visible function table argument (visible_function_table<...> [[buffer(n)]]): the pipeline
+            // reflection names it as a table, not as the 8-byte buffer the shader reads it through
+            else if ([line rangeOfString:@"!\"air.visible_function_table\""].location != NSNotFound) kind = @"vft";
             else continue;
             NSInteger loc = nvmtl_air_i32_after(line, @"air.location_index");
             NSString *name = nvmtl_air_quoted_after(line, @"air.arg_name", 0);
@@ -2434,6 +2517,9 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
             NSString *k = [NSString stringWithFormat:@"%@:%ld", kind, (long)loc];
             args[k] = name;
             NSString *tn = nvmtl_air_quoted_after(line, @"air.arg_type_name", 0); if (tn) types[k] = tn;
+            // a table the library's text already carries as an 8-byte buffer: the parameter the table intrinsics read
+            if ([kind isEqualToString:@"buffer"] && ([tn hasPrefix:@"visible_function_table"] || nvmtl_air_param_is_table(ll, fname, line)))
+                args[[NSString stringWithFormat:@"vft:%ld", (long)loc]] = name;
             if ([kind isEqualToString:@"buffer"]) {
                 NSString *st = nvmtl_air_node_after(line, @"air.struct_type_info", 0, NULL);
                 if (st) nvmtl_air_walk_struct(nodes, st, [NSString stringWithFormat:@"%ld", (long)loc], members, types, [NSMutableSet new]);
