@@ -393,6 +393,11 @@ BOOL nvmtl_air_grid_only(NVMTLFunction *fn);
 @interface NVMTLComputeCommandEncoder () { @public NSString *_label; } @end
 @interface NVMTLBlitCommandEncoder () { @public NSString *_label; } @end
 @interface NVMTLAccelerationStructureCommandEncoder () { @public NSString *_label; } @end
+/* a primitive structure's one-instance top level over itself (NVMTLObjects.m nvmtlRebuildWrapper): what a kernel's slot
+ * holds when the structure is bound to it, since a ray query starts from a top level */
+@interface NVMTLAccelerationStructure () { @public nvk_accel _wrap; nvk_buffer _wrapInst, _wrapScratch; NVMTLBuffer *_wrapB; uint32_t _wrapIft; BOOL _wrapFailed, _wrapBuilt; }
+- (BOOL)nvmtlRebuildWrapper:(NVMTLCommandBuffer *)cb;
+@end
 @interface NVMTLHeap () { @public MTLHazardTrackingMode _hazard; } @end
 // hazard model (nvmtl_hazard.h): which buffer slots and textures each stage of a pipeline writes, from its reflection
 @interface NVMTLRenderPipelineState () { @public int _hzReady; uint32_t _hzBuf[2]; uint64_t _hzTex[2][2]; } @end

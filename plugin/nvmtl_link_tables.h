@@ -1578,6 +1578,101 @@ static int nvlt_linked_module(const char *ll, const char *stage, const struct nv
     return rc == NVMTL_LINK_REFS_OK ? NVMTL_LINK_TABLES_OK : NVMTL_LINK_TABLES_DECLINE;
 }
 
+/* ift_runtime.rs split_top: at ',' outside ( { < [, the depth signed; parts trimmed; an empty last part dropped */
+static void nvlt_split_signed(struct nvtr_s t, struct nvlt_parts *out)
+{
+    out->n = 0;
+    long depth = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < t.n; i++) {
+        const char c = t.p[i];
+        if (c == '(' || c == '{' || c == '<' || c == '[') depth++;
+        else if (c == ')' || c == '}' || c == '>' || c == ']') depth--;
+        if (c == ',' && depth == 0) { nvlt_parts_add(out, nvtr_trim(nvtr_mk(t.p + start, i - start))); start = i + 1; }
+    }
+    struct nvtr_s last = nvtr_trim(nvtr_mk(t.p + start, t.n - start));
+    if (last.n) nvlt_parts_add(out, last);
+}
+/* meta/intersections.rs AirIntersectionFamily::parse on "air.intersect.<tags>": its argument_count and
+ * intersection_table_argument_index; 0 where the parse is an error */
+static int nvlt_isect_family(struct nvtr_s tags, size_t *count, size_t *table)
+{
+    if (!tags.n) return 0;
+    int ifb = 0, inst = 0, tri = 0, curve = 0, world = 0, user = 0, pm = 0, im = 0, ext = 0;
+    for (size_t at = 0;;) {
+        size_t e = at;
+        while (e < tags.n && tags.p[e] != '.') e++;
+        struct nvtr_s tok = nvtr_mk(tags.p + at, e - at);
+        if (nvtr_eq(tok, "intersection_function_buffer") && !ifb) ifb = 1;
+        else if (nvtr_eq(tok, "instancing") && !inst) inst = 1;
+        else if (nvtr_eq(tok, "multi_level_instancing") && !inst) inst = 2;
+        else if (nvtr_eq(tok, "triangle_data") && !tri) tri = 1;
+        else if (nvtr_eq(tok, "curve_data") && !curve) curve = 1;
+        else if (nvtr_eq(tok, "world_space_data") && !world) world = 1;
+        else if (nvtr_eq(tok, "user_data") && !user) user = 1;
+        else if (nvtr_eq(tok, "primitive_motion") && !pm) pm = 1;
+        else if (nvtr_eq(tok, "instance_motion") && !im) im = 1;
+        else if (nvtr_eq(tok, "extended_limits") && !ext) ext = 1;
+        else return 0;
+        if (e >= tags.n) break;
+        at = e + 1;
+    }
+    if ((user && !ifb) || (im && !inst) || (world && !inst)) return 0;
+    *count = 18 + (inst == 1 ? 2 : inst == 2 ? 5 : 0) + (size_t)ifb * 4 + (size_t)(pm || im) + (size_t)user;
+    *table = 5 + (size_t)(inst != 0) + (size_t)(pm || im);
+    return 1;
+}
+/* rewrite_runtime_intersection_tables over the entry [def, end): 1 when every intersection in it passes the null
+ * intersection function table (the call is left as it is, and with none rewritten the text comes back unchanged); 0
+ * for any other intersection (a real table, motion or curve tags, a family that does not parse, an operand count that
+ * is not the family's), which the translator then links or refuses with its own message. MetalAbyss rayOracle (an
+ * intersector<triangle_data> on a primitive acceleration structure, no table) reached the translator only because its
+ * null table reads as a table to nvmtl_air_reads_function_table. */
+static int nvlt_null_table_intersects(const char *def, const char *end)
+{
+    struct nvlt_parts args = { 0 };
+    int ok = 1;
+    for (const char *p = def; p < end && ok;) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        const size_t n = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        struct nvtr_s l = nvtr_mk(p, n);
+        p = nl ? nl + 1 : end;
+        if (l.p == def) continue;
+        const long call_at = nvtr_find(l, "@air.intersect.");
+        if (call_at < 0 || !nvtr_has(l, "call ")) continue;
+        struct nvtr_s after = nvlr_sub(l, (size_t)call_at);
+        const long open = nvtr_chr(after, '(');
+        if (open < 0) { ok = 0; break; }
+        const size_t name_end = (size_t)call_at + (size_t)open;
+        struct nvtr_s tags = nvtr_mk(l.p + call_at + strlen("@air.intersect."), name_end - (size_t)call_at - strlen("@air.intersect."));
+        if (nvtr_has(tags, "motion") || nvtr_has(tags, "curve")) { ok = 0; break; }
+        const long close = nvlr_rfind(l, ")");
+        if (close < 0 || (size_t)close < name_end + 1) { ok = 0; break; }
+        nvlt_split_signed(nvtr_mk(l.p + name_end + 1, (size_t)close - name_end - 1), &args);
+        size_t want, table;
+        if (args.oom || !nvlt_isect_family(tags, &want, &table) || args.n != want) { ok = 0; break; }
+        struct nvtr_s v = nvlt_value(args.v[table]);
+        if (nvtr_eq(v, "null")) continue;
+        /* defining_line: the entry's first line that starts (after its indent) with "<value> = " */
+        int is_null = 0;
+        if (v.n) {
+            for (const char *q = def; q < end;) {
+                const char *qn = memchr(q, '\n', (size_t)(end - q));
+                const size_t qlen = qn ? (size_t)(qn - q) : (size_t)(end - q);
+                struct nvtr_s d = nvtr_trim_start(nvtr_mk(q, qlen));
+                q = qn ? qn + 1 : end;
+                if (d.n >= v.n + 3 && !memcmp(d.p, v.p, v.n) && !memcmp(d.p + v.n, " = ", 3)) {
+                    is_null = nvtr_has(d, "@air.get_null_intersection_function_table");
+                    break;
+                }
+            }
+        }
+        if (!is_null) ok = 0;
+    }
+    free(args.v);
+    return ok;
+}
+
 /* specialize_runtime_table_module: the linked text (*out, malloc'd), or NVMTL_LINK_TABLES_DECLINE (the translator links
  * it, and gives its own error where it has one) */
 static int nvmtl_link_tables_text(const char *ll, const char *stage, const char *const *rsyms, const char *const *rmods, size_t nref,
@@ -1595,8 +1690,9 @@ static int nvmtl_link_tables_text(const char *ll, const char *stage, const char 
     const int from_body = ok && !nidx && strstr(ll, "@air.get_function_pointer_visible_function_table(") != NULL;
     char *rewritten = NULL;
     if (ok) ok = nvlt_rewrite_lookups(ll, entry, idx, nidx, from_body, &rewritten);
-    /* rewrite_runtime_intersection_tables: an entry with an intersection test is the translator's; without one, the
-     * text as it is once the entry's definition and its end are found */
+    /* rewrite_runtime_intersection_tables: an entry with an intersection test that reads a table is the translator's;
+     * without one, or with only null tables (nvlt_null_table_intersects), the text as it is once the entry's definition
+     * and its end are found */
     if (ok) {
         struct nvtr_buf want = { 0 };
         nvtr_printf(&want, "@%s(", entry);
@@ -1605,13 +1701,7 @@ static int nvmtl_link_tables_text(const char *ll, const char *stage, const char 
         for (const char *p = rewritten; at && p < at;) { const char *q = strstr(p, "define "); if (!q || q >= at) break; def = q; p = q + 1; }
         const char *end = def ? strstr(def, "\n}\n") : NULL;
         if (!def || !end) ok = 0;
-        else for (const char *p = def; p < end + 3 && ok;) {
-            const char *nl = memchr(p, '\n', (size_t)(end + 3 - p));
-            const size_t n = nl ? (size_t)(nl - p) : (size_t)(end + 3 - p);
-            struct nvtr_s l = nvtr_mk(p, n);
-            if (p != def && nvtr_has(l, "@air.intersect.") && nvtr_has(l, "call ")) ok = 0;
-            p = nl ? nl + 1 : end + 3;
-        }
+        else ok = nvlt_null_table_intersects(def, end + 3);
         free(want.p);
     }
     struct nvlt_fn *entries = calloc(ncand ? ncand : 1, sizeof *entries);

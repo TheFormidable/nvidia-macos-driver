@@ -373,19 +373,39 @@ pub fn rewrite_runtime_intersection_tables(
         }
         let close = line.rfind(')').ok_or("air.intersect call unterminated")?;
         let args = split_top(&line[name_end + 1..close]);
-        if args.len() != 20 {
+        // The operand count and the table's position are the family's (meta/intersections.rs, as ray_query.rs
+        // checks them): an intersector on a primitive acceleration structure has no instance mask, so its 18
+        // operands put the table at 5. Counting every family as single-level instancing (20, the table at 6)
+        // refused a plain `intersector<triangle_data>` with no table at all - the null table the kernel passes is
+        // what sent it here - before the null check below could let it through.
+        let family = crate::meta::AirIntersectionFamily::parse(&format!("air.intersect.{tags}"))?
+            .ok_or_else(|| format!("intersection tables: air.intersect.{tags} is not an intersection family"))?;
+        if args.len() != family.argument_count() {
             return Err(format!(
-                "intersection tables: air.intersect.{tags} has {} operands, expected 20",
-                args.len()
+                "intersection tables: air.intersect.{tags} has {} operands, expected {}",
+                args.len(),
+                family.argument_count()
             ));
         }
-        let table_value = args[6].split_whitespace().last().unwrap_or("").to_string();
+        let table_value = args[family.intersection_table_argument_index()]
+            .split_whitespace()
+            .last()
+            .unwrap_or("")
+            .to_string();
         let body_text = lines.join("\n");
         let is_null = defining_line(&body_text, &table_value)
             .is_some_and(|d| d.contains("@air.get_null_intersection_function_table"));
         if is_null || table_value == "null" {
             i += 1;
             continue;
+        }
+        // The inline traversal below reads the operands in single-level instancing's order (the mask at 5, the
+        // table at 6, the payload at 7); a real table on any other family is not carried yet.
+        if args.len() != 20 || family.instancing != crate::meta::AirIntersectionInstancing::SingleLevel {
+            return Err(format!(
+                "intersection tables: air.intersect.{tags} reads an intersection function table; only single-level instancing (20 operands) carries one, this has {}",
+                args.len()
+            ));
         }
         let fns = intersection_functions(candidates, &tags)?;
         // The payload is the ray's own scratch: the caller allocates it, every intersection function reads and
@@ -1066,6 +1086,19 @@ mod tests {
         );
         let out = rewrite_runtime_intersection_tables(&k, "k", &[]).unwrap();
         assert_eq!(out, k);
+    }
+
+    // MetalAbyss rayOracle: `intersector<triangle_data>` on a primitive acceleration structure with no table. The
+    // 18 operands of that family (no instance mask) put the null table at 5; counting it as single-level
+    // instancing refused the pipeline ("has 18 operands, expected 20").
+    #[test]
+    fn a_primitive_structure_intersect_with_the_null_table_is_left_alone() {
+        let k = "define void @k(ptr addrspace(1) %0, ptr addrspace(1) %1) {\n  %t = call ptr addrspace(1) @air.get_null_intersection_function_table()\n  %h = call { i32, float, i32, i32, ptr addrspace(1), <2 x float>, i1 } @air.intersect.triangle_data(<3 x float> zeroinitializer, <3 x float> zeroinitializer, float 0.0, float 1.0, ptr addrspace(1) %0, ptr addrspace(1) %t, ptr null, i64 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i1 false)\n  ret void\n}\n";
+        let out = rewrite_runtime_intersection_tables(k, "k", &[]).unwrap();
+        assert_eq!(out, k);
+        let wrong = k.replace(", i1 false)", ", i32 0, i1 false)");
+        let err = rewrite_runtime_intersection_tables(&wrong, "k", &[]).unwrap_err();
+        assert!(err.contains("has 19 operands, expected 18"), "{err}");
     }
 
     // A triangle function shaped like the shader converter's any-hit wrapper: it reads the ray payload and
