@@ -2,6 +2,31 @@
 
 ## After 3.0.52, not packaged
 
+**AIR to NIR, round 29** (in the tree, no package).
+
+### What changed
+
+- **The road's independence from the translator, measured.** A development switch, `NVMTL_AIR_NIR_NO_TRANSLATOR=1`
+  (a release plugin compiles it out), blocks every entry into the AIR-to-SPIR-V translator a function causes and logs
+  once per function which entry and why; `tools/air-nir/independence.py` counts the plugin's log and the sweeps
+  (`airsweep`'s `AIRSWEEP_NO_TRANSLATOR=1`). Over every set (the plugin set, the rt and tg cards, MetalAbyss's suites, the AIR cache
+  in the plugin's form, WindowServer's, CoreAnimation's and the desktop's functions): 12,042 of 12,060 functions (99.85 %)
+  were made with no call into the translator at round 28's end, 12,049 (99.91 %) now; what still needs it is a function
+  without an oracle (asked to find it has none), a kept buffer in doubt read as 64-bit values or stored to, and the
+  shapes both roads refuse. Every process still opens the translator's library (the cache tag and the library index).
+- **A8 targets without the translator**: the plugin made the translator's A8-target variant of a fragment stage before
+  asking the road, which writes A8 targets itself; the variant is now made only for the SPIR-V road.
+- **Intersection query objects on the road** (`intersection_query<...>`: allocate, reset, next, abort, commits and every
+  getter the translator carries), as the translator lowers them; the rt cards' query cases and a new kernel that aborts,
+  reads the world-space ray, both transforms and the object-space ray: the same bytes on both roads.
+- **A fragment's `[[primitive_id]]` on the road** (it took the SPIR-V road).
+- **A pointer into a bounds-checked buffer tested against null on the road** (`if (colors)` of an optional buffer):
+  its address is tested, as any buffer pointer's; with the gate the kept-buffer port now reads made without constants,
+  `custom_mesh_vert` is made by the frontend's own analysis (it asked the translator's module and was refused).
+- **Kept buffers**: the `constant T&` typing rule reads whole vector and structure loads and judges sized buffers too;
+  three more functions decided exactly as the translator decides them. The debt: 36 -> 34 buffers (phis 22, `constant T&` typing 12 -> 10, unbound 2);
+  `custom_mesh_vert` adds one (it asked before), with its reason in docs/AIR-TO-NIR.md. Bugs 0, reflections equal.
+
 **AIR to NIR, round 28** (in the tree, no package: Isaac's "only a new version when one has to be worked on").
 
 ### What changed

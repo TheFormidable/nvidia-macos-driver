@@ -288,7 +288,9 @@ def lazy_off(s):
     lz = body(an, 'BOOL nvmtl_air_nir_lazy(NVMTLFunction *f)')
     ck = body(an, 'static int nvmtl_air_nir_refl_check_on(void)')
     return (all(x in lz for x in ('nvmtl_air_nir_refl_check_on()', 'g_app_profile', 'getenv("NVMTL_BDA_PROBE_FILE")',
-                                  'if (!nvmtl_air_nir_on() || !g_air_nir_v5) return NO;', 'f->_spirvLazy = YES;', '@"__entry_"'))
+                                  'if (!nvmtl_air_nir_on() || !g_air_nir_v5) return nvmtl_air_nir_lazy_no(f, @"(the road is off)");',
+                                  'f->_spirvLazy = YES;', '@"__entry_"'))
+            and 'return NO;' in body(an, 'static BOOL nvmtl_air_nir_lazy_no(NVMTLFunction *f, NSString *why)')
             and re.search(r'#if NVMTL_RELEASE\s*return 0;', ck) is not None)
 
 def lazy_same(s):
@@ -449,7 +451,8 @@ CHECKS = [
     ("newFunctionWithName: (and with constants) asks the frontend before the translator", lazy_first,
      ("plugin/NVMTLObjects.m", '        if (nvmtl_air_nir_lazy(lf)) return lf;\n', '')),
     ("the translator is left out only with the road on, no app profile, no check run (a development switch)", lazy_off,
-     ("plugin/NVMTLAirNir.m", '    if (!nvmtl_air_nir_on() || !g_air_nir_v5) return NO;\n    const uint64_t t0', '    const uint64_t t0')),
+     ("plugin/NVMTLAirNir.m", '    if (!nvmtl_air_nir_on() || !g_air_nir_v5) return nvmtl_air_nir_lazy_no(f, @"(the road is off)");\n    const uint64_t t0',
+      '    const uint64_t t0')),
     ("a function's SPIR-V made on demand is what newFunctionWithName: made", lazy_same,
      ("plugin/NVMTLAirNir.m", '        f->_spirv = spv; f->_spirvLazy = NO;', '        f->_spirv = spv;')),
     ("every SPIR-V road reads the SPIR-V through nvmtl_function_spirv; a road-only variant never takes it", spirv_roads,
