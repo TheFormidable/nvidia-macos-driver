@@ -32,6 +32,13 @@ structure now makes its pipeline (an intersection-function table passed as null;
 over each primitive acceleration structure and binds it), and `generateMipmaps` fills every layer of an array or cube and
 the depth of a 3D texture.
 
+**Heap sizes rounded to their alignment** (after round 26, not packaged). `heapBufferSizeAndAlignWithLength`,
+`heapTextureSizeAndAlignWithDescriptor` and `heapAccelerationStructureSizeAndAlignWithSize` now answer a whole number of
+the alignment, as Apple's drivers do, and a buffer's alignment is at least 256 bytes. MoltenVK sizes a placement heap
+from that answer and then places a buffer it rounded up to 256 bytes: llama.cpp through MoltenVK got a 119558208-byte
+heap for a 119558400-byte buffer, the placement was refused, and the whole model could not go on the card with 6.3 GB
+free. Measured on the owner's RTX 5050 with 3.0.51 and the plugin's log.
+
 ## 3.0.51
 
 **AIR to NIR, round 25** (not released; packaged and signed for the owner's RTX 5050, not installed). On top of 3.0.50.
