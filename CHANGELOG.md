@@ -1,5 +1,51 @@
 # Changelog
 
+## After 3.0.52, not packaged
+
+**AIR to NIR, round 28** (in the tree, no package: Isaac's "only a new version when one has to be worked on").
+
+### What changed
+
+- **An intersector's cull parameters without instancing** (what broke: MetalAbyss's finding of round 27). Both roads
+  read the triangle cull mode, the geometry and opacity cull modes and the forced opacity of an `air.intersect.*` call at
+  single-level instancing's places (`n - 10 .. n - 7`), one argument early for a primitive acceleration structure, so a
+  cull mode or a forced opacity there was not honoured (a back-face cull hit back faces). They are now read from the
+  family's layout, measured from Apple's compiler for every family (`meta/intersections.rs` `cull_mode_argument_index`,
+  `accept_any_argument_index`; the frontend's `air_rt_cull_index`, `air_rt_any_index`). The translator's intersection
+  query (`air.reset_intersection_query.*`) had the same mistake the other way: for a primitive structure it took its
+  mask from the `i32 0` that follows the structure (no hit at all) and the four parameters one argument late; it now
+  reads the mask only with instancing (255 otherwise). The road still refuses query objects (the SPIR-V road makes them).
+- **MPS's Winograd pipelines without threadgroup lengths on the road** (the 16 `cnnConvWinograd_*` made without
+  constants): the frontend now types the `void` threadgroup pointer as the translator does, which its own text decides:
+  without function-constant values the translator types the AIR unfolded (every helper variant: float and half, raw,
+  8192 bytes), and its vector/scalar pointer merge (`native/vec_scalar_merge.rs`) scalarizes a pointer component where a
+  phi merges an element pointer with a vector pointer of the same element (the two `half_intermediate` kernels:
+  `half[512]`, 1024 bytes). 16 of 16 equal to the translator's length. Neither length holds what those kernels access
+  (19,186 and 9,444 bytes and more): their length is the dispatch's, whose variant was already on the road.
+- **MPSPermute3 made without constants on the road**: its static initializer builds a `uchar2` by inserting into a
+  constant vector whose other lane is poison; the frontend's evaluator now knows such a vector.
+- **A SPIR-V road failure fixed in the translator**: its static-initializer evaluation split a `select` at every comma,
+  so a vector literal arm (`<2 x i8> <i8 1, i8 2>`) was read as the integer 1 and the emitter refused the global
+  ("integer literal 1 used as non-int type"): MPSPermute3 with the constant that selects that pair had no pipeline on the
+  SPIR-V road. Operands are now split outside brackets (`split_top_level_operands`; the frontend's copy alike).
+- **VideoToolbox's 14 transfer-session functions made without constants reflected by the frontend**: a gate their
+  static initializer computes (through a `switch`) was read only from a specialized text; without constants the
+  translator's reflection reads the AIR unspecialized, as the frontend now does there too. 14 of 14 equal.
+- **The debt** (buffers the frontend keeps where the translator does not): a phi in an index is data only where one of
+  its values is (the translator's `data_dependent`), in a function whose plan the planner port proves admitted (where the
+  planner rejects a plan, its relooper demotes the phis to variables, which are data). The cache's phi group 42 -> 22; the debt 56 -> 36 buffers (54 -> 34 functions), bugs 0 on every list. The block typing of a
+  `constant T&` is read as a device buffer's (the translator's typing reads no address space).
+- **Tests**: rt cards for every cull mode and forced opacity on a primitive structure and an instanced one, and for
+  intersection queries over both (41 cases, the same bytes on both roads); tg cards `k28-fcsel`, `k28-merge` (and
+  their `-nolen` pipelines, which must take the road); plugin_run `r_k28_pair_a/b/none` (MPSPermute3's shape) and
+  `r_k28_gate_none` (VideoToolbox's); translator unit tests for the families' layouts, the query's reset and the select.
+
+### Left
+- The debt's 22 phis (the planner port at a switch bypass merge, past one ret or the plan budget), the constant `T&`
+  typing's 12 (the pointee walk for vector and structure loads), the 2 unbound buffers.
+- custom_mesh_vert (the translator's rewrite of a pointer used as a value into a kept descriptor); textFragment (no
+  oracle, as decided); intersection queries on the road.
+
 ## 3.0.52
 
 **AIR to NIR, round 26** (not released; packaged in round 27 with the MetalAbyss fixes below and signed for the owner's

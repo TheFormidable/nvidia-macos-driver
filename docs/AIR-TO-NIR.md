@@ -3497,15 +3497,104 @@ CoreAnimation 2, desktop 1, plugin form 6 buffers). The "no oracle" class: `text
 `textFragment` in the plugin form, each made without an oracle with every check passed; still refused in the
 production count, where they belong.
 
+## The intersector's cull parameters, Winograd without lengths, the static initializer's vectors and gates, the debt's phis (round 28)
+
+Isaac's order (2026-12-01 17:59Z): what breaks first, then what covers, then what cleans; no package. The installed
+3.0.52 passes MetalAbyss's two tests on the road (part 0, docs/notes/air2nir-round28-progress.md).
+
+**The cull parameters.** An `air.intersect.<tags>` call carries, after the ray, the structure, the mask (with
+instancing) and the table (or a function buffer's address, size and stride, then its user data), the payload's pointer
+and size, an `i32 0`, then the triangle cull mode, the geometry cull mode, the opacity cull mode and the forced opacity;
+accept-any is last (two `i32`s follow it with a function buffer). Measured from Apple's compiler on intersectors that
+read every option from a buffer, for every family it takes with one level or none (triangle, curve, world-space data,
+extended limits, motion, function buffers with and without user data): the four start at the table's index plus 4,
+plus 2 with a function buffer, plus 1 with user data (`meta/intersections.rs` `cull_mode_argument_index`,
+`accept_any_argument_index`; the frontend's `air_rt_cull_index`, `air_rt_any_index`). Both roads read them at
+`n - 10 .. n - 7`, single-level instancing's places: one argument early for a primitive structure, so its triangle cull
+mode was the `i32 0`, its geometry cull mode the triangle cull mode, its opacity cull mode the geometry's and its forced
+opacity the opacity cull mode. An intersection query (`air.reset_intersection_query.<tags>`: the query, the ray, the
+structure, the mask only with instancing, an `i32 0`, the four, accept-any last) had it the other way in the translator
+(the frontend refuses query objects): a primitive structure's query took its mask from that `i32 0` (no instance passes
+mask 0: no hit at all) and the four one argument late. The translator's `reset_layout` reads the mask only with
+instancing (255 otherwise).
+
+**MPS's Winograd kernels without lengths.** A pipeline made before its dispatch has no threadgroup lengths; the
+translator gives a `void` threadgroup pointer its default type. What decides it is the text the translator types, which
+the scratch translator's dumps show (w38/wino): made without constants, `nvmtl_translate_fc` leaves the AIR as it is
+(`fc_air_specialize.rs:21-23`), so all four helper variants an FC picks among are inlined and seen (float and half
+accesses: raw, `uint[2048]`, 8192 bytes); and `vec_scalar_merge.rs` runs before raw-buffer inference: where a phi merges
+an element pointer with a pointer to a vector of the same element (a mismatch) and every mismatch of the body has one
+element, the component's vector GEPs, loads and stores become that element's, so the two `half_intermediate` kernels
+(every variant's pointer `half`) have no vector access left: `half[512]`, 1024 bytes. The frontend now walks the
+unfolded AIR without constants and ports that merge (`air_vsm_build`: classify, merge_arms, unify_mismatch_elem; the
+walk re-run with the rewrite): 16 of 16 equal to the translator's workgroup size (its module's `Workgroup` variable),
+on the road. By Metal's semantics neither number is the kernel's extent: its accesses reach 19,186 bytes
+(`half_intermediate`) and 9,444 bytes (`16x16_128`) in constant offsets alone (NAK's shared-memory offsets in the
+no-oracle tool's assembly agree with the AIR's), so the length is the dispatch's `setThreadgroupMemoryLength:`, whose
+threadgroup-memory variant took the road already; the pipeline without lengths is now the same pipeline on both roads.
+
+**The static initializer.** MPSPermute3 (made without constants) builds `transposePair0` with `insertelement <2 x i8>
+<i8 0, i8 poison>, %v, 1` and a select: the frontend's evaluator did not know a vector built on a poison lane (its other
+lanes known) and refused the kernel. With it, the SPIR-V road's own failure on the same shape showed: the translator's
+`eval_static_rhs` split a select at every comma, so `select i1 %c, <2 x i8> <i8 1, i8 2>, ...` read its chosen arm as the
+integer 1 and the emitter refused the vector global (with the constant that picks that pair). Split outside brackets
+now (`split_top_level_operands`; the frontend's port `air_tx_piece_top`). VideoToolbox's 14 transfer-session functions
+made without constants: their texture and buffer gates come from a static initializer with a `switch`; the frontend
+read the translator's value of such a gate only from a specialized text (`air_tx_gate` needs requested constants) and
+gave no reflection; without constants the translator's reflection reads the AIR unspecialized, which
+`air_tx_gate_unspecialized` already ported for gated buffers' roles. 14 of 14 reflections equal.
+
+**The debt.** A phi in a buffer's index was data to the frontend wherever it stood; the translator's `data_dependent`
+(wrapper/src/buffer_addresses.rs:33-46) follows an OpPhi to its values, with a seen set per access chain (:73), so a phi
+of constants (a GL program's texture record chosen by a switch) is no data, unless its function's plan is one the
+planner rejects: the relooper then demotes every phi of the function to a Function variable, whose load is data. The
+frontend now follows a phi where the planner port proves its function's plan admitted (`air_pre_planned`, the port's
+`air_k16_cfg` with its state left as it was) and calls it data elsewhere. The cache's phi group 42 -> 22 buffers, bugs 0
+on every list; the 22 left are phis in functions where the port stops at a switch bypass merge
+(`normalize_switch_bypass_merges`) or at "not one ret, or the plan budget". (Unguarded, the rule measured bugs 0 and the
+cache's debt 2, but it is not exact: it would read through its address a buffer of a function whose plan the planner
+rejects.) The block typing of a `constant T&` is read as a device buffer's (`air_k23_no_rta`: stage_input's typing reads no
+address space, a threadgroup buffer apart): it closes nothing alone, the pointee walk stopping at loads of vectors and
+structures; that group stays 12, and the two unbound buffers 2. The debt: 56 -> 36 buffers, 54 -> 34 functions.
+
+### Tested (round 28)
+
+| test | what | tolerance |
+|---|---|---|
+| translator unit tests | `cull_parameters_follow_each_familys_layout` (13 families' argument counts, cull and accept-any places as Apple's compiler lays them out), `round28_cull_tests` (the intersect call's four parameters and accept-any per family, the query reset's mask and parameters), `a_select_of_a_vector_literal_is_not_its_first_lane` | exact; the suite otherwise as 3.0.52's tree (2,556 pass; the same 24 fixture-count failures) |
+| rt cards (`tools/air-nir/rt`) | a primitive structure (`rt_prim`) and an instanced one (`rt_trace`) with triangle cull back and front, forced opaque and non-opaque, opacity cull, geometry cull; intersection queries over both (`rq_prim`, `rq_inst`) | each case's hits equal to the CPU's; the bytes the same on both roads (41 outputs); on 3.0.52's tree 9 cases fail on both roads |
+| tg cards `k28-fcsel(-nolen)`, `k28-merge(-nolen)` | a function constant picking a float or a half helper of a `void` threadgroup pointer; a loop's phi merging an element pointer and a pair pointer; the pipelines without lengths must take the road | the CPU's, 1e-4; the same bytes on both roads; on 3.0.52's tree the two `-nolen` take the SPIR-V road (fail) |
+| plugin_run `r_k28_pair_a`, `_b`, `_none` | MPSPermute3's shape: a `uchar2` its static initializer builds from a function constant, made with two values and without | exact; on 3.0.52's tree `_b` and `_none` take the SPIR-V road and `_a` has no pipeline on it |
+| plugin_run `r_k28_gate_none` | VideoToolbox's shape: a texture's slot and gate from function constants through a switch, made without constants, no SPIR-V made | exact; on 3.0.52's tree the translator ran |
+| Winograd oracle diff | the 16 kernels made without constants: the frontend's length against the translator's module's `Workgroup` variable | 16 of 16 equal |
+| the sweeps | every list, the debt by group against round 27's, the "no oracle" class | bugs 0, reflections different 0; the plugin form 4,740 equal, 2 refused |
+
+The full set at the round's code (this tree's NVK and translator, the development plugin of 3.0.52, whose source this
+round does not change): 229 plugin tests on the road and 228 on the SPIR-V road (round 27's 225 and 224 with the four
+`r_k28_*`), the experimental switch 229 as round 27's trade, robust compute 122 of 122 on both, 87 render dumps the
+same on both roads, the fetch tests in each mode with the same bytes, the WindowServer marker trio, fetch-direct, shared
+events, the debug layer (9 of 9, the visible-function tests under it with 0 incorrect-binding messages), with no SPIR-V
+made 15 pass and `r_kept`, `r_kept_mixed`, `r_kept_guarded` ask the translator's module as before, mipmaps, the rt cards
+41 of 41 and the tg cards 9 of 9 on both roads with the same bytes, the reflection card's road bindings round 27's. The
+no-oracle calibration (validate mode, this round's translator): 259 made of 260, every check passed (one tile function
+refused as in production). Host tests: test_air_nir_plugin 88 ok, the refusal reasons 5 arms, the switch registry 0
+problems. The four fault counters stayed 0 throughout; WindowServer logged no GPU line.
+The sweeps (logs/r28/*-p3b.*): the cache 10,814, equal 5,959, refused 4,853, crash 2 (as round 27); WindowServer's 211:
+195 equal in the sweep's form without function-constant values, 211 in the plugin's (a new list); its constant variants
+26, CoreAnimation's 193 and the desktop's 456 equal; the plugin form 4,742: equal 4,740, refused 2. Debt by group:
+phis 42 -> 22, constant `T&` typing 12 -> 12, unbound 2 -> 2 (56 -> 36 buffers); the new list 3 (measured before the
+round too). No oracle: the same two functions, every check passed.
+
 ## Phases
 
 The sections above are the record, round by round, and each keeps the numbers of its day. This is where the phases
-stand now (2026-12-01, the end of round 26).
+stand now (2026-12-02, the end of round 28).
 
 1. **The frontend and its tests** (rounds 1 and 2): done. `nvk/air/air_to_nir.c` reads compute kernels, vertex,
    fragment and tile functions, with their function constants, and gives their reflection; mesh and object stages
    reach it lowered by the plugin (round 20). Since 3.0.50 it is built at `src/compiler/air` into the Vulkan runtime
-   (round 24), outside `src/nouveau`; ray queries on instance acceleration structures are on the road (round 24).
+   (round 24), outside `src/nouveau`; ray queries on instance acceleration structures are on the road (round 24), on
+   primitive ones too, every cull mode and forced opacity read at its family's places (round 28).
 2. **The plugin asks the road first for every compute pipeline** (round 3): done.
 3. **Render pipelines** (round 4): done. What round 4 left on the SPIR-V road for its rewrites of render stages is on
    the road since: framebuffer fetch (round 8; by copies, round 19), tessellation, raster order groups and dual-source
@@ -3537,12 +3626,13 @@ What still reads the translator, and what neither road takes:
   reading of the AIR (Isaac's choice of 2026-12-01): every buffer a render stage indexes with data is kept, bounds-checked,
   unless the rules ported in rounds 16 to 23 prove the translator does not keep it; where those rules decide every
   buffer, the answer is the translator's exactly. Over the AIR cache, WindowServer's functions, CoreAnimation's and the
-  desktop's records, no function keeps less than the translator (bugs 0); the frontend keeps more (debt) in 44 of the
+  desktop's records, no function keeps less than the translator (bugs 0); the frontend keeps more (debt) in 24 of the
   cache's functions, 3 of WindowServer's constant variants, 2 of CoreAnimation's, 1 of the desktop's and 4 made without
-  constants (54; 113 in round 24). By cause (round 25, "The debt rule" above): a phi whose incoming values are not data,
-  which the translator keeps an `OpPhi` in a planned function and demotes to a Function variable where its relooper
-  runs (the planner's verdict, not ported for GL programs) 42 buffers; the block typing of a `constant T&` (no runtime
-  array) 12; two unbound buffers the translator's constant folding drops (56 buffers). The translator's module is still asked (the descriptor retry) where a buffer so kept is stored to, read as
+  constants (34; 54 in round 27, 113 in round 24). By cause: a phi whose incoming values are not data, which the
+  translator keeps an `OpPhi` in a planned function and demotes to a Function variable where its relooper runs: since
+  round 28 followed where the planner port proves the plan admitted, 22 buffers left where the port stops (a switch
+  bypass merge, past one ret or the plan budget); the block typing of a `constant T&` (no runtime array) 12; two
+  unbound buffers the translator's constant folding drops (36 buffers; 56 in round 27). The translator's module is still asked (the descriptor retry) where a buffer so kept is stored to, read as
   64-bit values or has a pointer into it used as a value (its element form decides what an access at the buffer's end
   does: plugin_run's `r_kept`, `r_kept_mixed`, `r_kept_guarded`) and for argument buffers indexed with data: 1 function
   of the cache (164 before), 2 made without constants (37 before), none of WindowServer's, CoreAnimation's or the
@@ -3553,14 +3643,19 @@ What still reads the translator, and what neither road takes:
   else. The 284 functions that took the translator's reflection in round 24 (the cache's 191 and 12 more, WindowServer's
   4, 77 made without constants) take the frontend's, equal key by key; no reflection differs on any list. Only a text
   the inliner runs on where a helper on the way is not internal would still take the translator's (met nowhere).
-- **MPS's 16 `cnnConvWinograd_*` kernels:** their pipelines without threadgroup lengths stay on the SPIR-V road: the
-  translator types the `void` pointer for its default length on its own normalized IR, and its vector-load rule does
-  not follow from the AIR (round 25: two of the 16 would differ); every dispatch that sets the length takes the road.
-  A `void` threadgroup pointer whose typing the AIR decides (more than one type through it, or one type and no vector
-  load) takes the road without a length (the tg card's).
-- **Instance acceleration structures:** on the road since round 24 (NVK's software traversal); a structure loaded from
-  memory or an argument buffer, intersection queries (`*_intersection_query.*`), motion, curves (other than the
-  intersection's curve data) and intersection functions stay refused, as the translator refuses most of them.
+- **MPS's 16 `cnnConvWinograd_*` kernels:** on the road without threadgroup lengths too since round 28, the `void`
+  pointer typed as the translator's text types it (unfolded without constants; its vector/scalar pointer merge): 16 of
+  16 the translator's length. Neither default holds what the kernels access; their length is the dispatch's.
+- **Functions made without constants:** VideoToolbox's 14 transfer-session functions reflected by the frontend and
+  MPSPermute3 on the road (round 28). WindowServer's 16 refused in the sweep's request without function-constant values
+  are a form the plugin never sends; in its own (made without constants) all 211 are equal.
+- **custom_mesh_vert:** asks the translator's module (buffers 4 and 5 kept) and is refused: a pointer into buffer 5 is
+  used as a value, and the translator's rewrite of such a pointer is not ported.
+- **Acceleration structures:** instance ones on the road since round 24 (NVK's software traversal), primitive ones
+  since round 27, their cull modes and forced opacity right since round 28; a structure loaded from memory or an
+  argument buffer, intersection queries (`*_intersection_query.*`: the SPIR-V road makes them, its primitive-structure
+  mask and parameters right since round 28; `is_committed_triangle_front_facing` is not carried), motion, curves (other
+  than the intersection's curve data) and intersection functions stay refused, as the translator refuses most of them.
 - **`fixed_frag_lpf_cpf`** (CoreAnimation): its kept answer is the frontend's own now (buffer 7 kept as well as 8:
   debt, a `constant T&` the translator types without a runtime array, read at an index from a phi); the translator is
   no longer asked for it, and no function of the desktop's records needs SPIR-V.
@@ -3571,7 +3666,7 @@ What still reads the translator, and what neither road takes:
   (the extent needs a range analysis of the index the frontend does not have yet). Next.
 - **The translator** stays in the tree, as the test oracle (the sweeps, the cards' SPIR-V road) and the safe start
   (`nvairnir=0`), until the diff is clean on the whole cache and on the functions refused today once they take the
-  direct path (Isaac's condition): the debt above (by group), the three still asking and MPS's Winograd pipelines
-  without lengths are what is left of it; no reflection reads it any more.
+  direct path (Isaac's condition): the debt above (by group) and the three still asking are what is left of it; no
+  reflection reads it any more.
 - **Refused on both roads:** none of the 13 acceleration-structure functions any more. (`unpack_unorm565_to_float`, refused
   on both until round 21, is on both: Apple's own AIR runtimes give its layout.)
