@@ -1685,6 +1685,7 @@ run_render_test(const struct rtest *t)
 } }
 
 #include "fallback_test.h"
+#include "mip_test.h"
 
 @protocol PluginDevice <MTLDevice>
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
@@ -1704,9 +1705,10 @@ main(int argc, char **argv)
    char p[1024];
    /* "fallback": NVK's test hook faults this process's channel once (fallback_test.h); PLUGIN_RUN_FAULT_AT picks the
     * flush (default the 6th) */
-   bool fallback = false, fallback_next = false;
+   bool fallback = false, fallback_next = false, mipmaps = false;
    int ws_phase = -1;
    for (int a = 5; a < argc; a++) {
+      mipmaps |= !strcmp(argv[a], "mipmaps");   /* round 27: by name only (mip_test.h) */
       fallback |= !strcmp(argv[a], "fallback");
       fallback_next |= !strcmp(argv[a], "fallback_next");
       if (!strcmp(argv[a], "ws_marker")) ws_phase = 0;
@@ -1836,6 +1838,12 @@ main(int argc, char **argv)
    }
    if (ws_phase >= 0)
       switch (run_ws_test(ws_phase)) {
+      case PASS: pass++; break;
+      case FAIL: fail++; break;
+      case SKIPPED: skipped++; break;
+      }
+   if (mipmaps)
+      switch (run_mip_test()) {
       case PASS: pass++; break;
       case FAIL: fail++; break;
       case SKIPPED: skipped++; break;

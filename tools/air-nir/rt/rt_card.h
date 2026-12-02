@@ -9,7 +9,9 @@
 // the CPU's reference (Metal's intersector: the closest hit in [min, max] among instances whose mask meets the ray's,
 // barycentrics with the hit = (1 - u - v) v0 + u v1 + v v2, front facing when the vertices are clockwise seen from the
 // ray in the object's space, flipped by the instance's counter-clockwise option; culling by facing, by opacity and by
-// geometry kind; forced opacity) and written to OUTDIR/<case>.bin for the two roads' comparison byte by byte.
+// geometry kind; forced opacity) and written to OUTDIR/<case>.bin for the two roads' comparison byte by byte. Round 27:
+// the prim-* cases bind structure B itself (a primitive structure) to rt_prim, MetalAbyss's rayOracle shape; their
+// reference is B under one identity instance (mask 0xFF, user ID 0), the plugin's one-instance top level over it.
 
 #define RT_W 48
 #define RT_H 48
@@ -96,12 +98,12 @@ struct rt_hit { double t, u, v; uint32_t inst, geom, prim, front; };
 
 /* every hit of one ray that survives the case's culling, nearest first in *best; returns how many */
 static unsigned
-rt_cpu_hits(const struct rt_params_h *p, const float *o, const float *d, const struct rt_inst *in,
+rt_cpu_hits(const struct rt_params_h *p, const float *o, const float *d, const struct rt_inst *in, unsigned ninst,
             const struct rt_geom (*geoms)[2], const unsigned *ngeoms, struct rt_hit *best, struct rt_hit *all, unsigned cap)
 {
    unsigned n = 0;
    best->t = INFINITY;
-   for (uint32_t i = 0; i < 3; i++) {
+   for (uint32_t i = 0; i < ninst; i++) {
       if (!(in[i].mask & p->mask & 0xff))
          continue;
       double inv[3][3];
@@ -161,7 +163,7 @@ rt_near(double a, double b, double tol)
 }
 
 static int
-rt_check(const char *name, const struct rt_params_h *p, const struct rt_out_h *out, const struct rt_inst *in,
+rt_check(const char *name, const struct rt_params_h *p, const struct rt_out_h *out, const struct rt_inst *in, unsigned ninst,
          const struct rt_geom (*geoms)[2], const unsigned *ngeoms, unsigned *hits)
 {
    unsigned bad = 0;
@@ -170,7 +172,7 @@ rt_check(const char *name, const struct rt_params_h *p, const struct rt_out_h *o
       for (uint32_t x = 0; x < p->width; x++) {
          const float o[3] = { p->origin0[0] + p->step[0] * (x + 0.5f), p->origin0[1] + p->step[1] * (y + 0.5f), p->origin0[2] };
          struct rt_hit best, all[16];
-         const unsigned n = rt_cpu_hits(p, o, p->dir, in, geoms, ngeoms, &best, all, 16);
+         const unsigned n = rt_cpu_hits(p, o, p->dir, in, ninst, geoms, ngeoms, &best, all, 16);
          const struct rt_out_h *g = &out[y * p->width + x];
          const char *why = NULL;
          if (g->pad[0] != 0xa5a5a5a5u)
@@ -288,6 +290,12 @@ static const struct rt_case rt_cases[] = {
    { "gated-table", "rt_gated", 1, 0xff, 0, 0, 0, 0, 0 },
    { "unused", "rt_unused", -1, 0x33, 0, 0, 0, 0, 0 },
    { "ptr3", "rt_ptr3", -1, 0, 0, 0, 0, 0, 0 },
+   /* round 27: structure B bound itself, the intersector's defaults and accept-any. Not a cull mode or forced opacity
+    * yet: for a family without instancing both roads read those four parameters one operand early (ray_query.rs and its
+    * frontend copy take them at nargs - 10 .. nargs - 7, single-level instancing's places), so "prim-cullback"
+    * (cull 2) hits back faces on both roads; see docs/notes/air2nir-round27-progress.md */
+   { "prim-all", "rt_prim", -1, 0xff, 0, 0, 0, 0, 0 },
+   { "prim-any", "rt_prim", -1, 0xff, 0, 0, 1, 0, 0 },
 };
 
 /* rt_ptr3's inputs: a float3 (16 bytes apart) and a half3 (8 bytes apart) per ray, behind two device pointers */
@@ -395,7 +403,8 @@ card(const char *path, const int64_t *c0)
          continue;
       }
       [ce setComputePipelineState:ps];
-      [ce setAccelerationStructure:tlas atBufferIndex:0];
+      const bool prim = !strcmp(k->kernel, "rt_prim");   /* round 27: the primitive structure B itself */
+      [ce setAccelerationStructure:prim ? blas[1] : tlas atBufferIndex:0];
       [ce setBuffer:out offset:0 atIndex:1];
       [ce setBytes:&p length:sizeof p atIndex:2];
       if (ift)
@@ -451,8 +460,12 @@ card(const char *path, const int64_t *c0)
          for (uint32_t y = 0; y < RT_H; y++)
             for (uint32_t x = 0; x < RT_W; x++)
                bad += w[y * RT_W + x] != x * 3u + y * 1000u + k->mask;
+      } else if (prim) {
+         /* B under one identity instance: what the plugin's one-instance top level over B makes of it */
+         const struct rt_inst ident = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 0, 0, 0 } }, 0xff, 0, 1, 0 };
+         bad = rt_check(k->name, &p, out.contents, &ident, 1, geoms, ngeoms, &hits);
       } else
-         bad = rt_check(k->name, &p, out.contents, in, geoms, ngeoms, &hits);
+         bad = rt_check(k->name, &p, out.contents, in, 3, geoms, ngeoms, &hits);
       printf("%-28s %s  road %s, %u of %u rays hit%s\n", k->name, bad ? "FAIL" : "PASS", road_of(ps), hits, RT_W * RT_H,
              bad ? "" : "");
       if (bad)

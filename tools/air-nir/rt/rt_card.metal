@@ -7,7 +7,8 @@
 // intersector's arguments are values the shader reads. rt_gated has the shape of VFX's kernels: the ray traced in a
 // helper object holding the structure and an intersection function table that a function constant gates (the null
 // table otherwise), a payload, the result chosen by a phi of two calls. rt_unused carries an instance structure it never
-// reads (vfx_ddgi_border's shape).
+// reads (vfx_ddgi_border's shape). rt_prim (round 27) is MetalAbyss's rayOracle shape: intersector<triangle_data> over a
+// primitive acceleration structure argument with no intersection function table (Apple's compiler passes the null one).
 #include <metal_stdlib>
 using namespace metal;
 using namespace raytracing;
@@ -144,4 +145,32 @@ kernel void rt_ptr3(device float4 *out [[buffer(1)]],
    const float3 a = src.p3[i];
    const half3 h = src.h3[i];
    out[i] = float4(a + float3(h), float(i));
+}
+
+/* rt_prim (round 27): a ray per thread against a primitive structure bound directly, no instancing and no table; the
+ * intersector's options as rt_trace's (no mask: a primitive structure has no instances to mask) */
+kernel void rt_prim(primitive_acceleration_structure accel [[buffer(0)]],
+                    device rt_out *out [[buffer(1)]],
+                    constant rt_params &p [[buffer(2)]],
+                    uint2 tid [[thread_position_in_grid]])
+{
+   if (tid.x >= p.width || tid.y >= p.height)
+      return;
+   intersector<triangle_data> isect;
+   isect.set_triangle_cull_mode(p.cull == 1 ? triangle_cull_mode::front : p.cull == 2 ? triangle_cull_mode::back : triangle_cull_mode::none);
+   isect.force_opacity(p.opacity == 1 ? forced_opacity::opaque : p.opacity == 2 ? forced_opacity::non_opaque : forced_opacity::none);
+   isect.accept_any_intersection(p.any != 0);
+   intersection_result<triangle_data> res = isect.intersect(rt_ray(p, tid), accel);
+   rt_out o;
+   o.type = uint(res.type);
+   o.distance = res.distance;
+   o.primitive_id = res.primitive_id;
+   o.geometry_id = res.geometry_id;
+   o.instance_id = 0;
+   o.user_instance_id = 0;
+   o.bu = res.triangle_barycentric_coord.x;
+   o.bv = res.triangle_barycentric_coord.y;
+   o.front = res.triangle_front_facing ? 1u : 0u;
+   o.pad[0] = o.pad[1] = o.pad[2] = 0xa5a5a5a5u;
+   out[tid.y * p.width + tid.x] = o;
 }

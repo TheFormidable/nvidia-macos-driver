@@ -16,7 +16,8 @@
 //          the card test (rt_card.metal): two triangle structures, an instance structure of three instances over them
 //          (rotated, scaled, translated, masked, with user IDs), rays from a grid; each ray's result (distance,
 //          instance and primitive IDs, user instance ID, barycentrics, front face, type) checked against the CPU's
-//          reference. Exit 0 when it passes.
+//          reference; round 27: rt_prim over structure B bound itself (a primitive structure, no instancing and no
+//          intersection function table, MetalAbyss's rayOracle shape). Exit 0 when it passes.
 // NVMTL_AIR_NIR picks the road (unset: AIR to NIR first; 0: the SPIR-V road only). NVRM's four fault counters are read
 // before and after; a rise stops the program (exit 3). Every command buffer is waited for at most 2 s.
 #import <Foundation/Foundation.h>
