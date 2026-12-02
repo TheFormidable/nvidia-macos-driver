@@ -497,7 +497,9 @@ main(int argc, char **argv)
    }
    const char *nvk_path = argv[1], *llvm_path = argv[2], *xpath = argv[3], *list_path = argv[4], *out = argv[5];
    const char *mode = getenv("NOCHECK_MODE") ? getenv("NOCHECK_MODE") : "no-oracle";
-   const uint32_t mode_flags = !strcmp(mode, "no-oracle") ? NVMTL_AIR_NIR_NO_ORACLE :
+   /* round 29: the experimental mode with the development's full validation (NVMTL_AIR_NIR_VALIDATE: nir_validate after
+    * each stage), which NVMTL_AIR_NIR_NO_ORACLE alone no longer implies */
+   const uint32_t mode_flags = !strcmp(mode, "no-oracle") ? NVMTL_AIR_NIR_NO_ORACLE | NVMTL_AIR_NIR_VALIDATE :
                                !strcmp(mode, "validate") ? NVMTL_AIR_NIR_VALIDATE : 0;
    if (strcmp(xpath, "-")) {
       void *x = dlopen(xpath, RTLD_NOW | RTLD_LOCAL);

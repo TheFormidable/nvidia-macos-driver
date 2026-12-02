@@ -596,6 +596,11 @@ struct air_tr {
    char *nc_nir;
    char *nc_bindings;
    unsigned nc_stage_bad, nc_nir_bad;
+   /* round 29: nir_validate after each stage only with NVMTL_AIR_NIR_VALIDATE (development); the experimental mode alone
+    * (production's no-oracle functions) runs the access checker and the bindings check, which nc_bind_bad counts */
+   bool nc_validate;
+   unsigned nc_bind_bad;
+   char *nc_bind_fails;
    uint32_t nc_slots_read;      /* the table entries the final NIR reads a device address from */
    struct air_arg *nc_args;     /* the entry's arguments (air_bind_arguments), for the decisions */
    unsigned nc_nargs;
@@ -22049,7 +22054,7 @@ air_nc_str(char **s, const char *v)
 static void
 air_nc_stage(struct air_tr *t, const char *stage)
 {
-   if (!t->nc_on)
+   if (!t->nc_on || !t->nc_validate)
       return;
    char err[512];
    nir_function_impl *impl = nir_shader_get_entrypoint(t->nir);
@@ -22799,6 +22804,38 @@ air_nc_check_nir(struct air_tr *t)
 
 /* the descriptor bindings the final NIR reads: its resource variables that a deref reaches, and the vulkan_resource_index
  * bindings (the table, the GL uniform buffer, kept buffers) */
+/* Round 29: a descriptor the final NIR reads against nvmtl_air_nir_abi.h (no_oracle.py's bindings check, cheap enough
+ * for production): the stage's own set (NVMTL_AIR_NIR_FRAGMENT_SET for a fragment, else 0) at the table (640), the GL
+ * uniform buffer (641), a kept buffer n < 32 (none in the experimental mode), a texture 32 + n, a written one 480 + n, a
+ * sampler 160 + n; the heap's set at its five bindings; the colour inputs' set at 192 + n.
+ * Anything else is a binding the plugin never fills: counted in nc_bind_bad (the experimental mode refuses it). */
+static void
+air_nc_binding_check(struct air_tr *t, unsigned set, unsigned binding)
+{
+   const unsigned own = t->stage == NVMTL_AIR_NIR_STAGE_FRAGMENT ? NVMTL_AIR_NIR_FRAGMENT_SET : 0;
+   bool ok;
+   if (set == NVMTL_AIR_NIR_HEAP_SET && (t->req->flags & NVMTL_AIR_NIR_HEAP))
+      ok = binding <= NVMTL_AIR_NIR_HEAP_STEXEL;
+   else if (set == NVMTL_AIR_NIR_FETCH_SET)
+      ok = t->stage == NVMTL_AIR_NIR_STAGE_FRAGMENT && binding >= NVMTL_AIR_NIR_FETCH_BINDING &&
+           binding < NVMTL_AIR_NIR_FETCH_BINDING + 8;
+   else if (set != own)
+      ok = false;
+   else if (binding == NVMTL_AIR_NIR_TABLE_BINDING || binding == NVMTL_AIR_NIR_GL_UNIFORM_BINDING)
+      ok = true;
+   else if (binding < 32)
+      ok = (t->desc_mask >> binding) & 1;
+   else   /* the reflection's layout, heap or not: a texture read or sampled 32 + n, a sampler 160 + n, a written one 480 + n */
+      ok = (binding >= 32 && binding < 32 + 128) || (binding >= 160 && binding < 160 + 32) || (binding >= 480 && binding < 480 + 128);
+   if (ok)
+      return;
+   if (!t->nc_bind_fails)
+      t->nc_bind_fails = ralloc_strdup(t->mem, "");
+   if (t->nc_bind_bad++ < 8)
+      ralloc_asprintf_append(&t->nc_bind_fails, "%s\"set %u binding %u is no binding of the ABI for this stage\"",
+                             t->nc_bind_fails[0] ? "," : "", set, binding);
+}
+
 static void
 air_nc_bindings(struct air_tr *t)
 {
@@ -22816,6 +22853,7 @@ air_nc_bindings(struct air_tr *t)
             if (in->intrinsic != nir_intrinsic_vulkan_resource_index)
                continue;
             const unsigned type = nir_intrinsic_desc_type(in);
+            air_nc_binding_check(t, nir_intrinsic_desc_set(in), nir_intrinsic_binding(in));
             ralloc_asprintf_append(&s, "%s{\"set\":%u,\"binding\":%u,\"what\":\"%s\"}", s[0] ? "," : "",
                                    nir_intrinsic_desc_set(in), nir_intrinsic_binding(in),
                                    type == nir_descriptor_type_uniform_buffer ? "uniform buffer" :
@@ -22835,6 +22873,7 @@ air_nc_bindings(struct air_tr *t)
                          glsl_type_is_image(ty) ? (glsl_get_sampler_dim(ty) == GLSL_SAMPLER_DIM_BUF ? "storage texel buffer" :
                          glsl_get_sampler_dim(ty) == GLSL_SAMPLER_DIM_SUBPASS || glsl_get_sampler_dim(ty) == GLSL_SAMPLER_DIM_SUBPASS_MS ?
                          "input attachment" : "storage image") : "buffer";
+      air_nc_binding_check(t, var->data.descriptor_set, var->data.binding);
       ralloc_asprintf_append(&s, "%s{\"set\":%u,\"binding\":%u,\"what\":\"%s\",\"count\":%u}", s[0] ? "," : "",
                              var->data.descriptor_set, var->data.binding, what,
                              glsl_type_is_array(var->type) ? glsl_get_aoa_size(var->type) : 1u);
@@ -22851,9 +22890,10 @@ air_nc_finish(struct air_tr *t)
    air_nc_stage(t, "final");
    air_nc_check_nir(t);
    air_nc_bindings(t);
-   if (t->no_oracle && (t->nc_stage_bad || t->nc_nir_bad))
-      unsupported(t, "the validation without an oracle failed (%u stage(s) invalid, %u access check(s) failed): the "
-                  "experimental mode refuses it (result.no_oracle)", t->nc_stage_bad, t->nc_nir_bad);
+   if (t->no_oracle && (t->nc_stage_bad || t->nc_nir_bad || t->nc_bind_bad))
+      unsupported(t, "the validation without an oracle failed (%u stage(s) invalid, %u access check(s) failed, %u binding(s) "
+                  "outside the ABI): the experimental mode refuses it (result.no_oracle)", t->nc_stage_bad, t->nc_nir_bad,
+                  t->nc_bind_bad);
 }
 
 /* result.no_oracle */
@@ -22874,9 +22914,13 @@ air_nc_report(struct air_tr *t, size_t *size)
                           "\"buffers\":\"%#x\",\"decisions\":[%s],\"stages\":[%s],\"nir\":{%s},\"bindings\":[%s],",
                           t->nc_want, t->nc_value, t->desc_mask, t->buffer_mask, t->nc_decisions ? t->nc_decisions : "",
                           t->nc_stages ? t->nc_stages : "", t->nc_nir ? t->nc_nir : "", t->nc_bindings ? t->nc_bindings : "");
-   const bool stages_ok = t->nc_stages && !t->nc_stage_bad, nir_ok = t->nc_nir && !t->nc_nir_bad;
-   ralloc_asprintf_append(&s, "\"checks\":{\"stages\":%s,\"nir\":%s},\"pass\":%s}", stages_ok ? "true" : "false",
-                          nir_ok ? "true" : "false", stages_ok && nir_ok && t->out ? "true" : "false");
+   /* round 29: without NVMTL_AIR_NIR_VALIDATE no stage is validated (production): "stages" says so, not a failure */
+   const bool stages_ok = t->nc_validate ? t->nc_stages && !t->nc_stage_bad : true, nir_ok = t->nc_nir && !t->nc_nir_bad;
+   const bool bind_ok = !t->nc_bind_bad;
+   ralloc_asprintf_append(&s, "\"nir_validate\":%s,\"binding_failures\":[%s],", t->nc_validate ? "true" : "false",
+                          t->nc_bind_fails ? t->nc_bind_fails : "");
+   ralloc_asprintf_append(&s, "\"checks\":{\"stages\":%s,\"nir\":%s,\"bindings\":%s},\"pass\":%s}", stages_ok ? "true" : "false",
+                          nir_ok ? "true" : "false", bind_ok ? "true" : "false", stages_ok && nir_ok && bind_ok && t->out ? "true" : "false");
    *size = strlen(s);
    return s;
 }
@@ -23016,6 +23060,7 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
    /* round 26: the experimental mode and the validation without an oracle (version 15) */
    t->no_oracle = (req->flags & NVMTL_AIR_NIR_NO_ORACLE) != 0;
    t->nc_on = t->no_oracle || (req->flags & NVMTL_AIR_NIR_VALIDATE);
+   t->nc_validate = (req->flags & NVMTL_AIR_NIR_VALIDATE) != 0;   /* round 29 */
    if (t->nc_on)
       t->nc_recs = _mesa_pointer_hash_table_create(t);
 

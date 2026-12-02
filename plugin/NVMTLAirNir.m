@@ -624,8 +624,12 @@ static int nvmtl_air_nir_shader_with(NVMTLFunction *f, NSDictionary *tgLen, uint
     return 0;
 }
 
-// Round 26: the experimental mode, development plugins only (a release plugin ignores the switch and never sets the flag,
-// so it refuses such a function as 3.0.51 does). With NVMTL_AIR_NIR_NO_ORACLE=1, a function the translator cannot judge
+// Round 26: the experimental mode, development plugins only (a release plugin ignores the switch). Round 29 (Isaac's
+// choice of 2026-12-02): production makes such a function too (nvmtl_air_nir_no_oracle_retry below, every build): the
+// same decisions (every buffer at its address by Metal's contract, textures and samplers from the metadata) and the
+// checks cheap enough at run time (the access checker and the bindings held to the ABI; a failed check refuses it, and
+// the SPIR-V road makes it as before); the switch now adds the development's full validation (nir_validate after each
+// stage, NVMTL_AIR_NIR_VALIDATE) and the report file. With NVMTL_AIR_NIR_NO_ORACLE=1, a function the translator cannot judge
 // (the descriptor retry finds no lowered module of it: the translator refuses or errs, so there is no oracle of its
 // buffers and no SPIR-V pipeline) is asked once more with NVMTL_AIR_NIR_NO_ORACLE: the frontend reads every buffer at
 // its address by Metal's contract, writes each decision with its reason and validates what it made without an oracle
@@ -643,10 +647,9 @@ static int nvmtl_air_nir_no_oracle_on(void)
 #endif
 }
 
-#if !NVMTL_RELEASE
 static void nvmtl_air_nir_no_oracle_keep(NVMTLFunction *f, const struct nvmtl_air_nir_result *res)
 {
-    if (!res->no_oracle || !res->no_oracle_size) return;
+    if (!nvmtl_air_nir_no_oracle_on() || !res->no_oracle || !res->no_oracle_size) return;
     NSString *dir = nvmtl_spvcache_dir();
     if (!dir) return;
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
@@ -665,24 +668,38 @@ static int nvmtl_air_nir_no_oracle_retry(NVMTLFunction *f, NSDictionary *tgLen, 
                                          NSString **memoKey, BOOL *hit)
 {
     NSString *first = *why;
-    const int rc = nvmtl_air_nir_shader_with(f, tgLen, flags | NVMTL_AIR_NIR_NO_ORACLE, local, varyings, stageKey, samplers, NULL,
-                                             res, nir, why, path, memoKey, hit);
+    const BOOL dev = nvmtl_air_nir_no_oracle_on();   /* round 29: the development's full validation and its report file */
+    const int rc = nvmtl_air_nir_shader_with(f, tgLen, flags | NVMTL_AIR_NIR_NO_ORACLE | (dev ? NVMTL_AIR_NIR_VALIDATE : 0), local,
+                                             varyings, stageKey, samplers, NULL, res, nir, why, path, memoKey, hit);
     if (!*hit) nvmtl_air_nir_no_oracle_keep(f, res);
     const char *rep = res->no_oracle ? res->no_oracle : "";
-    if (rc == 0)
+    if (rc == 0 && dev)
         nvmtl_air_nir_line("air-nir: %s %s made WITHOUT AN ORACLE (development switch NVMTL_AIR_NIR_NO_ORACLE=1): every buffer "
                            "read at its address by Metal's contract, buffers %#x, validation %s%s", varyings ? "stage" : "kernel",
                            f->_fname.UTF8String ?: "?", res->buffer_mask,
                            *hit ? "as made before (from the shader cache)" : strstr(rep, "\"pass\":true") ? "passed" : "NOT PASSED",
                            *hit ? "" : " (air-nir-no-oracle.jsonl)");
-    else
-        *why = [NSString stringWithFormat:@"%@; without an oracle (NVMTL_AIR_NIR_NO_ORACLE=1) too: %@", first ?: @"", *why ?: @"?"];
+    else if (rc == 0) {
+        /* round 29: production, once per function, at the system log's default level in a release too (as the SPIR-V
+         * road's notice): which function took the road without an oracle */
+        static NSMutableSet *said; static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+        os_unfair_lock_lock(&lock);
+        if (!said) said = [NSMutableSet new];
+        const BOOL firstTime = said.count < 1024 && f->_fname && ![said containsObject:f->_fname];
+        if (firstTime) [said addObject:f->_fname];
+        os_unfair_lock_unlock(&lock);
+        if (firstTime)
+            nvlog_notice("AIR to NIR made %s %s without an oracle in %s: every buffer at its address by Metal's contract (the "
+                         "translator keeps no lowered module of it), the access and binding checks %s", varyings ? "stage" : "kernel",
+                         f->_fname.UTF8String ?: "?", getprogname() ?: "?", *hit ? "passed when it was made" : "passed");
+    } else
+        *why = [NSString stringWithFormat:@"%@; without an oracle%s too: %@", first ?: @"", dev ? " (NVMTL_AIR_NIR_NO_ORACLE=1)" : "",
+                *why ?: @"?"];
     free(res->no_oracle);
     res->no_oracle = NULL;
     res->no_oracle_size = 0;
     return rc;
 }
-#endif
 
 // The frontend's shader of f, through the shader cache. A function that indexes a buffer with a value read from memory
 // is refused at first with the buffers it so indexes (descriptor_wanted): the translator keeps some of them as
@@ -725,28 +742,23 @@ static int nvmtl_air_nir_shader(NVMTLFunction *f, NSDictionary *tgLen, uint32_t 
     g_fcwarm_quiet = quiet;
     struct nvmtl_air_nir_kept kept; memset(&kept, 0, sizeof kept);
     if (!spv || nvmtl_vk_descriptor_forms(spv.bytes, spv.length, varyings != nil, &kept.mask, kept.bits, &kept.guarded)) {
-#if !NVMTL_RELEASE
-        if (nvmtl_air_nir_no_oracle_on()) {   // round 26: no oracle (no module): the experimental mode
+        if (g_air_nir_v15) {   // round 26: no oracle (no module): the experimental mode; round 29: production's too
             *why = [NSString stringWithFormat:@"%@; the translator's module %s", *why ?: @"", spv ? "does not lower" : "was not made"];
             return nvmtl_air_nir_no_oracle_retry(f, tgLen, flags, local, varyings, stageKey, samplers, res, nir, why, path, memoKey, hit);
         }
-#endif
         *why = [NSString stringWithFormat:@"%@; the translator's module, which says which of them it keeps as descriptors, %s",
                 *why ?: @"", spv ? "is not one the plugin's lowering takes" : "was not made"];
         return -1;
     }
-#if !NVMTL_RELEASE
     extern _Thread_local int g_nvmtl_lowering_refused;
     const int as_is = g_nvmtl_lowering_refused;   // round 26: the module read is the translator's as it was, not lowered
-#endif
     rc = nvmtl_air_nir_shader_with(f, tgLen, flags | NVMTL_AIR_NIR_DESCRIPTORS, local, varyings, stageKey, samplers, &kept, res, nir,
                                    why, path, memoKey, hit);
-#if !NVMTL_RELEASE
     // round 26: the translator's address lowering refused its module, which the SPIR-V road then runs as it was: no lowered
     // module says which buffers are kept (no oracle); refused with those buffers, the experimental mode makes it instead
-    if (rc != 0 && as_is && nvmtl_air_nir_no_oracle_on())
+    // (round 29: in production too, with its run-time checks)
+    if (rc != 0 && as_is && g_air_nir_v15)
         return nvmtl_air_nir_no_oracle_retry(f, tgLen, flags, local, varyings, stageKey, samplers, res, nir, why, path, memoKey, hit);
-#endif
     extern uint32_t nvmtl_vk_kept8_of(const uint8_t bits[32], uint32_t mask);
     if (rc == 0 && kept8) *kept8 = nvmtl_vk_kept8_of(kept.bits, kept.mask);
     static _Atomic unsigned said;

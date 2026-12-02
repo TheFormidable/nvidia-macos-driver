@@ -652,7 +652,9 @@ main(int argc, char **argv)
                    * "NOC<TAB>file<TAB>function<TAB>stage<TAB>status<TAB>PASS|FAIL<TAB>the report's checks" */
                   if (k && asked && st && getenv("AIRSWEEP_NO_ORACLE")) {
                      struct nvmtl_air_nir_request nr = req;
-                     nr.flags = (req.flags | NVMTL_AIR_NIR_NO_ORACLE) & ~NVMTL_AIR_NIR_REFLECT_ONLY;
+                     /* round 29: with NVMTL_AIR_NIR_VALIDATE, the development's full validation (nir_validate after
+                      * each stage), which the experimental mode alone no longer implies (production's run-time checks) */
+                     nr.flags = (req.flags | NVMTL_AIR_NIR_NO_ORACLE | NVMTL_AIR_NIR_VALIDATE) & ~NVMTL_AIR_NIR_REFLECT_ONLY;
                      struct nvmtl_air_nir_result nres = { sizeof nres };
                      const int nst = to_nir(dev, &nr, &nres);
                      if (nres.nir)

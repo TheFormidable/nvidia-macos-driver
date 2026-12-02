@@ -4065,10 +4065,15 @@ static const struct rtest rtests[] = {
      "plugin with NVMTL_AIR_NIR_NO_ORACLE=1 makes it on the road, every buffer at its address, validated without an oracle",
      .road = true, .needs_env = "NVMTL_AIR_NIR_NO_ORACLE", .variant_log = "made WITHOUT AN ORACLE" },
    { "r_k26_release", "r_k26", "rk26_vs", "rk26_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk26_setup,
-     rk26_check, "1e-6; round 26: r_k26 as a release plugin (or a development one without the switch) makes it, as 3.0.51: the "
-     "road refuses it (the descriptor retry reads the translator's module as the plugin keeps it when its address lowering "
-     "refuses, every buffer a descriptor, and a pointer into one is a value), and the SPIR-V road's pipeline is that module",
-     .spirv_road = true, .unless_env = "NVMTL_AIR_NIR_NO_ORACLE" },
+     rk26_check, "1e-6; round 26: r_k26 as a release plugin (or a development one without the switch) makes it; until round 28 "
+     "the road refused it (the descriptor retry finds no lowered module of the translator's: no oracle) and the SPIR-V road "
+     "ran the translator's module as it was; since round 29 production makes it on the road without an oracle, every buffer "
+     "at its address, with the run-time checks (the access checker and the bindings held to the ABI)",
+     .road = true, .unless_env = "NVMTL_AIR_NIR_NO_ORACLE", .variant_log = "without an oracle" },
+   { "r_k29_noracle", "r_k26", "rk26_vs", "rk26_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk26_setup,
+     rk26_check, "1e-6; round 29: a function without an oracle made by production (no switch): on the road, every buffer at "
+     "its address by Metal's contract, the access checker and the bindings check at run time, no nir_validate (before "
+     "round 29 it took the SPIR-V road)", .road = true, .unless_env = "NVMTL_AIR_NIR_NO_ORACLE", .variant_log = "without an oracle" },
    { "r_k26_text", "sa_text", "rk26_textvs", "textFragment_watchPreview", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0,
      NULL, NULL, rk26t_setup, rk26t_check, "exact (0); round 26: the system's text fragment (PLUGIN_RUN_EXTRA_AIR sa_text.metallib) "
      "in the experimental mode (NVMTL_AIR_NIR_NO_ORACLE=1), on the road, with a grid whose one cell's list is empty, then "
@@ -4076,8 +4081,14 @@ static const struct rtest rtests[] = {
      .needs_env = "NVMTL_AIR_NIR_NO_ORACLE", .variant_log = "made WITHOUT AN ORACLE", .vair = "r_k26" },
    { "r_k26_text_release", "sa_text", "rk26_textvs", "textFragment_watchPreview", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6,
      1, 0, NULL, NULL, rk26t_setup, rk26t_check, "exact (0); round 26: the system's text fragment as a release plugin makes it "
-     "(without the switch), as 3.0.51: refused by the road, made by the SPIR-V road (the translator's module as the plugin "
-     "keeps it when its address lowering refuses)", .spirv_road = true, .unless_env = "NVMTL_AIR_NIR_NO_ORACLE", .vair = "r_k26" },
+     "(without the switch); until round 28 refused by the road and made by the SPIR-V road (the translator's module as the "
+     "plugin keeps it when its address lowering refuses); since round 29 on the road without an oracle, with the run-time checks",
+     .road = true, .unless_env = "NVMTL_AIR_NIR_NO_ORACLE", .vair = "r_k26", .variant_log = "without an oracle" },
+   { "r_k29_text", "sa_text", "rk26_textvs", "textFragment_watchPreview", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6,
+     1, 0, NULL, NULL, rk26t_setup, rk26t_check, "exact (0); round 29: textFragment_watchPreview in production (Isaac's choice "
+     "of 2026-12-02): on the road without an oracle, the access checker and the bindings check at run time (before round 29 "
+     "the SPIR-V road made it)", .road = true, .unless_env = "NVMTL_AIR_NIR_NO_ORACLE", .vair = "r_k26",
+     .variant_log = "without an oracle" },
    { "r_k23b", "r_k23b", "rk23b_vs", "rk23b_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL,
      rk23b_setup, rk23b_check, "2e-3 (a half product); RenderBox's alpha_effect shape: a texture and a sampler the "
      "fragment passes to a helper Apple's compiler does not inline, which samples it, beside piece 1's Tables; the "

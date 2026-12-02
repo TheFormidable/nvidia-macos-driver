@@ -23,6 +23,11 @@
 - **A pointer into a bounds-checked buffer tested against null on the road** (`if (colors)` of an optional buffer):
   its address is tested, as any buffer pointer's; with the gate the kept-buffer port now reads made without constants,
   `custom_mesh_vert` is made by the frontend's own analysis (it asked the translator's module and was refused).
+- **Functions without an oracle in production** (a separate commit; Isaac's choice): where the translator keeps no
+  lowered module of a function, a release plugin now makes it on the road with every buffer at its address by Metal's
+  contract, checked at run time (the access checker, the bindings held to the ABI; a failed check sends it to the SPIR-V
+  road as before). `textFragment` and `textFragment_watchPreview` (SetupAssistantSupportUI) were made by the SPIR-V road
+  from the translator's unlowered module; they now take the road, and the system log names each once.
 - **Kept buffers**: the `constant T&` typing rule reads whole vector and structure loads and judges sized buffers too;
   three more functions decided exactly as the translator decides them. The debt: 36 -> 34 buffers (phis 22, `constant T&` typing 12 -> 10, unbound 2);
   `custom_mesh_vert` adds one (it asked before), with its reason in docs/AIR-TO-NIR.md. Bugs 0, reflections equal.

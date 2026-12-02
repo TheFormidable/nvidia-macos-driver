@@ -284,7 +284,10 @@
                                                  * memory are bound as without the flag (their binding is the AIR
                                                  * metadata's, not a choice). Each decision is written with its reason
                                                  * in result.no_oracle, and the result carries
-                                                 * NVMTL_AIR_NIR_RES_NO_ORACLE. Implies NVMTL_AIR_NIR_VALIDATE. */
+                                                 * NVMTL_AIR_NIR_RES_NO_ORACLE. Implies NVMTL_AIR_NIR_VALIDATE's access
+                                                 * checker and bindings list; since round 29 not its nir_validate after
+                                                 * each stage (development only: pass both flags), and the bindings the
+                                                 * NIR reads are held to this ABI (a binding outside it refuses). */
 #define NVMTL_AIR_NIR_VALIDATE      (1u << 31)  /* the validation without an oracle (tools/air-nir/no-oracle): the NIR
                                                  * is validated (nir_validate, compiled in a unit of its own: NVK's build
                                                  * has none) after each stage of the frontend, every memory access of

@@ -3665,6 +3665,23 @@ structure is not ported) and five more `constant T&` buffers the rule does not r
 does not follow), and the two unbound buffers (`particle_mesh_vert`: the translator's module has no storage buffer at
 those bindings; its folding of the helper that reads them is not the folding view's).
 
+**Functions without an oracle in production (a separate commit, so it can be reverted alone; Isaac's choice of
+2026-12-02).** Where the descriptor retry finds no lowered module of a function (the translator does not make its module,
+or its address lowering refuses it), so nothing says which buffers it keeps, production now makes it on the road with the
+experimental mode's decisions (round 26): every `[[buffer]]` read at its address by Metal's contract (null is 0; a
+compare, select, phi or store of a pointer is a 64-bit address's), textures and samplers bound from the metadata; and the
+checks cheap enough at run time: the access checker (every memory access of the final NIR held to the AIR instruction
+that made it) and the bindings the NIR reads held to this ABI (`air_nc_binding_check`: the stage's set at the table,
+the GL uniform buffer, a texture 32 + n, a sampler 160 + n, a written texture 480 + n, a kept buffer below 32; the
+heap's set; the colour inputs' set); a check that fails refuses it, and the SPIR-V road makes it as before. `nir_validate`
+after each stage stays development's: `NVMTL_AIR_NIR_NO_ORACLE` alone no longer implies it, `NVMTL_AIR_NIR_VALIDATE` adds
+it, and the development switch `NVMTL_AIR_NIR_NO_ORACLE=1` now asks both and keeps the report
+(`air-nir-no-oracle.jsonl`). **What changes in a release plugin:** `textFragment` and `textFragment_watchPreview`
+(SetupAssistantSupportUI's text fragment, the only such functions of the cache and the plugin form) were refused by the
+road and made by the SPIR-V road from the translator's module as it was (every buffer a bounds-checked descriptor); they
+are now made on the road, every buffer at its address, and the system log says once per function "AIR to NIR made ...
+without an oracle in <process>". The translator is still asked first (it is how the plugin learns there is no oracle).
+
 ### Tested (round 29)
 
 | test | what | tolerance |
@@ -3675,6 +3692,7 @@ those bindings; its folding of the helper that reads them is not the folding vie
 | plugin_run `r_k29_a8` | `r_a8` with the translator never asked | 1/255; round 28's plugin refuses its A8 pipeline |
 | rt cards `r_k29-qprim-cullback`, `r_k29-qinst-mask5`, `r_k29-qmore-all`, `-any`, `-cullback-mask5` | intersection queries that must take the road; `rq_more`: abort, a candidate's distance, the world-space ray, the transforms and the object-space ray, checked in the kernel | the CPU's hits; the same bytes on both roads; round 28's tree takes the SPIR-V road (fail) |
 | host `test_no_translator.c` | the switch's values, once per function and entry, the five-field line | 14 arms |
+| plugin_run `r_k29_noracle`, `r_k29_text` (and `r_k26_release`, `r_k26_text_release`, which now expect the road) | round 26's function without an oracle and the system's text fragment, made by production (no switch): on the road, every buffer at its address, the run-time checks passed (the log's line) | 1e-6 and exact (0); before the separate commit they take the SPIR-V road (fail); with `NVMTL_AIR_NIR_NO_ORACLE=1` `r_k26` and `r_k26_text` pass with the full validation |
 | the sweeps | every list, the debt by group against round 28's, the "no oracle" class | bugs 0, reflections different 0 |
 
 The full set at the round's code (w39/cp, logs/r29/cp-end.log; NVK w39/nvk-6, development plugin w39/plugin-dev-4, the
@@ -3723,8 +3741,10 @@ What still reads the translator, and what neither road takes:
   the cache tag of the SPIR-V, NIR and library-index entries, and the library index requires it.
 
 - **Functions without an oracle** (round 26): where the translator's address lowering refuses its module (or no module
-  is made), nothing says which buffers it keeps; production refuses such a function on the road and the SPIR-V road
-  makes it from the module as emitted (`textFragment` and `textFragment_watchPreview`, the only two in the cache and the
+  is made), nothing says which buffers it keeps; since round 29 production makes such a function on the road with the
+  experimental mode's decisions and its run-time checks (the access checker, the bindings held to the ABI), and refuses
+  it to the SPIR-V road only when a check fails; until round 28 production refused it and the SPIR-V road made it from
+  the module as emitted (`textFragment` and `textFragment_watchPreview`, the only two in the cache and the
   plugin form). A development plugin with `NVMTL_AIR_NIR_NO_ORACLE=1` makes them on the road by Metal's contract alone,
   validated without an oracle (above); every check passes on both.
 
