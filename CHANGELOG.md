@@ -1,10 +1,11 @@
 # Changelog
 
-## After 3.0.51, not packaged
+## 3.0.52
 
-**AIR to NIR, round 26** (not packaged: no release behaviour changes). On top of 3.0.51. An experimental mode for the
-functions the translator cannot judge, development plugins only, and the validation without an oracle. NVK's ABI goes to
-15; a release plugin and NVK behave as in 3.0.51.
+**AIR to NIR, round 26** (not released; packaged in round 27 with the MetalAbyss fixes below and signed for the owner's
+RTX 5050, not installed). On top of 3.0.51. An experimental mode for the functions the translator cannot judge,
+development plugins only, and the validation without an oracle. NVK's ABI goes to 15; a release plugin and NVK behave as
+in 3.0.51.
 
 ### What changed
 
@@ -27,10 +28,21 @@ functions the translator cannot judge, development plugins only, and the validat
   `r_k26_text` (the system's function itself through `PLUGIN_RUN_EXTRA_AIR`, its null and empty paths), and their release
   twins.
 
-**MetalAbyss fixes** (merged after round 26, not packaged). A kernel with an intersector over a primitive acceleration
-structure now makes its pipeline (an intersection-function table passed as null; the plugin builds a one-instance TLAS
-over each primitive acceleration structure and binds it), and `generateMipmaps` fills every layer of an array or cube and
-the depth of a 3D texture.
+**MetalAbyss fixes** (merged after round 26; built on macOS and checked on the card in round 27). A kernel with an
+intersector over a primitive acceleration structure now makes its pipeline (an intersection-function table passed as
+null; the plugin builds a one-instance TLAS over each primitive acceleration structure and binds it), and
+`generateMipmaps` fills every layer of an array or cube and the depth of a 3D texture.
+
+- **Tests**: `tools/air-nir/rt`'s card `prim-all` and `prim-any` (`rt_prim`: `intersector<triangle_data>` over a
+  primitive structure bound itself, the null table, every ray against the CPU's reference, both roads the same bytes);
+  plugin_run `mipmaps` (by name only: a 2D array's layers, a 3D texture's depth, a cube's faces, every level against its
+  expected colour; 3.0.51 leaves layer 1's levels as they were). MetalAbyss's own `rayOracle`, as 3.0.51 left it in the
+  AIR cache, is made on the road in the sweep (its reflection the translator's, no buffer kept); the sweeps are round
+  26's (bugs 0, no reflection different, the debt 54 functions in the same groups).
+- **Known**: for an intersector without instancing (a primitive structure), both roads read the triangle cull mode, the
+  geometry and opacity cull modes and the forced opacity one operand early (their places for single-level instancing,
+  which has one more operand at the end): a cull mode or forced opacity set on such an intersector is not honoured (the
+  card's `prim-cullback` hits back faces on both roads). The intersector's defaults, which `rayOracle` uses, are right.
 
 ## 3.0.51
 
