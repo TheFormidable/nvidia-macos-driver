@@ -2407,6 +2407,12 @@ static int nvmtl_reflect_air(NVMTLFunction *function, NSString *ll, NSString *st
 {
     if (nvmtl_ntx_blocked(NVMTL_NTX_REFLECT, stage, function ? function->_fname : nil, nil, ll)) {
         snprintf(e, elen, "%s", NVMTL_NTX_REFUSAL.UTF8String); return -1; }
+    // After round 30 the translator's library is opened lazily: a reflection asked for before anything opened it (the
+    // translator's reflection of a RES_REFLECT_ACCESS function on a cache miss, NVMTLAirNir.m) opens it here, and without
+    // the library the reflection is refused instead of calling a null pointer (3.0.53: SecurityAgent and an XPC service
+    // crashed at 0x0 through nvmtl_link_stage -> nvmtl_air_nir_lazy -> nvmtl_translator_reflection)
+    if (!nvmtl_xlate_ready() || !xlate_refl) {
+        snprintf(e, elen, "the translator's library is not available for a reflection"); return -1; }
     NSDictionary *fc = function ? function->_fc : nil;
     BOOL have = [fc isKindOfClass:[NSDictionary class]] && fc.count > 0;
     if (have && xlate_refl_fc) {
