@@ -27,6 +27,11 @@ functions the translator cannot judge, development plugins only, and the validat
   `r_k26_text` (the system's function itself through `PLUGIN_RUN_EXTRA_AIR`, its null and empty paths), and their release
   twins.
 
+**MetalAbyss fixes** (merged after round 26, not packaged). A kernel with an intersector over a primitive acceleration
+structure now makes its pipeline (an intersection-function table passed as null; the plugin builds a one-instance TLAS
+over each primitive acceleration structure and binds it), and `generateMipmaps` fills every layer of an array or cube and
+the depth of a 3D texture.
+
 ## 3.0.51
 
 **AIR to NIR, round 25** (not released; packaged and signed for the owner's RTX 5050, not installed). On top of 3.0.50.
