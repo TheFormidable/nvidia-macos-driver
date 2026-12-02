@@ -7403,8 +7403,16 @@ static int nvmtl_zprobe_on(void);
     }
 }
 - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i {
-    [self setBuffer:(id<MTLBuffer>)as offset:0 atIndex:i];
     NVMTLAccelerationStructure *a = (NVMTLAccelerationStructure *)as;
+    // a primitive structure: its one-instance top level, which a ray query can start from (nvmtlRebuildWrapper); the
+    // structure itself is kept alive with the command buffer, since the top level points into it
+    if (a && [(id)a isKindOfClass:[NVMTLAccelerationStructure class]] && !a->_as.instance && a->_wrapB && a->_wrapBuilt && _cb) {
+        [self setBuffer:a->_wrapB offset:0 atIndex:i];
+        if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
+        [_cb->_resources addObject:a];
+        return;
+    }
+    [self setBuffer:(id<MTLBuffer>)as offset:0 atIndex:i];
     if (a && [(id)a isKindOfClass:[NVMTLAccelerationStructure class]] && a->_uid.buf && _cb)
         nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 31, &a->_uid, 0);
 }
@@ -9335,8 +9343,66 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
     nvlog("acceleration structure %p: %s, %zu bytes at %llx", (__bridge void *)self, instance ? "instances" : "primitives", _b.size, (unsigned long long)_as.addr);
     return YES;
 }
+// A ray query starts from a top level. NVK's traversal takes every node it meets as a top-level structure's, so an
+// intersector handed a primitive acceleration structure directly (MetalAbyss rayOracle: intersector<triangle_data> on
+// a primitive_acceleration_structure argument, which Metal allows) would walk a bottom level whose triangles then read
+// their instance from address zero. So a primitive structure carries a top level of one instance over itself -
+// identity transform, mask 0xFF, its own geometry table offset (_iftAdd, as an instance over it gets) - rebuilt
+// after every build, refit and copy into it, and a kernel's slot holds that when the structure is bound to it
+// (setAccelerationStructure:atBufferIndex:). The structure itself is unchanged: an instance descriptor over it still
+// names its own address.
+- (BOOL)nvmtlRebuildWrapper:(NVMTLCommandBuffer *)cb {
+    if (_as.instance || !_as.as || !cb || _wrapFailed) return NO;
+    if (!_wrapB) {
+        size_t as_size = 0, scratch_size = 0;
+        NVMTLBuffer *wb = [NVMTLBuffer new];
+        if (nvmtl_vk_accel_sizes(NULL, 0, 1, 1, &as_size, &scratch_size) || !as_size ||
+            (nvmtl_vk_buffer_create(as_size, 0, &wb->_b) && nvmtl_vk_buffer_create(as_size, 1, &wb->_b))) {
+            _wrapFailed = YES;
+            nvlog("acceleration structure %p: its one-instance top level could not be made - a kernel bound to it gets the bottom level, which a ray query cannot start from", (__bridge void *)self);
+            return NO;
+        }
+        if (nvmtl_vk_accel_create(&wb->_b, as_size, 1, &_wrap) ||
+            nvmtl_vk_buffer_create(64, 1, &_wrapInst) || !_wrapInst.map ||
+            (nvmtl_vk_buffer_create(scratch_size + 256, 0, &_wrapScratch) && nvmtl_vk_buffer_create(scratch_size + 256, 1, &_wrapScratch))) {
+            nvmtl_vk_accel_destroy(&_wrap);
+            if (_wrapInst.buf) nvmtl_vk_buffer_destroy(&_wrapInst);
+            memset(&_wrapInst, 0, sizeof _wrapInst); memset(&_wrapScratch, 0, sizeof _wrapScratch);
+            _wrapFailed = YES;
+            nvlog("acceleration structure %p: its one-instance top level could not be made - a kernel bound to it gets the bottom level, which a ray query cannot start from", (__bridge void *)self);
+            return NO;
+        }
+        _wrapB = wb;
+        _wrapIft = ~0u;
+        nvlog("acceleration structure %p: one-instance top level %zu bytes at %llx over the primitives at %llx", (__bridge void *)self, as_size,
+              (unsigned long long)_wrap.addr, (unsigned long long)_as.addr);
+    }
+    if (_wrapIft != _iftAdd) {
+        // a default MTLAccelerationStructureInstanceDescriptor: the identity in column-major MTLPackedFloat4x3, no options,
+        // mask 0xFF, table offset 0, structure 0 (nvmtl_vk_convert_instances adds the structure's own geometry offset)
+        uint32_t mtl[16] = { 0 };
+        float *m = (float *)mtl;
+        m[0] = m[4] = m[8] = 1.0f;
+        mtl[13] = 0xFFu;
+        const uint64_t addr = _as.addr;
+        const uint32_t add = _iftAdd;
+        nvmtl_vk_convert_instances(mtl, 64, 1, &addr, 1, _wrapInst.map, 0, NULL, &add, 0);
+        _wrapIft = _iftAdd;
+    }
+    const uint64_t scratch = (nvmtl_vk_buffer_address(&_wrapScratch) + 255ull) & ~255ull;
+    if (nvmtl_vk_cmd_build_accel(&cb->_c, &_wrap, NULL, 0, nvmtl_vk_buffer_address(&_wrapInst), 1, scratch)) {
+        nvlog("acceleration structure %p: its one-instance top level build FAILED", (__bridge void *)self);
+        return NO;
+    }
+    _wrapBuilt = YES;
+    return YES;
+}
 - (void)dealloc {
     nvmtl_rt_count_bump(NVMTL_RT_AS_DEAD);
+    nvmtl_vk_accel_destroy(&_wrap);
+    if (_wrapInst.buf) nvmtl_vk_buffer_destroy(&_wrapInst);
+    if (_wrapScratch.buf) nvmtl_vk_buffer_destroy(&_wrapScratch);
+    _wrapB = nil;
     nvmtl_vk_accel_destroy(&_as);
     if (_uid.buf) nvmtl_vk_buffer_destroy(&_uid);
     if (_scratch.buf) nvmtl_vk_buffer_destroy(&_scratch);
@@ -9635,7 +9701,10 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
     // the % 64 entirely under contention, so the census fired at an unpredictable rate.
     { static unsigned long long nb; if (__atomic_add_fetch(&nb, 1, __ATOMIC_RELAXED) % 64 == 0) nvmtl_rt_census(); }
     if (nvmtl_vk_cmd_build_accel(&_cb->_c, &dst->_as, geoms, n, inst_addr, icount, scratch_addr)) nvlog("build acceleration structure: FAILED");
-    else nvlog("build acceleration structure %p: %s (%u %s)", (__bridge void *)dst, instance ? "instances" : "primitives", instance ? icount : n, instance ? "instances" : "geometries");
+    else {
+        nvlog("build acceleration structure %p: %s (%u %s)", (__bridge void *)dst, instance ? "instances" : "primitives", instance ? icount : n, instance ? "instances" : "geometries");
+        if (!instance) [dst nvmtlRebuildWrapper:_cb];
+    }
 }
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)src descriptor:(MTLAccelerationStructureDescriptor *)d
                        destination:(id<MTLAccelerationStructure>)dst scratchBuffer:(id<MTLBuffer>)s scratchBufferOffset:(NSUInteger)o {
@@ -9652,6 +9721,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
     if (![d nvmtlEnsureCreated:s->_as.instance]) return;
     [self nvmtlTrack:s]; [self nvmtlTrack:d];
     if (nvmtl_vk_cmd_copy_accel(&_cb->_c, &s->_as, &d->_as)) nvlog("copy acceleration structure: FAILED");
+    else if (!d->_as.instance) { d->_iftAdd = s->_iftAdd; [d nvmtlRebuildWrapper:_cb]; }
     if (s->_uid.buf) {
         if (d->_uid.size < s->_uid.size) {
             if (d->_uid.buf) { NVMTLBuffer *old = [NVMTLBuffer new]; old->_b = d->_uid; if (!_cb->_scratch) _cb->_scratch = [NSMutableArray new]; [_cb->_scratch addObject:old]; }

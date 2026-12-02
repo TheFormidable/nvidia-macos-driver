@@ -8484,6 +8484,21 @@ air_rt_accel_shadow(struct air_tr *t)
    return 0;
 }
 
+/* meta: a primitive acceleration structure is a shadow (1) when the module's text names an intersection query or an
+ * intersection (meta/mod.rs:740-744, the arm it shares with an instance structure), or else
+ * KernRole::PrimitiveAccelerationStructure (0: not ported); -1 when the text is not the request */
+static int
+air_rt_prim_shadow(struct air_tr *t)
+{
+   static const char *const marks[] = { "_intersection_query.", "@air.intersect." };
+   for (unsigned k = 0; k < ARRAY_SIZE(marks); k++) {
+      const int h = air_rt_text_has(t, marks[k]);
+      if (h)
+         return h;
+   }
+   return 0;
+}
+
 /* v is operand `at` of an air.intersect.* call (its family in *f) */
 static bool
 air_rt_intersect_use(LLVMValueRef user, LLVMValueRef v, struct air_rt_family *f, unsigned *at)
@@ -8540,7 +8555,10 @@ air_rt_table_only(struct air_tr *t, LLVMValueRef v, const char *what)
    }
 }
 
-/* an air.instance_acceleration_structure argument of a kernel */
+/* an air.instance_acceleration_structure or air.primitive_acceleration_structure argument of a kernel; a primitive one
+ * an intersection names is the same shadow (meta/mod.rs:740-744: KernRole::AccelerationStructureShadow at its slot), and
+ * the plugin binds a one-instance top level over it there (NVMTLObjects.m nvmtlRebuildWrapper), the structure a ray query
+ * starts from */
 static void
 air_rt_bind_accel(struct air_tr *t, const struct air_arg *a, unsigned i)
 {
@@ -8548,9 +8566,12 @@ air_rt_bind_accel(struct air_tr *t, const struct air_arg *a, unsigned i)
       unsupported(t, "an acceleration structure argument of a vertex or fragment function");
    if (a->fc_node)
       unsupported(t, "an acceleration structure argument under a function constant");
-   const int shadow = air_rt_accel_shadow(t);
+   const bool prim = !strcmp(a->kind, "air.primitive_acceleration_structure");
+   const int shadow = prim ? air_rt_prim_shadow(t) : air_rt_accel_shadow(t);
    if (shadow < 0)
       unsupported(t, "an acceleration structure argument in a request that is not the translator's text");
+   if (!shadow && prim)
+      unsupported(t, "a primitive acceleration structure no intersection names (meta: KernRole::PrimitiveAccelerationStructure)");
    if (!shadow) {
       /* KernRole::Other: nothing bound; the translator emits no use of it either */
       if (L.LLVMGetFirstUse(a->param))
@@ -8656,7 +8677,7 @@ air_rt_intersect(struct air_tr *t, LLVMValueRef call, const char *name)
    }
    struct hash_entry *he = t->rt_accel ? _mesa_hash_table_search(t->rt_accel, root) : NULL;
    if (!he)
-      unsupported(t, "ray query: the acceleration structure operand is not an instance acceleration structure argument "
+      unsupported(t, "ray query: the acceleration structure operand is not an acceleration structure argument "
                      "(a structure loaded from memory is not ported)");
    const unsigned slot = (unsigned)(uintptr_t)he->data - 1;
    bool side = false;
@@ -8805,7 +8826,8 @@ air_bind_arguments(struct air_tr *t, LLVMValueRef args_node)
    for (unsigned i = 0; i < n; i++)
       t->rt_slot31 |= args[i].location == 31 && (!strcmp(args[i].kind, "air.buffer") ||
                       !strcmp(args[i].kind, "air.indirect_buffer") ||
-                      !strcmp(args[i].kind, "air.instance_acceleration_structure"));
+                      !strcmp(args[i].kind, "air.instance_acceleration_structure") ||
+                      !strcmp(args[i].kind, "air.primitive_acceleration_structure"));
    /* Round 12 (NVMTL_AIR_NIR_KEPT_SELF): the buffers the translator would keep as descriptors, decided here when its
     * rule is sure to give the same answer (air_dd_before_passes' pre_sure, and an access LLVM's passes keep): every
     * buffer this would ask about is kept, as 32-bit words its module only reads (descriptor_elem_bits 32, no guarded
@@ -8945,8 +8967,9 @@ air_bind_arguments(struct air_tr *t, LLVMValueRef args_node)
                      "the translator's cell staging and slice writer are not ported");
       } else if (!strcmp(a->kind, "air.stage_in") && t->stage == NVMTL_AIR_NIR_STAGE_KERNEL) {
          air_bind_kernel_stage_in(t, a);   /* round 13 */
-      } else if (!strcmp(a->kind, "air.instance_acceleration_structure")) {
-         air_rt_bind_accel(t, a, i);   /* round 24 */
+      } else if (!strcmp(a->kind, "air.instance_acceleration_structure") ||
+                 !strcmp(a->kind, "air.primitive_acceleration_structure")) {
+         air_rt_bind_accel(t, a, i);   /* round 24; a primitive structure: MetalAbyss rayOracle */
       } else if (!strcmp(a->kind, "air.intersection_function_table")) {
          air_rt_bind_table(t, a);      /* round 24 */
       } else if (!strcmp(a->kind, "air.threadgroup")) {
@@ -20563,10 +20586,13 @@ air_reflect(struct air_tr *t, LLVMValueRef args_node)
       } else if (kernel && (t->ib_zero || t->ib) && !strcmp(role, "imageblock")) {
          /* round 19: a tile function's implicit imageblock binds nothing (the translator reflects it in
           * imageblock_layouts and implicit_imageblock_attachments, which no reader of the plugin's takes) */
-      } else if (kernel && !strcmp(role, "instance_acceleration_structure") && air_rt_accel_shadow(t) >= 0) {
+      } else if (kernel && ((!strcmp(role, "instance_acceleration_structure") && air_rt_accel_shadow(t) >= 0) ||
+                            (!strcmp(role, "primitive_acceleration_structure") && air_rt_prim_shadow(t) > 0))) {
          /* round 24: reflect/mod.rs:2673-2688, KernRole::AccelerationStructureShadow(n) at the buffer binding n (no
-          * type, no access); a structure no intersection names is KernRole::Other, which the reflection skips */
-         if (air_rt_accel_shadow(t)) {
+          * type, no access); an instance structure no intersection names is KernRole::Other, which the reflection
+          * skips; a primitive one an intersection names is the same shadow (meta/mod.rs:740-744), any other primitive
+          * one (KernRole::PrimitiveAccelerationStructure) is refused below */
+         if (!strcmp(role, "primitive_acceleration_structure") || air_rt_accel_shadow(t)) {
             air_rf_binding_head(s, "AccelerationStructureShadow", slot, slot < 32, slot, 1, true, idx);
             ralloc_strcat(&s->b, ",\"address_space\":null,\"declared_size\":null,\"extent\":null,\"footprint\":null,"
                                  "\"type_layout\":null,\"type_name\":null,\"texture_shape\":null,\"embedded_source\":null,"
