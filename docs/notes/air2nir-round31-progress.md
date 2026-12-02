@@ -69,6 +69,17 @@ at start. caffeinate pid in w41/caffeinate.pid (restart it after a reboot). Coun
   linked text: before and after the same (left).
 - Debt: not worked on.
 
-## NEXT
-- Package 3.0.54 from the pushed head (w36/package.sh 3.0.54, w36/sign.sh 3.0.54 w41/signed), report, caffeinate off.
+## Package 3.0.54 (not installed)
+- w36/package.sh 3.0.54 at 394541a6 (logs/r27/package-3.0.54-build.log, rc 0): NVK and the plugin rebuilt (release
+  plugin sha 07bc34cc, warnings 0), the translator up to date; VERSION 3.0.54, NULLMOTH-LOCAL-BUILD.txt commit 394541a6.
+- w36/sign.sh 3.0.54 w41/signed: nullmoth-nvidia-3.0.54-air2nir.tar.gz, sha256
+  233f2b8122c287bfbb9fb7e2b16ab3b830e300f0071caa43f015cd51244dfcd6, 417,430,192 bytes; check_package: SHA256SUMS lists
+  all 587 files, no problem; chain NullMoth Fork Software Signing / Code Signing CA / Root CA as 3.0.53. First start
+  after install: the road's entries are named by the new build (cold once).
+- Scratch worktrees of src: w41/tree-3053 (3465b7cd) and w41/tree-before (37abe2c1 + the measure hooks).
+
+## NEXT (later rounds)
+- A table of linked intersection functions (the C link declines ift_runtime's rewrite; the frontend refuses the linked
+  text) and dynamic-library externs (nvmtl_link_externs, not ported): the translator's still.
+- The debt (33 buffers: phis 22, constant T& 9, unbound 2).
 note: the running copy keeps the old line; MetalAbyss production log is out/report.driver.log
