@@ -68,7 +68,7 @@ def reflect_main(args):
         files += [l.rstrip("\n") for l in open(a[1:]) if l.strip()] if a.startswith("@") else [a]
     env = dict(os.environ, MESA_SHADER_CACHE_DISABLE="true")
     counts = collections.Counter(); keys = collections.Counter(); why = collections.Counter(); refused = collections.Counter()
-    by_stage = collections.Counter(); descs = collections.Counter()
+    by_stage = collections.Counter(); descs = collections.Counter(); noc = collections.Counter()
     o = open(out, "w")
     while files:
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as t:
@@ -104,6 +104,15 @@ def reflect_main(args):
                 elif kept not in ("0", "0x0") and not kept.startswith("ERR:"):
                     descs["KEPT WITHOUT ASKING (the road would read a kept buffer through its address)"] += 1
                     o.write("UNASKED\t%s\t%s\t%s\tkept %s\n" % (f[1], f[2], f[3], kept))
+                continue
+            if f[0] == "NOC" and len(f) >= 7:
+                # round 26 (AIRSWEEP_NO_ORACLE=1): a function no lowered translator module judges, made in the experimental
+                # mode and validated without an oracle: a class of its own, never agreement, debt or a bug (the production
+                # answer stays the REFUSED line that follows)
+                noc["made without an oracle" if f[4] == "0" else "refused without an oracle too"] += 1
+                if f[4] == "0":
+                    noc["... every check passed" if f[5] == "PASS" else "... A CHECK FAILED"] += 1
+                o.write("NOORACLE\t%s\t%s\t%s\tstatus %s %s %s %s\n" % (f[1], f[2], f[3], f[4], f[5], f[6], f[7] if len(f) > 7 else ""))
                 continue
             if f[0] == "KSELF" and len(f) >= 7:
                 # round 12: kept buffers the frontend decided itself, against the translator's module
@@ -209,6 +218,10 @@ def reflect_main(args):
     for k, n in refused.most_common(15):
         print("%6d  %s" % (n, k))
     print("descriptor buffers: " + (", ".join("%s %d" % kv for kv in sorted(descs.items())) or "none asked for"))
+    # round 26: the "no oracle" class (AIRSWEEP_NO_ORACLE=1), apart from agreement, debt and bugs
+    if noc:
+        print("no oracle (the experimental mode, development plugins only; not agreement, debt or a bug): " +
+              ", ".join("%s %d" % kv for kv in sorted(noc.items())))
     if debt_groups:
         import debt_groups as dg
         grammar, prev = debt_groups

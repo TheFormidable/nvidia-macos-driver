@@ -217,24 +217,29 @@ static inline int nvmtl_air_nir_statics_match(const struct nvmtl_air_nir_result 
 #define NVMTL_AN_NO_PIPELINE 100
 struct nvmtl_air_nir_entry_head {
     uint32_t magic;
-    uint32_t result_size;   /* sizeof(struct nvmtl_air_nir_result) of the writer: another size is a miss */
+    uint32_t result_size;   /* NVMTL_AN_RESULT_CACHED of the writer: another size is a miss */
     int32_t status;
     uint32_t blob_size;
 };
+/* Round 26: the part of the result an entry keeps, the result up to the validation report (version 15's no_oracle, a
+ * pointer of the process that asked, never cached): the entries keep the form and size they had before version 15 */
+#define NVMTL_AN_RESULT_CACHED ((size_t)NVMTL_AIR_NIR_RESULT_V14_SIZE)
+_Static_assert(NVMTL_AIR_NIR_RESULT_V14_SIZE == offsetof(struct nvmtl_air_nir_result, no_oracle), "the cached result ends at no_oracle");
 static inline size_t nvmtl_air_nir_entry_size(size_t blob_size)
 {
-    return sizeof(struct nvmtl_air_nir_entry_head) + sizeof(struct nvmtl_air_nir_result) + blob_size;
+    return sizeof(struct nvmtl_air_nir_entry_head) + NVMTL_AN_RESULT_CACHED + blob_size;
 }
 /* out holds nvmtl_air_nir_entry_size(blob_size) bytes; returns that size */
 static inline size_t nvmtl_air_nir_entry_pack(uint8_t *out, int32_t status, const struct nvmtl_air_nir_result *r,
                                               const void *blob, size_t blob_size)
 {
-    struct nvmtl_air_nir_entry_head h = { NVMTL_AN_ENTRY_MAGIC, (uint32_t)sizeof *r, status, (uint32_t)blob_size };
+    struct nvmtl_air_nir_entry_head h = { NVMTL_AN_ENTRY_MAGIC, (uint32_t)NVMTL_AN_RESULT_CACHED, status, (uint32_t)blob_size };
     struct nvmtl_air_nir_result copy = *r;
     copy.nir = NULL;
+    copy.size = (uint32_t)NVMTL_AN_RESULT_CACHED;
     memcpy(out, &h, sizeof h);
-    memcpy(out + sizeof h, &copy, sizeof copy);
-    if (blob_size) memcpy(out + sizeof h + sizeof copy, blob, blob_size);
+    memcpy(out + sizeof h, &copy, NVMTL_AN_RESULT_CACHED);
+    if (blob_size) memcpy(out + sizeof h + NVMTL_AN_RESULT_CACHED, blob, blob_size);
     return nvmtl_air_nir_entry_size(blob_size);
 }
 /* 0 and the parts for an entry this build wrote (a shader for status OK, none for a refusal), -1 for anything else */
@@ -242,16 +247,18 @@ static inline int nvmtl_air_nir_entry_unpack(const uint8_t *in, size_t n, int32_
                                              const uint8_t **blob, size_t *blob_size)
 {
     struct nvmtl_air_nir_entry_head h;
-    if (!in || n < sizeof h + sizeof *r) return -1;
+    if (!in || n < sizeof h + NVMTL_AN_RESULT_CACHED) return -1;
     memcpy(&h, in, sizeof h);
-    if (h.magic != NVMTL_AN_ENTRY_MAGIC || h.result_size != sizeof *r || n != nvmtl_air_nir_entry_size(h.blob_size)) return -1;
+    if (h.magic != NVMTL_AN_ENTRY_MAGIC || h.result_size != NVMTL_AN_RESULT_CACHED || n != nvmtl_air_nir_entry_size(h.blob_size)) return -1;
     if ((h.status == NVMTL_AIR_NIR_OK) != (h.blob_size != 0)) return -1;
-    memcpy(r, in + sizeof h, sizeof *r);
-    if (r->size != sizeof *r) return -1;
+    memset(r, 0, sizeof *r);
+    memcpy(r, in + sizeof h, NVMTL_AN_RESULT_CACHED);
+    if (r->size != NVMTL_AN_RESULT_CACHED) return -1;
+    r->size = sizeof *r;
     r->nir = NULL;
     r->message[sizeof r->message - 1] = 0;
     *status = h.status;
-    *blob = h.blob_size ? in + sizeof h + sizeof *r : NULL;
+    *blob = h.blob_size ? in + sizeof h + NVMTL_AN_RESULT_CACHED : NULL;
     *blob_size = h.blob_size;
     return 0;
 }

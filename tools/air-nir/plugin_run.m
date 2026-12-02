@@ -1282,6 +1282,16 @@ run_render_test(const struct rtest *t)
       fprintf(rtsv, "%s\tnone\tSKIPPED\t\t\t\t\t0\tneeds %s=1\t%s\n", name, t->needs_env, t->tolerance);
       return SKIPPED;
    }
+   if (t->unless_env && getenv(t->unless_env) && !strcmp(getenv(t->unless_env), "1")) {   /* round 26 */
+      printf("%-16s SKIPPED  with %s=1\n", name, t->unless_env);
+      fprintf(rtsv, "%s\tnone\tSKIPPED\t\t\t\t\t0\twith %s=1\t%s\n", name, t->unless_env, t->tolerance);
+      return SKIPPED;
+   }
+   if (!strcmp(t->air, "sa_text") && access(path, R_OK) != 0) {   /* round 26: the system's text fragment: PLUGIN_RUN_EXTRA_AIR */
+      printf("%-16s SKIPPED  no %s.metallib (PLUGIN_RUN_EXTRA_AIR)\n", name, t->air);
+      fprintf(rtsv, "%s\tnone\tSKIPPED\t\t\t\t\t0\tno library\t%s\n", name, t->tolerance);
+      return SKIPPED;
+   }
    if (!strcmp(t->air, "qc_blit") && access(path, R_OK) != 0) {   /* QuartzCore's functions: PLUGIN_RUN_EXTRA_AIR */
       printf("%-16s SKIPPED  no %s.metallib (PLUGIN_RUN_EXTRA_AIR)\n", name, t->air);
       fprintf(rtsv, "%s\tnone\tSKIPPED\t\t\t\t\t0\tno library\t%s\n", name, t->tolerance);
@@ -1304,6 +1314,13 @@ run_render_test(const struct rtest *t)
          vf = [lib newFunctionWithName:@(t->vfn) constantValues:cv error:&e];
       ff = t->ffn ? [lib newFunctionWithName:@(t->ffn) constantValues:cv error:&e] : nil;
       [cv release];
+   }
+   id<MTLLibrary> vlib = nil;
+   if (!vf && t->vair) {   /* round 26: the vertex function from a library of its own */
+      char vp[2048];
+      snprintf(vp, sizeof vp, "%s/%s.metallib", air_dir, t->vair);
+      vlib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(vp)] error:&e];
+      vf = [vlib newFunctionWithName:@(t->vfn)];
    }
    if (!vf)
       vf = [lib newFunctionWithName:@(t->vfn)];

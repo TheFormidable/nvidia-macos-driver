@@ -99,6 +99,8 @@ struct rtest {
    unsigned views;                   /* round 19: vertex amplification into this many views (maxVertexAmplificationCount,
                                       * setVertexAmplificationCount:viewMappings: view i to layer i) of 2D array targets
                                       * of as many layers, each read back after the one before (back[i]) */
+   const char *unless_env;           /* round 26: skipped when this variable is 1 in the environment */
+   const char *vair;                 /* round 26: the library of the vertex function (NULL: air's); air's is the fragment's */
 };
 
 static id<MTLBuffer>
@@ -2116,6 +2118,122 @@ rk24_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k26, r_k26_release (round 26): a function without an oracle, made in the experimental mode ------------------
+ * r_k26.metal: a grid of cells in a device int buffer (width, height, each cell's offset of its list in the same buffer),
+ * each list a count and indices into a buffer of segments; the pointer to the pixel's list is null outside the grid (a
+ * phi of a pointer into the grid and null), tested in the entry and again in a helper. The translator's lowered module
+ * is not made (it errs: a logical pointer has no null), so a release plugin makes no pipeline of it on either road
+ * (r_k26_release); a development plugin with NVMTL_AIR_NIR_NO_ORACLE=1 makes it on the road, every buffer at its address,
+ * and the draw is compared with what the CPU computes here (r_k26). */
+struct rk26_seg { float color[4]; float center[2]; float radius, weight; };
+struct rk26_uni { float cells[2], bias[2], tint[4]; };
+#define RK26_W 4
+#define RK26_H 4
+#define RK26_SEGS 8
+static const struct rk26_uni rk26_u = { { 7, 7 }, { -1.5f, -1.5f }, { 1, 0.5f, 0.25f, 2 } };
+static struct rk26_seg rk26_s[RK26_SEGS];
+static int32_t rk26_grid[2 + RK26_W * RK26_H + RK26_W * RK26_H * 4];
+static void
+rk26_setup(struct rrun *r)
+{
+   setup_quad(r);
+   for (unsigned i = 0; i < RK26_SEGS; i++)
+      rk26_s[i] = (struct rk26_seg){ { i / 8.0f, (8 - i) / 16.0f, 0.25f * (i % 4), 1 }, { i * 0.125f, 0.5f - i * 0.0625f },
+                                     0.5f, (i + 1) / 4.0f };
+   memset(rk26_grid, 0, sizeof rk26_grid);
+   rk26_grid[0] = RK26_W;
+   rk26_grid[1] = RK26_H;
+   unsigned at = 2 + RK26_W * RK26_H;
+   for (unsigned y = 0; y < RK26_H; y++)
+      for (unsigned x = 0; x < RK26_W; x++) {
+         const unsigned n = (x + 2 * y) % 4;
+         rk26_grid[2 + x + y * RK26_W] = (int32_t)at;
+         rk26_grid[at++] = (int32_t)n;
+         for (unsigned i = 0; i < n; i++)
+            rk26_grid[at++] = (int32_t)((x * 3 + y * 5 + i) % RK26_SEGS);
+      }
+   r->fbuf[0] = rbuf(&rk26_u, sizeof rk26_u);
+   r->fbuf[1] = rbuf(rk26_s, sizeof rk26_s);
+   r->fbuf[2] = rbuf(rk26_grid, sizeof rk26_grid);
+}
+static bool
+rk26_check(struct rrun *r)
+{
+   unsigned outside = 0, empty = 0, drawn = 0;
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const float uv[2] = { px_u(px), px_v(py) };
+         const int cx = (int)floorf(uv[0] * rk26_u.cells[0] + rk26_u.bias[0]), cy = (int)floorf(uv[1] * rk26_u.cells[1] + rk26_u.bias[1]);
+         float v[4] = { 0, 0, 0, 0.5f };
+         if (cx < 0 || cy < 0 || cx >= RK26_W || cy >= RK26_H)
+            outside++;   /* the pointer is null */
+         else {
+            const int32_t *list = rk26_grid + rk26_grid[2 + cx + cy * RK26_W];
+            if (!list[0])
+               empty++;
+            else {
+               float acc[4] = { 0, 0, 0, 0 };
+               for (int i = 1; i <= list[0]; i++) {
+                  const struct rk26_seg *sg = &rk26_s[list[i]];
+                  for (unsigned c = 0; c < 4; c++)
+                     acc[c] += sg->color[c] * sg->weight;
+                  acc[0] += sg->center[0] * sg->radius;
+                  acc[1] += sg->center[1] * sg->radius;
+               }
+               for (unsigned c = 0; c < 4; c++)
+                  v[c] = acc[c] * rk26_u.tint[c];
+               drawn++;
+            }
+         }
+         if (!rwant(r, 0, px, py, v, 4, 1e-6f))
+            return false;
+      }
+   if (!outside || !empty || !drawn) {
+      snprintf(r->why, sizeof r->why, "the setup covers %u null, %u empty and %u drawn pixels: each kind must occur", outside,
+               empty, drawn);
+      return false;
+   }
+   return true;
+}
+
+/* r_k26_text (round 26): the system's text fragment itself (sa_text.metallib, PLUGIN_RUN_EXTRA_AIR) with our vertex stage,
+ * made in the experimental mode and drawn with its uniforms zero (every pixel's cell 0, 0) over a grid of one cell whose
+ * list is empty (the pointer not null, its count 0) on the left half of the draws and of no cell (the pointer null) on the
+ * right: it returns 0 at every pixel either way (the AIR's own two early returns), which the CPU knows without its
+ * math; r_k26 runs the rest of the shape */
+static int32_t rk26t_grid[2][4] = { { 1, 1, 3, 0 }, { 0, 0, 0, 0 } };
+static unsigned rk26t_half;
+static void
+rk26t_setup(struct rrun *r)
+{
+   setup_quad(r);
+   static uint8_t zero[256];
+   r->fbuf[0] = rbuf(zero, 192);
+   r->fbuf[1] = rbuf(zero, 96 * 2);
+   r->fbuf[2] = rbuf(rk26t_grid[rk26t_half], sizeof rk26t_grid[0]);
+   r->fbuf[3] = rbuf(zero, 16);
+   r->fbuf[4] = rbuf(zero, 16);
+   rt_setup(r);
+   MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+   td.usage = MTLTextureUsageShaderRead;
+   td.storageMode = MTLStorageModePrivate;
+   r->ftex[1] = [dev newTextureWithDescriptor:td];   /* the second texture argument: the same texels */
+   r->tstage[1] = rbuf(r->tex, sizeof r->tex);
+   r->tw[1] = r->th[1] = 16;
+   r->tbpp[1] = 4;
+   rk26t_half ^= 1;
+}
+static bool
+rk26t_check(struct rrun *r)
+{
+   const float v[4] = { 0, 0, 0, 0 };
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++)
+         if (!rwant(r, 0, px, py, v, 4, 0))
+            return false;
+   return true;
+}
+
 /* ---- r_k23b (round 23, piece 2): a texture and a sampler passed to a helper, beside piece 1's Tables ------------- */
 static void
 rk23b_setup(struct rrun *r)
@@ -3857,6 +3975,26 @@ static const struct rtest rtests[] = {
      rk23a_setup, rk24_check, "1e-6 (halves); round 24: the same with a plain half pointer (a runtime array) indexed from "
      "data, which both the translator and the frontend keep; an NVK before round 24 asks the translator's module "
      "(PLUGIN_RUN_NO_SPIRV=1 fails there)", .road = true },
+   { "r_k26", "r_k26", "rk26_vs", "rk26_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk26_setup,
+     rk26_check, "1e-6 (exact sums and products); round 26, a function without an oracle: a pointer into a device grid that "
+     "is null outside it (a phi with null, tested in the entry and in a helper), the lists it names read through it and the "
+     "segments they index; the translator's lowered module is not made (a logical pointer has no null), and a development "
+     "plugin with NVMTL_AIR_NIR_NO_ORACLE=1 makes it on the road, every buffer at its address, validated without an oracle",
+     .road = true, .needs_env = "NVMTL_AIR_NIR_NO_ORACLE", .variant_log = "made WITHOUT AN ORACLE" },
+   { "r_k26_release", "r_k26", "rk26_vs", "rk26_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk26_setup,
+     rk26_check, "1e-6; round 26: r_k26 as a release plugin (or a development one without the switch) makes it, as 3.0.51: the "
+     "road refuses it (the descriptor retry reads the translator's module as the plugin keeps it when its address lowering "
+     "refuses, every buffer a descriptor, and a pointer into one is a value), and the SPIR-V road's pipeline is that module",
+     .spirv_road = true, .unless_env = "NVMTL_AIR_NIR_NO_ORACLE" },
+   { "r_k26_text", "sa_text", "rk26_textvs", "textFragment_watchPreview", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0,
+     NULL, NULL, rk26t_setup, rk26t_check, "exact (0); round 26: the system's text fragment (PLUGIN_RUN_EXTRA_AIR sa_text.metallib) "
+     "in the experimental mode (NVMTL_AIR_NIR_NO_ORACLE=1), on the road, with a grid whose one cell's list is empty, then "
+     "(PLUGIN_RUN_TIMES=2) with no cell, so the pointer is null: it returns 0 either way", .road = true,
+     .needs_env = "NVMTL_AIR_NIR_NO_ORACLE", .variant_log = "made WITHOUT AN ORACLE", .vair = "r_k26" },
+   { "r_k26_text_release", "sa_text", "rk26_textvs", "textFragment_watchPreview", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6,
+     1, 0, NULL, NULL, rk26t_setup, rk26t_check, "exact (0); round 26: the system's text fragment as a release plugin makes it "
+     "(without the switch), as 3.0.51: refused by the road, made by the SPIR-V road (the translator's module as the plugin "
+     "keeps it when its address lowering refuses)", .spirv_road = true, .unless_env = "NVMTL_AIR_NIR_NO_ORACLE", .vair = "r_k26" },
    { "r_k23b", "r_k23b", "rk23b_vs", "rk23b_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL,
      rk23b_setup, rk23b_check, "2e-3 (a half product); RenderBox's alpha_effect shape: a texture and a sampler the "
      "fragment passes to a helper Apple's compiler does not inline, which samples it, beside piece 1's Tables; the "

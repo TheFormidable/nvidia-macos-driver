@@ -601,6 +601,28 @@ main(int argc, char **argv)
                   printf("DSC\t%s\t%s\t%s\t%#x\t", path, name, lists[l][1], wanted);
                   if (k)
                      printf("ERR:%s\t%d\n", ke, st);
+                  /* round 26, AIRSWEEP_NO_ORACLE=1: a function refused for want of the buffers the translator keeps, whose
+                   * lowered module is not made (no oracle), asked again in the experimental mode
+                   * (NVMTL_AIR_NIR_NO_ORACLE: every buffer at its address, validated without an oracle):
+                   * "NOC<TAB>file<TAB>function<TAB>stage<TAB>status<TAB>PASS|FAIL<TAB>the report's checks" */
+                  if (k && asked && st && getenv("AIRSWEEP_NO_ORACLE")) {
+                     struct nvmtl_air_nir_request nr = req;
+                     nr.flags = (req.flags | NVMTL_AIR_NIR_NO_ORACLE) & ~NVMTL_AIR_NIR_REFLECT_ONLY;
+                     struct nvmtl_air_nir_result nres = { sizeof nres };
+                     const int nst = to_nir(dev, &nr, &nres);
+                     if (nres.nir)
+                        free_nir(nres.nir);
+                     const char *rep = nres.no_oracle ? nres.no_oracle : "";
+                     const char *checks = strstr(rep, "\"checks\":");
+                     char cbuf[96] = "-";
+                     if (checks)
+                        snprintf(cbuf, sizeof cbuf, "%.*s", (int)strcspn(checks, "}") + 1, checks);
+                     clean(nres.message);
+                     printf("NOC\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", path, name, lists[l][1], nst,
+                            !nst && strstr(rep, "\"pass\":true") ? "PASS" : "FAIL", cbuf, nst ? nres.message : "-");
+                     free(nres.reflection);
+                     free(nres.no_oracle);
+                  }
                   else if (!asked)
                      printf("%#x\t%d\n", kept, st);
                   else {

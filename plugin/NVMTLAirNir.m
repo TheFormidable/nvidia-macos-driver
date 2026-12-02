@@ -45,6 +45,7 @@ static int g_air_nir_v10;                          // the NVK reads version 10: 
 static int g_air_nir_v11;                          // the NVK reads version 11: stencil export emulated as the SPIR-V road's
 static int g_air_nir_v12;                          // the NVK reads version 12: a sampled cube read by texel through the read sampler
 static int g_air_nir_v13;                          // the NVK reads version 13: [[color(n)]] read through copies (NVMTL_AIR_NIR_FETCH_COPY)
+static int g_air_nir_v15;                          // the NVK reads version 15: the experimental mode (NVMTL_AIR_NIR_NO_ORACLE, round 26)
 static int nvmtl_air_nir_stage_in_ok(void) { return nvmtl_air_nir_on() && g_air_nir_v11; }
 static NSString *g_air_nir_ids;                    // this NVK's and this LLVM's identity, in every cache key
 
@@ -214,6 +215,7 @@ static int nvmtl_air_nir_on(void)
             g_air_nir_v11 = nvmtl_vk_air_nir_version() >= 11;
             g_air_nir_v12 = nvmtl_vk_air_nir_version() >= 12;
             g_air_nir_v13 = nvmtl_vk_air_nir_version() >= 13;
+            g_air_nir_v15 = nvmtl_vk_air_nir_version() >= 15;
             g_air_nir_ids = [NSString stringWithFormat:@"nvk %s llvm %llu.%ld.%llu", uuid, (unsigned long long)st.st_size,
                              (long)st.st_mtimespec.tv_sec, (unsigned long long)st.st_ino];
             if (nvmtl_air_nir_off_listed_here(g_air_nir_ids.UTF8String))
@@ -459,6 +461,7 @@ static void nvmtl_air_nir_store(NSString *path, NSString *memoKey, int32_t statu
     NSMutableData *e = [NSMutableData dataWithLength:nvmtl_air_nir_entry_size(n)];
     struct nvmtl_air_nir_result r = *res;
     r.reflection = NULL; r.reflection_size = 0;   /* only this process's pointer: the reflection has its own entry */
+    r.no_oracle = NULL; r.no_oracle_size = 0;     /* round 26: the validation report is this process's own */
     nvmtl_air_nir_entry_pack(e.mutableBytes, status, &r, blob, n);
     if (memoKey) [nvmtl_memo() setObject:e forKey:memoKey cost:e.length];
     if (!path) return;
@@ -621,6 +624,66 @@ static int nvmtl_air_nir_shader_with(NVMTLFunction *f, NSDictionary *tgLen, uint
     return 0;
 }
 
+// Round 26: the experimental mode, development plugins only (a release plugin ignores the switch and never sets the flag,
+// so it refuses such a function as 3.0.51 does). With NVMTL_AIR_NIR_NO_ORACLE=1, a function the translator cannot judge
+// (the descriptor retry finds no lowered module of it: the translator refuses or errs, so there is no oracle of its
+// buffers and no SPIR-V pipeline) is asked once more with NVMTL_AIR_NIR_NO_ORACLE: the frontend reads every buffer at
+// its address by Metal's contract, writes each decision with its reason and validates what it made without an oracle
+// (nir_validate after each stage, every memory access held to the AIR); a check that fails refuses it there. The
+// pipeline is NAK's compile of it, as any. The log says it was made so, and the report is kept beside the driver's log
+// (air-nir-no-oracle.jsonl in the plugin's shader-cache folder) for tools/air-nir/no-oracle.
+static int nvmtl_air_nir_no_oracle_on(void)
+{
+#if NVMTL_RELEASE
+    return 0;
+#else
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_AIR_NIR_NO_ORACLE"); on = e && e[0] == '1'; }
+    return on && g_air_nir_v15;
+#endif
+}
+
+#if !NVMTL_RELEASE
+static void nvmtl_air_nir_no_oracle_keep(NVMTLFunction *f, const struct nvmtl_air_nir_result *res)
+{
+    if (!res->no_oracle || !res->no_oracle_size) return;
+    NSString *dir = nvmtl_spvcache_dir();
+    if (!dir) return;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&lock);
+    FILE *fp = fopen([dir stringByAppendingPathComponent:@"air-nir-no-oracle.jsonl"].fileSystemRepresentation, "a");
+    if (fp) { fwrite(res->no_oracle, 1, res->no_oracle_size, fp); fputc('\n', fp); fclose(fp); }
+    os_unfair_lock_unlock(&lock);
+    (void)f;
+}
+
+// The experimental mode's request (no descriptor, every buffer at its address, validated without an oracle), its report
+// kept and its verdict logged; rc as nvmtl_air_nir_shader_with's
+static int nvmtl_air_nir_no_oracle_retry(NVMTLFunction *f, NSDictionary *tgLen, uint32_t flags, const uint32_t local[3],
+                                         NSDictionary *varyings, NSDictionary *stageKey, NSDictionary *samplers,
+                                         struct nvmtl_air_nir_result *res, void **nir, NSString **why, NSString **path,
+                                         NSString **memoKey, BOOL *hit)
+{
+    NSString *first = *why;
+    const int rc = nvmtl_air_nir_shader_with(f, tgLen, flags | NVMTL_AIR_NIR_NO_ORACLE, local, varyings, stageKey, samplers, NULL,
+                                             res, nir, why, path, memoKey, hit);
+    if (!*hit) nvmtl_air_nir_no_oracle_keep(f, res);
+    const char *rep = res->no_oracle ? res->no_oracle : "";
+    if (rc == 0)
+        nvmtl_air_nir_line("air-nir: %s %s made WITHOUT AN ORACLE (development switch NVMTL_AIR_NIR_NO_ORACLE=1): every buffer "
+                           "read at its address by Metal's contract, buffers %#x, validation %s%s", varyings ? "stage" : "kernel",
+                           f->_fname.UTF8String ?: "?", res->buffer_mask,
+                           *hit ? "as made before (from the shader cache)" : strstr(rep, "\"pass\":true") ? "passed" : "NOT PASSED",
+                           *hit ? "" : " (air-nir-no-oracle.jsonl)");
+    else
+        *why = [NSString stringWithFormat:@"%@; without an oracle (NVMTL_AIR_NIR_NO_ORACLE=1) too: %@", first ?: @"", *why ?: @"?"];
+    free(res->no_oracle);
+    res->no_oracle = NULL;
+    res->no_oracle_size = 0;
+    return rc;
+}
+#endif
+
 // The frontend's shader of f, through the shader cache. A function that indexes a buffer with a value read from memory
 // is refused at first with the buffers it so indexes (descriptor_wanted): the translator keeps some of them as
 // bounds-checked storage-buffer descriptors, and only its module says which. That module is made (nvmtl_function_spirv),
@@ -656,12 +719,28 @@ static int nvmtl_air_nir_shader(NVMTLFunction *f, NSDictionary *tgLen, uint32_t 
     g_fcwarm_quiet = quiet;
     struct nvmtl_air_nir_kept kept; memset(&kept, 0, sizeof kept);
     if (!spv || nvmtl_vk_descriptor_forms(spv.bytes, spv.length, varyings != nil, &kept.mask, kept.bits, &kept.guarded)) {
+#if !NVMTL_RELEASE
+        if (nvmtl_air_nir_no_oracle_on()) {   // round 26: no oracle (no module): the experimental mode
+            *why = [NSString stringWithFormat:@"%@; the translator's module %s", *why ?: @"", spv ? "does not lower" : "was not made"];
+            return nvmtl_air_nir_no_oracle_retry(f, tgLen, flags, local, varyings, stageKey, samplers, res, nir, why, path, memoKey, hit);
+        }
+#endif
         *why = [NSString stringWithFormat:@"%@; the translator's module, which says which of them it keeps as descriptors, %s",
                 *why ?: @"", spv ? "is not one the plugin's lowering takes" : "was not made"];
         return -1;
     }
+#if !NVMTL_RELEASE
+    extern _Thread_local int g_nvmtl_lowering_refused;
+    const int as_is = g_nvmtl_lowering_refused;   // round 26: the module read is the translator's as it was, not lowered
+#endif
     rc = nvmtl_air_nir_shader_with(f, tgLen, flags | NVMTL_AIR_NIR_DESCRIPTORS, local, varyings, stageKey, samplers, &kept, res, nir,
                                    why, path, memoKey, hit);
+#if !NVMTL_RELEASE
+    // round 26: the translator's address lowering refused its module, which the SPIR-V road then runs as it was: no lowered
+    // module says which buffers are kept (no oracle); refused with those buffers, the experimental mode makes it instead
+    if (rc != 0 && as_is && nvmtl_air_nir_no_oracle_on())
+        return nvmtl_air_nir_no_oracle_retry(f, tgLen, flags, local, varyings, stageKey, samplers, res, nir, why, path, memoKey, hit);
+#endif
     extern uint32_t nvmtl_vk_kept8_of(const uint8_t bits[32], uint32_t mask);
     if (rc == 0 && kept8) *kept8 = nvmtl_vk_kept8_of(kept.bits, kept.mask);
     static _Atomic unsigned said;

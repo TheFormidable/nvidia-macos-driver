@@ -582,6 +582,22 @@ struct air_tr {
    bool tx_ok;
    bool tx_run;                 /* round 18: air_tx_run read the text (with or without the request's constants) */
    struct air_ib *ib;           /* round 20: a kernel's explicit imageblock as the translator stages it (air_ib_before_passes) */
+   /* round 26: the experimental mode (NVMTL_AIR_NIR_NO_ORACLE) and the validation without an oracle
+    * (NVMTL_AIR_NIR_VALIDATE, which the experimental mode implies): what the report (result.no_oracle) is made of */
+   bool no_oracle;              /* the buffers are decided by Metal's contract alone (air_nc_decide) */
+   bool nc_on;                  /* the checks run and the report is written */
+   uint32_t nc_want;            /* the buffers the production rules index with data: kept or asked about there */
+   uint32_t nc_value;           /* ... the buffers whose pointer the AIR uses as a value (air_nc_ptr_value) */
+   LLVMValueRef nc_inst;        /* the AIR instruction being translated: the one a memory access is held to */
+   struct hash_table *nc_recs;  /* nir_instr * -> LLVMValueRef: each memory access and the AIR instruction that made it */
+   char *nc_decisions;          /* the report's pieces (ralloc'd on t, JSON without their brackets) */
+   char *nc_stages;
+   char *nc_nir;
+   char *nc_bindings;
+   unsigned nc_stage_bad, nc_nir_bad;
+   uint32_t nc_slots_read;      /* the table entries the final NIR reads a device address from */
+   struct air_arg *nc_args;     /* the entry's arguments (air_bind_arguments), for the decisions */
+   unsigned nc_nargs;
 };
 
 /* One member of a vertex or fragment function's return value: where it goes. */
@@ -620,6 +636,39 @@ air_refuse(struct air_tr *t, int status, const char *fmt, ...)
 }
 #define unsupported(t, ...) air_refuse(t, NVMTL_AIR_NIR_UNSUPPORTED, __VA_ARGS__)
 
+/* ---- round 26: the validation without an oracle, its notes (the checks are at the end, air_nc_*) --------------- */
+
+/* A memory access the AIR instruction being translated made (NVMTL_AIR_NIR_VALIDATE): the checker over the final NIR
+ * holds it to that instruction's address space, type and alignment (air_nc_check_nir). Accesses made outside an
+ * instruction (the table, the push constants, a stage input) are the frontend's own and are checked as such. */
+static void
+air_nc_note(struct air_tr *t, nir_instr *in)
+{
+   if (t->nc_recs && t->nc_inst && in)
+      _mesa_hash_table_insert(t->nc_recs, in, t->nc_inst);
+}
+
+static nir_def *
+air_nc_def(struct air_tr *t, nir_def *d)
+{
+   if (d)
+      air_nc_note(t, nir_def_instr(d));
+   return d;
+}
+
+/* the instruction the builder just inserted (a store's, which has no def) */
+static void
+air_nc_last(struct air_tr *t, nir_builder *b)
+{
+   if (b->cursor.option == nir_cursor_after_instr)
+      air_nc_note(t, b->cursor.instr);
+}
+
+struct air_arg;
+static void air_nc_decide(struct air_tr *t, struct air_arg *args, unsigned n, uint32_t want);
+static void air_nc_stage(struct air_tr *t, const char *stage);
+static void air_nc_finish(struct air_tr *t);
+
 _Static_assert(offsetof(struct nvmtl_air_nir_request, fc_count) == NVMTL_AIR_NIR_REQUEST_V1_SIZE,
                "version 1 of the request ends at fc_count");
 _Static_assert(offsetof(struct nvmtl_air_nir_request, varying_count) == NVMTL_AIR_NIR_REQUEST_V3_SIZE,
@@ -644,6 +693,8 @@ _Static_assert(offsetof(struct nvmtl_air_nir_result, texture_mask) == NVMTL_AIR_
                "version 1 of the result ends at its message");
 _Static_assert(offsetof(struct nvmtl_air_nir_result, global_align) == NVMTL_AIR_NIR_RESULT_V2_SIZE,
                "version 2 of the result ends at its constexpr samplers");
+_Static_assert(offsetof(struct nvmtl_air_nir_result, no_oracle) == NVMTL_AIR_NIR_RESULT_V14_SIZE,
+               "version 14 of the result ends where the validation report starts");
 
 static const char *
 air_name(LLVMValueRef v, size_t *len)
@@ -1303,12 +1354,13 @@ air_guarded_load(struct air_tr *t, struct air_val *ptr, unsigned components, uns
       nir_def *c[NIR_MAX_VEC_COMPONENTS];
       for (unsigned k = 0; k < components; k++) {
          const unsigned off = k * bits / 8;
-         c[k] = nir_load_global(b, 1, bits, off ? nir_iadd_imm(b, ptr->def, off) : ptr->def, .align_mul = align,
-                                .align_offset = off % align, .access = ACCESS_VOLATILE);
+         c[k] = air_nc_def(t, nir_load_global(b, 1, bits, off ? nir_iadd_imm(b, ptr->def, off) : ptr->def, .align_mul = align,
+                                             .align_offset = off % align, .access = ACCESS_VOLATILE));
       }
       nir_store_var(b, v, nir_vec(b, c, components), BITFIELD_MASK(components));
    } else
-      nir_store_var(b, v, nir_load_global(b, components, bits, ptr->def, .align_mul = align), BITFIELD_MASK(components));
+      nir_store_var(b, v, air_nc_def(t, nir_load_global(b, components, bits, ptr->def, .align_mul = align)),
+                    BITFIELD_MASK(components));
    nir_goto(b, join);
    b->cursor = nir_after_block(join);
    return nir_load_var(b, v);
@@ -1406,13 +1458,14 @@ air_ssbo_load(struct air_tr *t, struct air_val *ptr, unsigned components, unsign
    const enum gl_access_qualifier acc = ptr->desc_ro ? ACCESS_NON_WRITEABLE : 0;
    if (bits == 64 && eb == 32) {
       /* a word array: each 64-bit value as its two words, low first, each bounds-checked */
-      nir_def *w = nir_load_deref_with_access(b, air_ssbo_deref(t, ptr, ptr->def, 2 * components, 32, MIN2(align, 8u)), acc);
+      nir_def *w = air_nc_def(t, nir_load_deref_with_access(b, air_ssbo_deref(t, ptr, ptr->def, 2 * components, 32,
+                                                                              MIN2(align, 8u)), acc));
       nir_def *c[4];
       for (unsigned i = 0; i < components; i++)
          c[i] = nir_pack_64_2x32_split(b, nir_channel(b, w, 2 * i), nir_channel(b, w, 2 * i + 1));
       return nir_vec(b, c, components);
    }
-   return nir_load_deref_with_access(b, air_ssbo_deref(t, ptr, ptr->def, components, bits, align), acc);
+   return air_nc_def(t, nir_load_deref_with_access(b, air_ssbo_deref(t, ptr, ptr->def, components, bits, align), acc));
 }
 
 /* A store through a descriptor buffer (round 10), as the translator's module stores to it: of components of the width
@@ -1459,9 +1512,11 @@ air_ssbo_store(struct air_tr *t, struct air_val *ptr, nir_def *value, uint32_t a
       }
       nir_store_deref(b, air_ssbo_deref(t, ptr, ptr->def, 2 * value->num_components, 32, MIN2(align, 8u)),
                       nir_vec(b, c, 2 * value->num_components), BITFIELD_MASK(2 * value->num_components));
+      air_nc_last(t, b);
    } else {
       nir_store_deref(b, air_ssbo_deref(t, ptr, ptr->def, value->num_components, bits, align), value,
                       BITFIELD_MASK(value->num_components));
+      air_nc_last(t, b);
    }
    if (join) {
       nir_goto(b, join);
@@ -1481,13 +1536,13 @@ air_load_mem(struct air_tr *t, struct air_val *ptr, unsigned components, unsigne
       align = air_global_align(t, align);
       if (ptr->nbase)
          return air_guarded_load(t, ptr, components, bits, align);
-      return nir_load_global(b, components, bits, ptr->def, .align_mul = align);
+      return air_nc_def(t, nir_load_global(b, components, bits, ptr->def, .align_mul = align));
    case AIR_CONSTANT:
-      return nir_load_constant(b, components, bits, ptr->def, .base = 0, .range = ~0u, .align_mul = align);
+      return air_nc_def(t, nir_load_constant(b, components, bits, ptr->def, .base = 0, .range = ~0u, .align_mul = align));
    case AIR_SHARED:
-      return nir_load_shared(b, components, bits, ptr->def, .base = 0, .align_mul = align);
+      return air_nc_def(t, nir_load_shared(b, components, bits, ptr->def, .base = 0, .align_mul = align));
    case AIR_SCRATCH:
-      return nir_load_scratch(b, components, bits, ptr->def, .align_mul = align);
+      return air_nc_def(t, nir_load_scratch(b, components, bits, ptr->def, .align_mul = align));
    case AIR_SSBO:
       return air_ssbo_load(t, ptr, components, bits, align);
    default:
@@ -1506,12 +1561,15 @@ air_store_mem(struct air_tr *t, struct air_val *ptr, nir_def *value, uint32_t al
    case AIR_GLOBAL:
       align = air_global_align(t, align);
       nir_store_global(b, value, ptr->def, .align_mul = align);
+      air_nc_last(t, b);
       return;
    case AIR_SHARED:
       nir_store_shared(b, value, ptr->def, .base = 0, .align_mul = align);
+      air_nc_last(t, b);
       return;
    case AIR_SCRATCH:
       nir_store_scratch(b, value, ptr->def, .align_mul = align);
+      air_nc_last(t, b);
       return;
    case AIR_CONSTANT:
       unsupported(t, "a store to constant memory");
@@ -8755,6 +8813,13 @@ air_bind_arguments(struct air_tr *t, LLVMValueRef args_node)
     * refused with descriptor_wanted below, and the plugin asks the translator's module as before. */
    uint32_t post_sure = 0;
    const uint32_t want = air_descriptor_candidates(t, args, n, &post_sure);
+   /* round 26: the report's arguments; the experimental mode decides the buffers by Metal's contract alone here
+    * (air_nc_decide: no descriptor kept, none asked of the translator) */
+   if (t->nc_on) {
+      t->nc_args = args;
+      t->nc_nargs = n;
+      air_nc_decide(t, args, n, want);
+   }
    /* round 22: a buffer part 1 decides kept (air_k22_kept) needs no post-pass access of its own: its decision reads the
     * translator's module through the AIR the translator reads */
    const uint32_t keep = want & t->pre_sure & (post_sure | t->pre_kept22);
@@ -9604,8 +9669,8 @@ air_atomic(struct air_tr *t, const char *rest, LLVMValueRef call, unsigned nargs
       LLVMTypeRef rty = L.LLVMTypeOf(call);
       struct air_type ty = air_type_of(t, rty);
       nir_def *zero = nir_imm_intN_t(b, 0, ty.bits);
-      return global ? nir_global_atomic(b, ty.bits, ptr->def, zero, .atomic_op = nir_atomic_op_iadd)
-                    : nir_shared_atomic(b, ty.bits, ptr->def, zero, .atomic_op = nir_atomic_op_iadd);
+      return air_nc_def(t, global ? nir_global_atomic(b, ty.bits, ptr->def, zero, .atomic_op = nir_atomic_op_iadd)
+                                  : nir_shared_atomic(b, ty.bits, ptr->def, zero, .atomic_op = nir_atomic_op_iadd));
    }
    if (nargs < 2)
       unsupported(t, "air.atomic.%s with %u operands", rest, nargs);
@@ -9614,10 +9679,10 @@ air_atomic(struct air_tr *t, const char *rest, LLVMValueRef call, unsigned nargs
       struct air_val *expected = air_get(t, L.LLVMGetOperand(call, 1));
       nir_def *desired = air_def(t, L.LLVMGetOperand(call, 2));
       nir_def *cmp = air_load_mem(t, expected, 1, desired->bit_size, desired->bit_size / 8);
-      nir_def *old = global ? nir_global_atomic_swap(b, desired->bit_size, ptr->def, cmp, desired,
+      nir_def *old = air_nc_def(t, global ? nir_global_atomic_swap(b, desired->bit_size, ptr->def, cmp, desired,
                                                      .atomic_op = is_float ? nir_atomic_op_fcmpxchg : nir_atomic_op_cmpxchg)
                             : nir_shared_atomic_swap(b, desired->bit_size, ptr->def, cmp, desired,
-                                                     .atomic_op = is_float ? nir_atomic_op_fcmpxchg : nir_atomic_op_cmpxchg);
+                                                     .atomic_op = is_float ? nir_atomic_op_fcmpxchg : nir_atomic_op_cmpxchg));
       air_store_mem(t, expected, old, desired->bit_size / 8);
       return old;
    }
@@ -9638,8 +9703,8 @@ air_atomic(struct air_tr *t, const char *rest, LLVMValueRef call, unsigned nargs
    else if (air_starts(op, "or.")) aop = nir_atomic_op_ior;
    else if (air_starts(op, "xor.")) aop = nir_atomic_op_ixor;
    else unsupported(t, "air.atomic.%s", rest);
-   return global ? nir_global_atomic(b, value->bit_size, ptr->def, value, .atomic_op = aop)
-                 : nir_shared_atomic(b, value->bit_size, ptr->def, value, .atomic_op = aop);
+   return air_nc_def(t, global ? nir_global_atomic(b, value->bit_size, ptr->def, value, .atomic_op = aop)
+                               : nir_shared_atomic(b, value->bit_size, ptr->def, value, .atomic_op = aop));
 }
 
 static nir_def *
@@ -12603,10 +12668,10 @@ air_ib_texel(struct air_tr *t, const char *name, const struct air_texture *x, ni
    nir_def *texel;
    bool tfloat = ib->cell_float;
    if (!wl || (ib->cell_float && wl == ib->cell_lanes && wbits == ib->cell_bits)) {
-      texel = nir_load_shared(b, ib->cell_lanes, ib->cell_bits, ptr, .base = 0, .align_mul = MIN2(ib->cell_bytes, 16));
+      texel = air_nc_def(t, nir_load_shared(b, ib->cell_lanes, ib->cell_bits, ptr, .base = 0, .align_mul = MIN2(ib->cell_bytes, 16)));
    } else if (ib->cell_float && wl == ib->cell_lanes && ib->cell_bits == (wbits == 32 ? 16 : 32)) {
       /* the cell at the other float width, converted (MPS Lanczos keeps half4 cells and writes a float texture) */
-      texel = nir_load_shared(b, ib->cell_lanes, ib->cell_bits, ptr, .base = 0, .align_mul = MIN2(ib->cell_bytes, 16));
+      texel = air_nc_def(t, nir_load_shared(b, ib->cell_lanes, ib->cell_bits, ptr, .base = 0, .align_mul = MIN2(ib->cell_bytes, 16)));
       texel = wbits == 32 ? nir_f2f32(b, texel) : nir_f2f16(b, texel);
    } else {
       unsupported(t, "air.write_imageblock_slice_to_texture cannot view the cell as the texel type of %s", name);
@@ -13444,6 +13509,7 @@ air_instruction(struct air_tr *t, LLVMValueRef inst)
    int op = L.LLVMGetInstructionOpcode(inst);
    LLVMTypeRef lty = L.LLVMTypeOf(inst);
    t->instructions++;
+   t->nc_inst = inst;   /* round 26: the instruction a memory access is held to (air_nc_note) */
 
    switch (op) {
    case OP_ADD: case OP_SUB: case OP_MUL: case OP_UDIV: case OP_SDIV: case OP_UREM: case OP_SREM: case OP_SHL:
@@ -13921,8 +13987,10 @@ air_emit_function(struct air_tr *t)
       }
       if (!term)
          air_refuse(t, NVMTL_AIR_NIR_BAD_AIR, "a block without a terminator");
+      t->nc_inst = NULL;
       air_terminator(t, blk, term, &work);
    }
+   t->nc_inst = NULL;
 
    util_dynarray_foreach(&t->phis, struct air_phi, phi) {
       unsigned n = L.LLVMCountIncoming(phi->phi);
@@ -20961,6 +21029,7 @@ air_translate(struct air_tr *t, struct vk_device *dev, const struct vk_pipeline_
    if (t->req->flags & NVMTL_AIR_NIR_REFLECT)
       air_reflect(t, args_node);
    air_emit_function(t);
+   air_nc_stage(t, "emit");   /* round 26: the unstructured NIR as the AIR made it */
    if (t->rf_json && (util_dynarray_num_elements(&t->ab_texs, struct air_ab_tex) ||
                       util_dynarray_num_elements(&t->ab_samps, struct air_ab_samp))) {
       /* which embedded bindings this NIR binds per draw (the plugin's embedded plan binds those, and no texture of
@@ -20995,17 +21064,24 @@ air_translate(struct air_tr *t, struct vk_device *dev, const struct vk_pipeline_
       unsupported(t, "%u bytes of threadgroup memory", t->shared_size);
 
    nir_lower_goto_ifs(t->nir);
+   air_nc_stage(t, "goto_ifs");
    if (t->stage == NVMTL_AIR_NIR_STAGE_FRAGMENT && air_helpers_independent(t->nir)) {
       air_guard_helpers(t->nir);
       t->fragment_flags |= NVMTL_AIR_NIR_FS_HELPERS_RETURN;
+      air_nc_stage(t, "guard_helpers");
    }
    NIR_PASS(_, t->nir, nir_lower_vars_to_ssa);
+   air_nc_stage(t, "vars_to_ssa");
    NIR_PASS(_, t->nir, nir_opt_dce);
-   if (t->req->flags & NVMTL_AIR_NIR_GL_UNIFORM)
+   air_nc_stage(t, "dce");
+   if (t->req->flags & NVMTL_AIR_NIR_GL_UNIFORM) {
       air_gl_uniform(t);
+      air_nc_stage(t, "gl_uniform");
+   }
    if (!kernel)
       nir_shader_gather_info(t->nir, nir_shader_get_entrypoint(t->nir));
    nir_validate_shader(t->nir, "after AIR to NIR");
+   air_nc_finish(t);   /* round 26: the last stage and the checks of the final NIR (NVMTL_AIR_NIR_VALIDATE) */
    return t->nir;
 }
 
@@ -21202,6 +21278,874 @@ air_dedupe_globals(const char *text, size_t size, char **out, size_t *out_n, cha
    return r;
 }
 
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* Round 26: the experimental mode and the validation without an oracle                                              */
+/*                                                                                                                    */
+/* Isaac's direction of 2026-12-01: production keeps the translator as the oracle of every resource decision, and a   */
+/* development plugin may make, in an experimental mode, a function the translator cannot judge (its module is not     */
+/* made), validated without that oracle. NVMTL_AIR_NIR_NO_ORACLE is that mode: no buffer is kept a storage-buffer      */
+/* descriptor for want of the translator's answer; each argument's binding is decided from the AIR's metadata and     */
+/* Metal's resource contract alone and written with its reason (air_nc_decisions). NVMTL_AIR_NIR_VALIDATE (implied)   */
+/* runs the checks this frontend can make itself: nir_validate after each of its stages (compiled in for the call,    */
+/* the end of this file), every memory access of the final NIR held to the AIR instruction that made it (its address  */
+/* space, bit size and components, alignment, and the pointers its address comes from: air_nc_check_nir), and the     */
+/* descriptor bindings the NIR reads (air_nc_bindings). tools/air-nir/no-oracle reads the report, checks the          */
+/* reflection and the bindings against the AIR's metadata and the ABI, compiles the result with NAK through NVK and   */
+/* reads its machine code. In the experimental mode a check that fails here refuses the function.                     */
+
+static bool air_nir_validate_ok(nir_shader *shader, const char *when, char *err, size_t errlen, bool unstructured);
+
+/* v as a JSON string, appended to *s */
+static void
+air_nc_str(char **s, const char *v)
+{
+   ralloc_strcat(s, "\"");
+   for (const char *p = v ? v : ""; *p; p++) {
+      if (*p == '"' || *p == '\\')
+         ralloc_asprintf_append(s, "\\%c", *p);
+      else if ((unsigned char)*p < 0x20)
+         ralloc_asprintf_append(s, "\\u%04x", (unsigned char)*p);
+      else
+         ralloc_asprintf_append(s, "%c", *p);
+   }
+   ralloc_strcat(s, "\"");
+}
+
+static void
+air_nc_stage(struct air_tr *t, const char *stage)
+{
+   if (!t->nc_on)
+      return;
+   char err[512];
+   nir_function_impl *impl = nir_shader_get_entrypoint(t->nir);
+   if (!impl->structured) {
+      /* unstructured NIR (before nir_lower_goto_ifs): its blocks indexed in list order, as nir_index_blocks indexes them
+       * when nir_lower_goto_ifs asks (nothing else reads the indices); nir_validate's one wish of such NIR the frontend
+       * does not keep, blocks listed in reverse post-order (nir_sort_unstructured_blocks, which would also drop the
+       * unreachable ones), is set aside by air_nir_validate_ok and said in the report */
+      unsigned i = 0;
+      nir_foreach_block_unstructured(block, impl)
+         block->index = i++;
+      impl->num_blocks = impl->end_block->index = i;
+   }
+   const bool ok = air_nir_validate_ok(t->nir, stage, err, sizeof err, !impl->structured);
+   if (!t->nc_stages)
+      t->nc_stages = ralloc_strdup(t->mem, "");
+   ralloc_asprintf_append(&t->nc_stages, "%s{\"stage\":\"%s\",\"valid\":%s%s", t->nc_stages[0] ? "," : "", stage,
+                          ok ? "true" : "false", ok && err[0] ? ",\"note\":" : "");
+   if (ok && err[0])
+      air_nc_str(&t->nc_stages, err);
+   if (!ok) {
+      ralloc_strcat(&t->nc_stages, ",\"errors\":");
+      air_nc_str(&t->nc_stages, err);
+      t->nc_stage_bad++;
+   }
+   ralloc_strcat(&t->nc_stages, "}");
+}
+
+/* Whether the AIR uses a pointer into the argument p as a value: a phi, a select, a compare, a store of it, a cast to
+ * an integer, a call that is not an air.* access or an aggregate holding it. Followed through GEPs and casts. */
+static const char *
+air_nc_ptr_value(LLVMValueRef p, unsigned depth)
+{
+   if (depth > 24)
+      return NULL;
+   for (LLVMUseRef u = L.LLVMGetFirstUse(p); u; u = L.LLVMGetNextUse(u)) {
+      LLVMValueRef user = L.LLVMGetUser(u);
+      if (!L.LLVMIsAInstruction(user))
+         continue;
+      switch (L.LLVMGetInstructionOpcode(user)) {
+      case OP_GEP: case OP_BITCAST: case OP_ADDRSPACECAST: {
+         if (L.LLVMGetOperand(user, 0) != p)
+            return "an index of a GEP";
+         const char *w = air_nc_ptr_value(user, depth + 1);
+         if (w)
+            return w;
+         break;
+      }
+      case OP_LOAD:
+         break;
+      case OP_STORE:
+         if (L.LLVMGetOperand(user, 0) == p)
+            return "a store of it";
+         break;
+      case OP_PHI: return "a phi";
+      case OP_SELECT: return "a select";
+      case OP_ICMP: return "a compare";
+      case OP_PTRTOINT: return "a cast to an integer";
+      case OP_INSERTVALUE: case OP_INSERTELEMENT: return "an aggregate holding it";
+      case OP_CALL: {
+         const char *name = air_name(L.LLVMGetCalledValue(user), NULL);
+         if (strncmp(name, "air.", 4) && strncmp(name, "llvm.", 5))
+            return "a call of it";
+         break;
+      }
+      default:
+         return "an instruction that takes it as a value";
+      }
+   }
+   return NULL;
+}
+
+/* The experimental mode's buffers (air_bind_arguments): every [[buffer(n)]] at its address, by Metal's contract */
+static void
+air_nc_decide(struct air_tr *t, struct air_arg *args, unsigned n, uint32_t want)
+{
+   t->nc_want = want;
+   for (unsigned i = 0; i < n; i++) {
+      if ((!strcmp(args[i].kind, "air.buffer") || !strcmp(args[i].kind, "air.indirect_buffer")) && args[i].location < 32 &&
+          L.LLVMGetTypeKind(L.LLVMTypeOf(args[i].param)) == TY_POINTER && air_nc_ptr_value(args[i].param, 0))
+         t->nc_value |= 1u << args[i].location;
+   }
+   if (!t->no_oracle)
+      return;
+   /* no storage-buffer descriptor is kept, so none is asked of the translator either: the request's own decision */
+   t->desc_given = true;
+   t->desc_forms = false;
+   t->desc_buffers = 0;
+   t->desc_doubt = t->desc_doubt_want = 0;
+}
+
+static const char *
+air_nc_access(const char *a)
+{
+   return !a ? "none given" : !strcmp(a, "air.read") ? "read" : !strcmp(a, "air.write") ? "write" :
+          !strcmp(a, "air.read_write") ? "read_write" : !strcmp(a, "air.sample") ? "sample" : a;
+}
+
+/* Each argument's resource decision and its reason (the report's "decisions") */
+static void
+air_nc_decisions(struct air_tr *t, const struct air_arg *args, unsigned n)
+{
+   char *s = ralloc_strdup(t->mem, "");
+   for (unsigned i = 0; i < n; i++) {
+      const struct air_arg *a = &args[i];
+      const bool buf = !strcmp(a->kind, "air.buffer"), ab = !strcmp(a->kind, "air.indirect_buffer");
+      const bool tex = !strcmp(a->kind, "air.texture"), smp = !strcmp(a->kind, "air.sampler");
+      const bool tg = !strcmp(a->kind, "air.threadgroup");
+      if (!buf && !ab && !tex && !smp && !tg)
+         continue;
+      ralloc_asprintf_append(&s, "%s{\"param\":%u,\"kind\":", s[0] ? "," : "", a->index);
+      air_nc_str(&s, a->kind);
+      ralloc_asprintf_append(&s, ",\"index\":%lld,\"name\":", a->location == ~0ull ? -1ll : (long long)a->location);
+      air_nc_str(&s, a->arg_name);
+      ralloc_strcat(&s, ",\"type\":");
+      air_nc_str(&s, a->type_name);
+      ralloc_strcat(&s, ",\"access\":");
+      air_nc_str(&s, air_nc_access(a->access));
+      const char *decision = NULL;
+      char *why = ralloc_strdup(t->mem, "");
+      const unsigned loc = a->location < 1024 ? (unsigned)a->location : 0;
+      if (buf || ab) {
+         const bool absent = !_mesa_hash_table_search(t->values, a->param) ||
+                             (a->location < 32 && !(t->buffer_mask >> loc & 1) && !(t->desc_mask >> loc & 1));
+         const bool kept = a->location < 32 && (t->desc_mask >> loc & 1);
+         const bool data = a->location < 32 && (t->nc_want >> loc & 1), value = a->location < 32 && (t->nc_value >> loc & 1);
+         ralloc_asprintf_append(&s, ",\"address_space\":%lld,\"size\":%llu,\"align\":%llu,\"indexed_with_data\":%s,"
+                                "\"pointer_as_value\":%s", a->space == ~0ull ? -1ll : (long long)a->space,
+                                (unsigned long long)a->size, (unsigned long long)a->align, data ? "true" : "false",
+                                value ? "true" : "false");
+         if (kept) {
+            decision = "descriptor";
+            ralloc_asprintf_append(&why, "set %u, binding %u: the production rules keep it (indexed with data, as the "
+                                   "translator's module keeps it: its oracle)", t->set, loc);
+         } else if (absent) {
+            decision = "not read";
+            ralloc_strcat(&why, "nothing of the final NIR reads it (a function constant leaves it out, or its reads "
+                          "folded away): no binding");
+         } else {
+            decision = t->nc_nir && !(t->nc_slots_read >> loc & 1) ? "address (not read by the final NIR)" : "address";
+            ralloc_asprintf_append(&why, "table entry %u (set %u, binding %u): Metal binds [[buffer(%u)]] as the "
+                                   "buffer's GPU address plus the offset setBuffer:offset:atIndex: gives, and AIR reads "
+                                   "it as a pointer in address space %llu of one flat 64-bit space%s", loc, t->set,
+                                   NVMTL_AIR_NIR_TABLE_BINDING, loc, (unsigned long long)a->space,
+                                   a->space == 2 ? " (constant: read only)" : a->access && !strcmp(a->access, "air.read") ?
+                                   " (device, read only by its metadata)" : " (device)");
+            if (value)
+               ralloc_asprintf_append(&why, "; the AIR uses a pointer into it as a value (%s): null is 0 and a compare, "
+                                      "a select or a phi is one of 64-bit addresses, which a descriptor's offset cannot "
+                                      "hold (the translator's own error for it: a logical pointer has no null)",
+                                      air_nc_ptr_value(a->param, 0) ? air_nc_ptr_value(a->param, 0) : "a value");
+            if (data)
+               ralloc_strcat(&why, t->no_oracle ?
+                             "; it is indexed with data, whose range is not known here: Metal leaves an access outside "
+                             "the bound range undefined, so no rule of its contract asks for the bounds-checked "
+                             "descriptor the production rules keep; read at its address, an index outside it is not "
+                             "checked (as on Metal), and may fault the GPU past mapped memory" :
+                             "; indexed with data, read at its address by the production rules (they prove the "
+                             "translator does not keep it)");
+            if (ab)
+               ralloc_strcat(&why, "; an argument buffer: its handles and pointers are read from that address as the "
+                             "translator reads them (NVMTL_AIR_NIR_ARGBUF)");
+         }
+      } else if (tex) {
+         const bool sampled = a->location < 128 && (t->texture_mask[loc / 32] >> (loc % 32) & 1);
+         const bool storage = a->location < 128 && (t->storage_mask[loc / 32] >> (loc % 32) & 1);
+         const bool texbuf = a->location < 128 && ((t->texbuf_mask[loc / 32] | t->stexbuf_mask[loc / 32]) >> (loc % 32) & 1);
+         decision = sampled && storage ? "sampled and storage image" : sampled ? (texbuf ? "uniform texel buffer" : "sampled image") :
+                    storage ? (texbuf ? "storage texel buffer" : "storage image") : t->heap_textures ? "bindless heap" : "not read";
+         if (sampled || storage)
+            ralloc_asprintf_append(&why, "set %u, binding%s%s%u%s%s: Metal's [[texture(%u)]] with access %s is %s "
+                                   "(the ABI's bands: 32 + n read or sampled, 480 + n written)", t->set,
+                                   sampled ? " " : "", sampled ? "" : "", sampled ? 32 + loc : 480 + loc,
+                                   sampled && storage ? " and " : "", sampled && storage ? "480 + n" : "", loc,
+                                   air_nc_access(a->access), storage ? "written through a storage image" :
+                                   "read through a sampled image");
+         else
+            ralloc_strcat(&why, "no binding of its own in the final NIR (read through the bindless heap, or not read)");
+      } else if (smp) {
+         const bool used = a->location < 32 && (t->sampler_mask >> loc & 1);
+         decision = used ? "sampler" : "not read";
+         if (used)
+            ralloc_asprintf_append(&why, "set %u, binding %u: Metal's [[sampler(%u)]] (the ABI's band 160 + n)", t->set,
+                                   160 + loc, loc);
+         else
+            ralloc_strcat(&why, "no binding in the final NIR");
+      } else {
+         decision = "threadgroup memory";
+         ralloc_strcat(&why, "[[threadgroup(n)]]: workgroup memory the request gives the length of, in index order before "
+                       "the static threadgroup variables (not a descriptor)");
+      }
+      ralloc_strcat(&s, ",\"decision\":");
+      air_nc_str(&s, decision);
+      ralloc_strcat(&s, ",\"reason\":");
+      air_nc_str(&s, why);
+      ralloc_strcat(&s, "}");
+   }
+   t->nc_decisions = s;
+}
+
+/* ---- the checker over the final NIR ---- */
+
+enum air_nc_mode { NC_NONE, NC_GLOBAL, NC_SHARED, NC_SCRATCH, NC_CONSTANT, NC_SSBO, NC_UBO, NC_PUSH, NC_TEMP, NC_MODES };
+static const char *const air_nc_mode_names[NC_MODES] = { "none", "global", "shared", "scratch", "constant", "ssbo", "ubo",
+                                                         "push", "temp" };
+
+static enum air_nc_mode
+air_nc_mode_of(nir_intrinsic_instr *in, nir_deref_instr **deref)
+{
+   *deref = NULL;
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_global: case nir_intrinsic_load_global_constant: case nir_intrinsic_store_global:
+   case nir_intrinsic_global_atomic: case nir_intrinsic_global_atomic_swap:
+      return NC_GLOBAL;
+   case nir_intrinsic_load_shared: case nir_intrinsic_store_shared: case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_swap:
+      return NC_SHARED;
+   case nir_intrinsic_load_scratch: case nir_intrinsic_store_scratch:
+      return NC_SCRATCH;
+   case nir_intrinsic_load_constant:
+      return NC_CONSTANT;
+   case nir_intrinsic_load_push_constant:
+      return NC_PUSH;
+   case nir_intrinsic_load_deref: case nir_intrinsic_store_deref: case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap: {
+      nir_deref_instr *d = nir_src_as_deref(in->src[0]);
+      *deref = d;
+      if (!d)
+         return NC_NONE;
+      if (nir_deref_mode_may_be(d, nir_var_mem_ssbo))
+         return NC_SSBO;
+      if (nir_deref_mode_may_be(d, nir_var_mem_ubo))
+         return NC_UBO;
+      if (nir_deref_mode_may_be(d, nir_var_mem_push_const))
+         return NC_PUSH;
+      if (nir_deref_mode_may_be(d, nir_var_function_temp | nir_var_shader_temp))
+         return NC_TEMP;
+      if (nir_deref_mode_may_be(d, nir_var_mem_global))
+         return NC_GLOBAL;
+      if (nir_deref_mode_may_be(d, nir_var_mem_shared))
+         return NC_SHARED;
+      return NC_NONE;   /* inputs and outputs: not memory */
+   }
+   default:
+      return NC_NONE;
+   }
+}
+
+/* the AIR side of an access: the address spaces of the pointers its instruction goes through, the types it moves, its
+ * alignment (0: none given), whether it is a byte copy (llvm.memcpy and its siblings) */
+struct air_nc_air {
+   uint32_t spaces;
+   LLVMTypeRef vty[6];
+   unsigned nvty;
+   uint32_t align;
+   bool copy;
+   const char *what;
+};
+
+static void
+air_nc_air_of(LLVMValueRef I, struct air_nc_air *a)
+{
+   memset(a, 0, sizeof *a);
+   const int op = L.LLVMGetInstructionOpcode(I);
+   if (op == OP_LOAD || op == OP_STORE) {
+      LLVMTypeRef pt = L.LLVMTypeOf(L.LLVMGetOperand(I, op == OP_LOAD ? 0 : 1));
+      a->spaces = 1u << MIN2(L.LLVMGetPointerAddressSpace(pt), 31u);
+      a->vty[a->nvty++] = L.LLVMTypeOf(op == OP_LOAD ? I : L.LLVMGetOperand(I, 0));
+      a->align = L.LLVMGetAlignment(I);
+      a->what = op == OP_LOAD ? "load" : "store";
+      return;
+   }
+   if (op == OP_CALL) {
+      const char *name = air_name(L.LLVMGetCalledValue(I), NULL);
+      a->what = name;
+      a->copy = !strncmp(name, "llvm.mem", 8);
+      const unsigned nargs = L.LLVMGetNumArgOperands(I);
+      for (unsigned i = 0; i < nargs; i++) {
+         LLVMTypeRef ty = L.LLVMTypeOf(L.LLVMGetOperand(I, i));
+         if (L.LLVMGetTypeKind(ty) == TY_POINTER)
+            a->spaces |= 1u << MIN2(L.LLVMGetPointerAddressSpace(ty), 31u);
+         else if (a->nvty < ARRAY_SIZE(a->vty))
+            a->vty[a->nvty++] = ty;
+      }
+      LLVMTypeRef rt = L.LLVMTypeOf(I);
+      if (L.LLVMGetTypeKind(rt) != TY_VOID && a->nvty < ARRAY_SIZE(a->vty))
+         a->vty[a->nvty++] = rt;
+      return;
+   }
+   a->what = "an instruction that is not a memory access";
+}
+
+/* the bits of one component of ty in memory: a bool a byte, a pointer a 64-bit word, an odd integer its container */
+static unsigned
+air_nc_bits(LLVMTypeRef ty)
+{
+   switch (L.LLVMGetTypeKind(ty)) {
+   case TY_INTEGER: {
+      const unsigned w = L.LLVMGetIntTypeWidth(ty);
+      return w == 1 ? 8 : w <= 64 ? MAX2(8u, util_next_power_of_two(w)) : 0;
+   }
+   case TY_HALF: return 16;
+   case TY_FLOAT: return 32;
+   case TY_DOUBLE: return 64;
+   case TY_POINTER: return 64;
+   default: return 0;
+   }
+}
+
+/* whether bits x comps is a leaf of ty (a member of a structure, an array's element, a vector or a part of one); with
+ * words, a 64-bit value as two 32-bit words (a descriptor buffer the translator types as words) */
+static bool
+air_nc_leaf(LLVMTypeRef ty, unsigned bits, unsigned comps, bool words, unsigned depth)
+{
+   if (depth > 8)
+      return false;
+   unsigned n = 1;
+   switch (L.LLVMGetTypeKind(ty)) {
+   case TY_STRUCT: {
+      const unsigned m = L.LLVMCountStructElementTypes(ty);
+      for (unsigned i = 0; i < m; i++)
+         if (air_nc_leaf(L.LLVMStructGetTypeAtIndex(ty, i), bits, comps, words, depth + 1))
+            return true;
+      return false;
+   }
+   case TY_ARRAY:
+      return air_nc_leaf(L.LLVMGetElementType(ty), bits, comps, words, depth + 1);
+   case TY_VECTOR:
+      n = L.LLVMGetVectorSize(ty);
+      if (n == 64)
+         n = 2;   /* a simdgroup matrix: the lane's two elements (round 20) */
+      ty = L.LLVMGetElementType(ty);
+      break;
+   default:
+      break;
+   }
+   const unsigned eb = air_nc_bits(ty);
+   return eb && ((bits == eb && comps <= n) || (words && eb == 64 && bits == 32 && comps <= 2 * n));
+}
+
+static uint32_t
+air_nc_nir_align(nir_intrinsic_instr *in, nir_deref_instr *d)
+{
+   uint32_t mul = 0, off = 0;
+   if (nir_intrinsic_has_align_mul(in)) {
+      mul = nir_intrinsic_align_mul(in);
+      off = nir_intrinsic_align_offset(in);
+   } else if (!d || !nir_get_explicit_deref_align(d, false, &mul, &off))
+      return 0;
+   return !mul ? 0 : off ? 1u << (ffs(off) - 1) : mul;
+}
+
+static nir_intrinsic_instr *
+air_nc_def_intrinsic(nir_def *d)
+{
+   return d && nir_def_instr(d)->type == nir_instr_type_intrinsic ? nir_instr_as_intrinsic(nir_def_instr(d)) : NULL;
+}
+
+/* where a device address comes from */
+enum { NCR_TABLE = 1, NCR_LOADED = 2, NCR_LITERAL = 4, NCR_NULL = 8, NCR_UNDEF = 16, NCR_OTHER = 32, NCR_TEXSLOT = 64 };
+
+/* an operand added to a base that is an index (an offset), not a pointer */
+static bool
+air_nc_index(nir_def *d)
+{
+   nir_instr *in = nir_def_instr(d);
+   if (in->type == nir_instr_type_load_const)
+      return true;
+   if (in->type != nir_instr_type_alu)
+      return false;
+   switch (nir_instr_as_alu(in)->op) {
+   case nir_op_u2u64: case nir_op_i2i64: case nir_op_imul: case nir_op_ishl: case nir_op_umul_2x32_64:
+   case nir_op_imul_2x32_64: case nir_op_amul: case nir_op_imul_high: case nir_op_umul_high:
+      return nir_instr_as_alu(in)->op != nir_op_u2u64 && nir_instr_as_alu(in)->op != nir_op_i2i64 ? true :
+             nir_instr_as_alu(in)->src[0].src.ssa->bit_size < 64;
+   default:
+      return false;
+   }
+}
+
+/* a table entry: the slot a load of t->table at a literal index reads (-1: not one; -2: at a run-time index) */
+static int
+air_nc_table_slot(struct air_tr *t, nir_intrinsic_instr *ii)
+{
+   if (ii->intrinsic != nir_intrinsic_load_deref || !t->table)
+      return -1;
+   nir_deref_instr *d = nir_src_as_deref(ii->src[0]);
+   if (!d || d->deref_type != nir_deref_type_array)
+      return -1;
+   nir_deref_instr *p = nir_deref_instr_parent(d);
+   if (!p || p->deref_type != nir_deref_type_cast || p->parent.ssa != t->table)
+      return -1;
+   return nir_src_is_const(d->arr.index) ? (int)nir_src_as_uint(d->arr.index) : -2;
+}
+
+static unsigned
+air_nc_roots(struct air_tr *t, nir_def *d, struct set *seen, uint32_t *slots, const char **other, unsigned depth)
+{
+   if (!d || depth > 64)
+      return NCR_OTHER;
+   if (_mesa_set_search(seen, d))
+      return 0;
+   _mesa_set_add(seen, d);
+   nir_instr *in = nir_def_instr(d);
+   switch (in->type) {
+   case nir_instr_type_load_const: {
+      nir_load_const_instr *lc = nir_instr_as_load_const(in);
+      for (unsigned c = 0; c < lc->def.num_components; c++)
+         if (nir_const_value_as_uint(lc->value[c], lc->def.bit_size))
+            return NCR_LITERAL;
+      return NCR_NULL;
+   }
+   case nir_instr_type_undef:
+      return NCR_UNDEF;
+   case nir_instr_type_phi: {
+      unsigned r = 0;
+      nir_foreach_phi_src(s, nir_instr_as_phi(in))
+         r |= air_nc_roots(t, s->src.ssa, seen, slots, other, depth + 1);
+      return r;
+   }
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *ii = nir_instr_as_intrinsic(in);
+      const int slot = air_nc_table_slot(t, ii);
+      if (slot >= 0 && slot < 32) {
+         *slots |= 1u << slot;
+         return NCR_TABLE;
+      }
+      if (slot >= (int)NVMTL_AIR_NIR_TABLE_TEXTURE0 || slot == -2)
+         return NCR_TEXSLOT;
+      if (slot >= 32)
+         return NCR_TABLE;   /* an argument buffer entry's address (entries 32 to 63) */
+      if (d->bit_size == 64 && (ii->intrinsic == nir_intrinsic_load_global || ii->intrinsic == nir_intrinsic_load_global_constant ||
+                                ii->intrinsic == nir_intrinsic_load_shared || ii->intrinsic == nir_intrinsic_load_scratch ||
+                                ii->intrinsic == nir_intrinsic_load_constant || ii->intrinsic == nir_intrinsic_load_deref ||
+                                ii->intrinsic == nir_intrinsic_global_atomic || ii->intrinsic == nir_intrinsic_global_atomic_swap ||
+                                ii->intrinsic == nir_intrinsic_shared_atomic || ii->intrinsic == nir_intrinsic_shared_atomic_swap))
+         return NCR_LOADED;
+      *other = nir_intrinsic_infos[ii->intrinsic].name;
+      return NCR_OTHER;
+   }
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(in);
+      switch (alu->op) {
+      case nir_op_iadd: {
+         unsigned r = 0;
+         for (unsigned s = 0; s < 2; s++)
+            if (!air_nc_index(alu->src[s].src.ssa))
+               r |= air_nc_roots(t, alu->src[s].src.ssa, seen, slots, other, depth + 1);
+         if (!r)
+            *other = "a sum of two indices";
+         return r ? r : NCR_OTHER;
+      }
+      case nir_op_isub:
+         return air_nc_roots(t, alu->src[0].src.ssa, seen, slots, other, depth + 1);
+      case nir_op_bcsel:
+         return air_nc_roots(t, alu->src[1].src.ssa, seen, slots, other, depth + 1) |
+                air_nc_roots(t, alu->src[2].src.ssa, seen, slots, other, depth + 1);
+      case nir_op_mov:
+         return air_nc_roots(t, alu->src[0].src.ssa, seen, slots, other, depth + 1);
+      case nir_op_iand: case nir_op_ior:
+         if (nir_src_is_const(alu->src[1].src))
+            return air_nc_roots(t, alu->src[0].src.ssa, seen, slots, other, depth + 1);
+         if (nir_src_is_const(alu->src[0].src))
+            return air_nc_roots(t, alu->src[1].src.ssa, seen, slots, other, depth + 1);
+         FALLTHROUGH;
+      default:
+         *other = nir_op_infos[alu->op].name;
+         return NCR_OTHER;
+      }
+   }
+   default:
+      *other = "an instruction that is no address";
+      return NCR_OTHER;
+   }
+}
+
+/* the pointer an address adds offsets to (through iadd of an index, mov) */
+static nir_def *
+air_nc_base(nir_def *d)
+{
+   for (unsigned k = 0; d && k < 32; k++) {
+      nir_instr *in = nir_def_instr(d);
+      if (in->type != nir_instr_type_alu)
+         return d;
+      nir_alu_instr *alu = nir_instr_as_alu(in);
+      if (alu->op == nir_op_mov)
+         d = alu->src[0].src.ssa;
+      else if (alu->op == nir_op_iadd && air_nc_index(alu->src[1].src.ssa))
+         d = alu->src[0].src.ssa;
+      else if (alu->op == nir_op_iadd && air_nc_index(alu->src[0].src.ssa))
+         d = alu->src[1].src.ssa;
+      else
+         return d;
+   }
+   return d;
+}
+
+/* whether an access through a pointer that may be null (its address reaches a null literal) lies under an if whose
+ * condition says that pointer is not null: the AIR's own test of it (the frontend keeps the AIR's control flow) */
+static bool
+air_nc_null_guarded(nir_instr *instr, nir_def *addr)
+{
+   nir_def *base = air_nc_base(addr);
+   nir_cf_node *child = &instr->block->cf_node;
+   for (nir_cf_node *p = child->parent; p; child = p, p = p->parent) {
+      if (p->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(p);
+      bool in_then = false;
+      foreach_list_typed(nir_cf_node, c, node, &nif->then_list)
+         in_then |= c == child;
+      nir_def *c = nif->condition.ssa;
+      bool neg = false;
+      while (nir_def_instr(c)->type == nir_instr_type_alu && nir_instr_as_alu(nir_def_instr(c))->op == nir_op_inot) {
+         c = nir_instr_as_alu(nir_def_instr(c))->src[0].src.ssa;
+         neg = !neg;
+      }
+      if (nir_def_instr(c)->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *cmp = nir_instr_as_alu(nir_def_instr(c));
+      if ((cmp->op != nir_op_ieq && cmp->op != nir_op_ine) || cmp->src[0].src.ssa->bit_size != 64)
+         continue;
+      for (unsigned s = 0; s < 2; s++) {
+         if (!nir_src_is_const(cmp->src[1 - s].src) || nir_src_as_uint(cmp->src[1 - s].src))
+            continue;
+         const bool nonnull_if_true = (cmp->op == nir_op_ine) != neg;
+         if (in_then == nonnull_if_true && air_nc_base(cmp->src[s].src.ssa) == base)
+            return true;
+      }
+   }
+   return false;
+}
+
+/* whether a 32-bit threadgroup or thread offset is made from a device buffer's address (through any ALU or phi) */
+static bool
+air_nc_from_table(struct air_tr *t, nir_def *d, struct set *seen, unsigned depth)
+{
+   if (!d || depth > 64 || _mesa_set_search(seen, d))
+      return false;
+   _mesa_set_add(seen, d);
+   nir_instr *in = nir_def_instr(d);
+   if (in->type == nir_instr_type_intrinsic)
+      return air_nc_table_slot(t, nir_instr_as_intrinsic(in)) >= 0 && air_nc_table_slot(t, nir_instr_as_intrinsic(in)) < 64;
+   if (in->type == nir_instr_type_phi) {
+      nir_foreach_phi_src(s, nir_instr_as_phi(in))
+         if (air_nc_from_table(t, s->src.ssa, seen, depth + 1))
+            return true;
+      return false;
+   }
+   if (in->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(in);
+      for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; s++)
+         if (air_nc_from_table(t, alu->src[s].src.ssa, seen, depth + 1))
+            return true;
+   }
+   return false;
+}
+
+/* the buffer slots the AIR declares: [[buffer(n)]] and argument buffers, a kernel's stage-input buffers, the ray-query
+ * user-ID table (31) */
+static uint32_t
+air_nc_declared_slots(struct air_tr *t)
+{
+   uint32_t m = 0;
+   const struct air_arg *args = NULL;
+   unsigned n = 0;
+   struct hash_entry *e = NULL;
+   (void)e;
+   args = t->nc_nargs ? t->nc_args : NULL;
+   n = t->nc_nargs;
+   for (unsigned i = 0; args && i < n; i++)
+      if ((!strcmp(args[i].kind, "air.buffer") || !strcmp(args[i].kind, "air.indirect_buffer") ||
+           !strcmp(args[i].kind, "air.instance_acceleration_structure")) && args[i].location < 32)
+         m |= 1u << args[i].location;
+   for (unsigned i = 0; i < t->si_na && i < ARRAY_SIZE(t->si_attr); i++)
+      if (t->si_attr[i].buffer < 32)
+         m |= 1u << t->si_attr[i].buffer;
+   if (t->rt_accel)
+      m |= 1u << 31;
+   return m;
+}
+
+static void
+air_nc_fail(struct air_tr *t, char **fails, unsigned *nfail, const char *fmt, ...)
+{
+   (*nfail)++;
+   if (*nfail > 12)
+      return;
+   va_list ap;
+   va_start(ap, fmt);
+   char *m = ralloc_vasprintf(t->mem, fmt, ap);
+   va_end(ap);
+   if ((*fails)[0])
+      ralloc_strcat(fails, ",");
+   air_nc_str(fails, m);
+}
+
+static void
+air_nc_check_nir(struct air_tr *t)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(t->nir);
+   unsigned count[NC_MODES] = { 0 }, recorded = 0, own = 0, nfail = 0, null_tests = 0, null_reach = 0, guarded = 0;
+   uint32_t roots_seen = 0, slots_seen = 0;
+   char *fails = ralloc_strdup(t->mem, "");
+   const uint32_t declared = air_nc_declared_slots(t);
+   struct set *seen = _mesa_pointer_set_create(t->mem);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu) {
+            /* a pointer compared with null: a 64-bit equality with 0 */
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if ((alu->op == nir_op_ieq || alu->op == nir_op_ine) && alu->src[0].src.ssa->bit_size == 64 &&
+                (nir_src_is_const(alu->src[1].src) || nir_src_is_const(alu->src[0].src)))
+               null_tests++;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         nir_deref_instr *d;
+         const enum air_nc_mode mode = air_nc_mode_of(in, &d);
+         if (mode == NC_NONE)
+            continue;
+         count[mode]++;
+         const bool is_store = in->intrinsic == nir_intrinsic_store_global || in->intrinsic == nir_intrinsic_store_shared ||
+                               in->intrinsic == nir_intrinsic_store_scratch || in->intrinsic == nir_intrinsic_store_deref;
+         const unsigned bits = is_store ? in->src[0].ssa->bit_size : nir_intrinsic_infos[in->intrinsic].has_dest ? in->def.bit_size : 0;
+         const unsigned comps = is_store ? in->src[0].ssa->num_components : nir_intrinsic_infos[in->intrinsic].has_dest ? in->def.num_components : 0;
+         struct hash_entry *re = t->nc_recs ? _mesa_hash_table_search(t->nc_recs, instr) : NULL;
+         const char *mname = air_nc_mode_names[mode];
+         if (re) {
+            recorded++;
+            struct air_nc_air a;
+            air_nc_air_of(re->data, &a);
+            const uint32_t want = mode == NC_GLOBAL || mode == NC_SSBO ? (1u << 1 | 1u << 2) : mode == NC_SHARED ? 1u << 3 :
+                                  mode == NC_SCRATCH ? 1u << 0 : mode == NC_CONSTANT ? 1u << 2 : 0;
+            if (!(a.spaces & want))
+               air_nc_fail(t, &fails, &nfail, "a %s access made by an AIR %s through address space(s) %#x", mname, a.what,
+                           a.spaces);
+            bool typed = a.copy || !a.nvty;
+            for (unsigned k = 0; !typed && k < a.nvty; k++)
+               typed = air_nc_leaf(a.vty[k], bits, comps, mode == NC_SSBO, 0);
+            if (!typed)
+               air_nc_fail(t, &fails, &nfail, "a %s access of %u x %u bits made by an AIR %s of no such type", mname, comps,
+                           bits, a.what);
+            const uint32_t na = air_nc_nir_align(in, d);
+            if (a.align && na > a.align && !a.copy)
+               air_nc_fail(t, &fails, &nfail, "a %s access aligned to %u bytes made by an AIR %s aligned to %u", mname, na,
+                           a.what, a.align);
+         } else {
+            own++;
+            /* the frontend's own reads: the table (binding 640 or the GL uniform buffer's 641), the push constants, a
+             * stage input's buffer and the ray-query user table through the table, the locals it made for itself */
+            if (mode == NC_SHARED || mode == NC_SCRATCH || mode == NC_CONSTANT || mode == NC_SSBO)
+               air_nc_fail(t, &fails, &nfail, "a %s access no AIR instruction made", mname);
+            if (mode == NC_UBO && d) {
+               nir_deref_instr *r = d;
+               while (r && r->deref_type != nir_deref_type_cast && r->deref_type != nir_deref_type_var)
+                  r = nir_deref_instr_parent(r);
+               const bool table = r && r->deref_type == nir_deref_type_cast && r->parent.ssa == t->table;
+               bool gl = false;
+               if (r && r->deref_type == nir_deref_type_cast && !table) {
+                  nir_instr *pi = nir_def_instr(r->parent.ssa);
+                  if (pi->type == nir_instr_type_intrinsic &&
+                      nir_instr_as_intrinsic(pi)->intrinsic == nir_intrinsic_load_vulkan_descriptor) {
+                     nir_intrinsic_instr *ri = air_nc_def_intrinsic(nir_instr_as_intrinsic(pi)->src[0].ssa);
+                     gl = ri && ri->intrinsic == nir_intrinsic_vulkan_resource_index &&
+                          nir_intrinsic_binding(ri) == NVMTL_AIR_NIR_GL_UNIFORM_BINDING;
+                  }
+               }
+               if (!table && !gl)
+                  air_nc_fail(t, &fails, &nfail, "a uniform-buffer read that is neither the table nor the GL uniform buffer");
+            }
+         }
+         /* where the address comes from */
+         if (mode == NC_GLOBAL) {
+            const unsigned src = in->intrinsic == nir_intrinsic_store_global ? 1 : 0;
+            const char *other = NULL;
+            uint32_t slots = 0;
+            _mesa_set_clear(seen, NULL);
+            const unsigned r = air_nc_roots(t, in->src[src].ssa, seen, &slots, &other, 0);
+            roots_seen |= r;
+            slots_seen |= slots;
+            if (r & NCR_TEXSLOT)
+               air_nc_fail(t, &fails, &nfail, "a device access through a texture's table entry");
+            if (!(r & (NCR_TABLE | NCR_LOADED | NCR_LITERAL | NCR_NULL | NCR_UNDEF)))
+               air_nc_fail(t, &fails, &nfail, "a device access whose address comes from no pointer (%s)", other ? other : "?");
+            if (slots & ~declared)
+               air_nc_fail(t, &fails, &nfail, "a device access through table entries %#x no argument declares", slots & ~declared);
+            if (r & NCR_NULL) {
+               null_reach++;
+               if (air_nc_null_guarded(instr, in->src[src].ssa))
+                  guarded++;
+            }
+         } else if (mode == NC_SHARED || mode == NC_SCRATCH) {
+            const unsigned src = in->intrinsic == nir_intrinsic_store_shared || in->intrinsic == nir_intrinsic_store_scratch ? 1 : 0;
+            _mesa_set_clear(seen, NULL);
+            if (air_nc_from_table(t, in->src[src].ssa, seen, 0))
+               air_nc_fail(t, &fails, &nfail, "a %s access whose offset is made from a device buffer's address", mname);
+         } else if (mode == NC_SSBO && d) {
+            /* the deref chain down to the cast of the descriptor (air_ssbo_deref: a cast of a byte array's element) */
+            nir_deref_instr *r = d;
+            for (unsigned k = 0; r && k < 16; k++) {
+               if (r->deref_type == nir_deref_type_var)
+                  break;
+               if (r->deref_type == nir_deref_type_cast) {
+                  nir_instr *pi = nir_def_instr(r->parent.ssa);
+                  if (pi->type != nir_instr_type_deref)
+                     break;
+                  r = nir_instr_as_deref(pi);
+               } else
+                  r = nir_deref_instr_parent(r);
+            }
+            nir_intrinsic_instr *ri = NULL;
+            if (r && r->deref_type == nir_deref_type_cast) {
+               nir_instr *pi = nir_def_instr(r->parent.ssa);
+               if (pi->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(pi)->intrinsic == nir_intrinsic_load_vulkan_descriptor)
+                  ri = air_nc_def_intrinsic(nir_instr_as_intrinsic(pi)->src[0].ssa);
+            }
+            const unsigned b = ri && ri->intrinsic == nir_intrinsic_vulkan_resource_index ? nir_intrinsic_binding(ri) : ~0u;
+            if (b >= 32 || !(t->desc_mask >> b & 1) || !(declared >> b & 1))
+               air_nc_fail(t, &fails, &nfail, "a storage-buffer access at binding %d, which is no kept buffer argument",
+                           (int)b);
+         }
+      }
+   }
+   char *s = ralloc_asprintf(t->mem, "\"accesses\":{");
+   bool first = true;
+   for (unsigned m = 1; m < NC_MODES; m++)
+      if (count[m]) {
+         ralloc_asprintf_append(&s, "%s\"%s\":%u", first ? "" : ",", air_nc_mode_names[m], count[m]);
+         first = false;
+      }
+   ralloc_asprintf_append(&s, "},\"held_to_the_air\":%u,\"own\":%u,\"device_address_roots\":{\"table\":%s,\"loaded\":%s,"
+                          "\"literal\":%s,\"null\":%s,\"undef\":%s},\"table_slots\":\"%#x\",\"declared_slots\":\"%#x\","
+                          "\"null_compares\":%u,\"through_a_null_able_pointer\":%u,\"under_its_null_test\":%u,\"failures\":%u,"
+                          "\"failed\":[%s]",
+                          recorded, own, roots_seen & NCR_TABLE ? "true" : "false", roots_seen & NCR_LOADED ? "true" : "false",
+                          roots_seen & NCR_LITERAL ? "true" : "false", roots_seen & NCR_NULL ? "true" : "false",
+                          roots_seen & NCR_UNDEF ? "true" : "false", slots_seen, declared, null_tests, null_reach, guarded, nfail,
+                          fails);
+   t->nc_slots_read = slots_seen;
+   t->nc_nir = s;
+   t->nc_nir_bad = nfail;
+}
+
+/* the descriptor bindings the final NIR reads: its resource variables that a deref reaches, and the vulkan_resource_index
+ * bindings (the table, the GL uniform buffer, kept buffers) */
+static void
+air_nc_bindings(struct air_tr *t)
+{
+   char *s = ralloc_strdup(t->mem, "");
+   struct set *used = _mesa_pointer_set_create(t->mem);
+   nir_function_impl *impl = nir_shader_get_entrypoint(t->nir);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_deref) {
+            nir_deref_instr *d = nir_instr_as_deref(instr);
+            if (d->deref_type == nir_deref_type_var && d->var)
+               _mesa_set_add(used, d->var);
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_vulkan_resource_index)
+               continue;
+            const unsigned type = nir_intrinsic_desc_type(in);
+            ralloc_asprintf_append(&s, "%s{\"set\":%u,\"binding\":%u,\"what\":\"%s\"}", s[0] ? "," : "",
+                                   nir_intrinsic_desc_set(in), nir_intrinsic_binding(in),
+                                   type == nir_descriptor_type_uniform_buffer ? "uniform buffer" :
+                                   type == nir_descriptor_type_storage_buffer ? "storage buffer" : "descriptor");
+         }
+      }
+   }
+   nir_foreach_variable_in_shader(var, t->nir) {
+      if (!(var->data.mode & (nir_var_uniform | nir_var_image | nir_var_mem_ubo | nir_var_mem_ssbo)) ||
+          !_mesa_set_search(used, var))
+         continue;
+      const struct glsl_type *ty = glsl_without_array(var->type);
+      const char *what = glsl_type_is_sampler(ty) ? (glsl_get_sampler_dim(ty) == GLSL_SAMPLER_DIM_BUF ? "uniform texel buffer" : "sampler") :
+                         glsl_type_is_texture(ty) ? (glsl_get_sampler_dim(ty) == GLSL_SAMPLER_DIM_BUF ? "uniform texel buffer" :
+                         glsl_get_sampler_dim(ty) == GLSL_SAMPLER_DIM_SUBPASS || glsl_get_sampler_dim(ty) == GLSL_SAMPLER_DIM_SUBPASS_MS ?
+                         "input attachment" : "sampled image") :
+                         glsl_type_is_image(ty) ? (glsl_get_sampler_dim(ty) == GLSL_SAMPLER_DIM_BUF ? "storage texel buffer" :
+                         glsl_get_sampler_dim(ty) == GLSL_SAMPLER_DIM_SUBPASS || glsl_get_sampler_dim(ty) == GLSL_SAMPLER_DIM_SUBPASS_MS ?
+                         "input attachment" : "storage image") : "buffer";
+      ralloc_asprintf_append(&s, "%s{\"set\":%u,\"binding\":%u,\"what\":\"%s\",\"count\":%u}", s[0] ? "," : "",
+                             var->data.descriptor_set, var->data.binding, what,
+                             glsl_type_is_array(var->type) ? glsl_get_aoa_size(var->type) : 1u);
+   }
+   t->nc_bindings = s;
+}
+
+/* the last stage, the checks of the final NIR; in the experimental mode a check that fails refuses the function */
+static void
+air_nc_finish(struct air_tr *t)
+{
+   if (!t->nc_on)
+      return;
+   air_nc_stage(t, "final");
+   air_nc_check_nir(t);
+   air_nc_bindings(t);
+   if (t->no_oracle && (t->nc_stage_bad || t->nc_nir_bad))
+      unsupported(t, "the validation without an oracle failed (%u stage(s) invalid, %u access check(s) failed): the "
+                  "experimental mode refuses it (result.no_oracle)", t->nc_stage_bad, t->nc_nir_bad);
+}
+
+/* result.no_oracle */
+static char *
+air_nc_report(struct air_tr *t, size_t *size)
+{
+   if (t->nc_nargs && !t->nc_decisions)
+      air_nc_decisions(t, t->nc_args, t->nc_nargs);
+   const char *fname = t->function ? air_name(t->function, NULL) : "";
+   char *s = ralloc_strdup(t->mem, "{\"mode\":");
+   air_nc_str(&s, t->no_oracle ? "no-oracle" : "validate");
+   ralloc_strcat(&s, ",\"function\":");
+   air_nc_str(&s, fname);
+   ralloc_asprintf_append(&s, ",\"stage\":\"%s\",\"status\":%d,\"message\":", t->stage == NVMTL_AIR_NIR_STAGE_VERTEX ? "vertex" :
+                          t->stage == NVMTL_AIR_NIR_STAGE_FRAGMENT ? "fragment" : "kernel", t->status);
+   air_nc_str(&s, t->status ? t->message : "");
+   ralloc_asprintf_append(&s, ",\"indexed_with_data\":\"%#x\",\"pointer_as_value\":\"%#x\",\"descriptors\":\"%#x\","
+                          "\"buffers\":\"%#x\",\"decisions\":[%s],\"stages\":[%s],\"nir\":{%s},\"bindings\":[%s],",
+                          t->nc_want, t->nc_value, t->desc_mask, t->buffer_mask, t->nc_decisions ? t->nc_decisions : "",
+                          t->nc_stages ? t->nc_stages : "", t->nc_nir ? t->nc_nir : "", t->nc_bindings ? t->nc_bindings : "");
+   const bool stages_ok = t->nc_stages && !t->nc_stage_bad, nir_ok = t->nc_nir && !t->nc_nir_bad;
+   ralloc_asprintf_append(&s, "\"checks\":{\"stages\":%s,\"nir\":%s},\"pass\":%s}", stages_ok ? "true" : "false",
+                          nir_ok ? "true" : "false", stages_ok && nir_ok && t->out ? "true" : "false");
+   *size = strlen(s);
+   return s;
+}
+
 void nvmtl_air_nir_free_v1(void *nir);
 int nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struct nvmtl_air_nir_result *res);
 void *nvmtl_air_nir_clone_v1(void *nir, const uint32_t local_size[3]);
@@ -21334,6 +22278,11 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
    util_dynarray_init(&t->ab_samps, t);
    util_dynarray_init(&t->ab_fields, t);
    util_dynarray_init(&t->heap_vars, t);
+   /* round 26: the experimental mode and the validation without an oracle (version 15) */
+   t->no_oracle = (req->flags & NVMTL_AIR_NIR_NO_ORACLE) != 0;
+   t->nc_on = t->no_oracle || (req->flags & NVMTL_AIR_NIR_VALIDATE);
+   if (t->nc_on)
+      t->nc_recs = _mesa_pointer_hash_table_create(t);
 
    LLVMContextRef ctx = L.LLVMContextCreate();
    /* without a handler of its own, LLVM ends the process on a bitcode error */
@@ -21393,6 +22342,10 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
       t->nir = NULL;
       t->out = NULL;
    }
+   /* round 26: the validation report, on a refusal too (what was decided and checked before it), while the module it
+    * reads is alive */
+   size_t nc_n = 0;
+   const char *nc_rep = t->nc_on ? air_nc_report(t, &nc_n) : NULL;
    if (t->module)
       L.LLVMDisposeModule(t->module);
    if (buf && !text)
@@ -21440,7 +22393,15 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
                             (t->desc_mask ? NVMTL_AIR_NIR_RES_DESCRIPTORS : 0) |
                             (t->kept_self ? NVMTL_AIR_NIR_RES_KEPT_SELF : 0) |
                             (t->si_zero || t->ib_zero || t->reflect_kept ? NVMTL_AIR_NIR_RES_NO_PIPELINE : 0) |
-                            (t->rf_access_unsure && t->rf_json ? NVMTL_AIR_NIR_RES_REFLECT_ACCESS : 0);
+                            (t->rf_access_unsure && t->rf_json ? NVMTL_AIR_NIR_RES_REFLECT_ACCESS : 0) |
+                            (t->no_oracle ? NVMTL_AIR_NIR_RES_NO_ORACLE : 0);
+   }
+   if (res->size >= offsetof(struct nvmtl_air_nir_result, no_oracle_size) + sizeof res->no_oracle_size && nc_rep) {
+      res->no_oracle = malloc(nc_n + 1);   /* round 26: the validation report (air_nc_report) */
+      if (res->no_oracle && nc_rep) {
+         memcpy(res->no_oracle, nc_rep, nc_n + 1);
+         res->no_oracle_size = nc_n;
+      }
    }
    if (res->size >= offsetof(struct nvmtl_air_nir_result, descriptor_wanted) + sizeof res->descriptor_wanted) {
       res->descriptor_mask = t->out ? t->desc_mask : 0;
@@ -21481,4 +22442,95 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
                t->desc_mask ? ", descriptor buffers" : "");
    ralloc_free(t);
    return res->status;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* Round 26: nir_validate for the validation without an oracle (air_nc_stage)                                         */
+/*                                                                                                                    */
+/* NVK is built with NDEBUG, which compiles nir_validate.c to nothing and nir_validate_shader to an empty inline. The   */
+/* tree's file is compiled here once more without NDEBUG, as the last thing in this unit: its names are renamed so that */
+/* nothing else in the library changes (nir.h was read with NDEBUG above, so NIR_DEBUG(NOVALIDATE) is false and every  */
+/* call validates), and its abort() after a failed validation returns to air_nir_validate_ok with the errors it found  */
+/* (also printed on standard error). Only the checks of NVMTL_AIR_NIR_VALIDATE call it.                                */
+
+static void air_nv_abort(void) __attribute__((noreturn));
+static _Thread_local jmp_buf *air_nv_jmp;
+static _Thread_local char *air_nv_err;
+static _Thread_local size_t air_nv_errlen;
+static _Thread_local unsigned air_nv_errors, air_nv_order;   /* the errors found, and of them the block-order ones */
+
+#undef NDEBUG
+#define nir_validate_shader air_nv_validate_shader
+#define nir_validate_ssa_dominance air_nv_validate_ssa_dominance
+#define _nir_assert_no_progress air_nv_assert_no_progress
+#define fail_dump_mutex air_nv_fail_dump_mutex
+#define nir_print_shader_annotated air_nv_print_annotated
+#define abort air_nv_abort
+static void air_nv_print_annotated(nir_shader *shader, FILE *fp, struct hash_table *errors);
+void air_nv_validate_shader(nir_shader *shader, const char *when);
+void air_nv_validate_ssa_dominance(nir_shader *shader, const char *when);
+void air_nv_assert_no_progress(bool progress, const char *when);
+#include "../nir/nir_validate.c"
+#undef abort
+#undef nir_print_shader_annotated
+
+/* nir_validate's report of a failure: the errors it found, kept for the caller (the shader itself is not printed) */
+static void
+air_nv_print_annotated(nir_shader *shader, FILE *fp, struct hash_table *errors)
+{
+   (void)shader;
+   (void)fp;
+   size_t at = air_nv_err && air_nv_errlen ? strlen(air_nv_err) : 0;
+   hash_table_foreach(errors, entry) {
+      air_nv_errors++;
+      if (strstr((const char *)entry->data, "block->index == --(*count)"))
+         air_nv_order++;
+      if (!air_nv_err || at + 2 >= air_nv_errlen)
+         continue;
+      at += (size_t)snprintf(air_nv_err + at, air_nv_errlen - at, "%s%s", at ? "; " : "", (const char *)entry->data);
+      if (at >= air_nv_errlen)
+         at = air_nv_errlen - 1;
+   }
+}
+
+/* nir_validate's abort() after its report: back to air_nir_validate_ok, the lock its dump took released */
+static void
+air_nv_abort(void)
+{
+   simple_mtx_unlock(&air_nv_fail_dump_mutex);
+   if (air_nv_jmp)
+      longjmp(*air_nv_jmp, 1);
+   abort();
+}
+
+/* unstructured: NIR before nir_lower_goto_ifs, whose blocks need not be listed in reverse post-order: errors of that
+ * order alone are no failure (err then says they were set aside) */
+static bool
+air_nir_validate_ok(nir_shader *shader, const char *when, char *err, size_t errlen, bool unstructured)
+{
+   jmp_buf jb;
+   jmp_buf *volatile prev = air_nv_jmp;
+   if (err && errlen)
+      err[0] = 0;
+   air_nv_err = err;
+   air_nv_errlen = errlen;
+   air_nv_errors = air_nv_order = 0;
+   air_nv_jmp = &jb;
+   if (setjmp(jb)) {
+      air_nv_jmp = prev;
+      air_nv_err = NULL;
+      if (unstructured && air_nv_errors && air_nv_errors == air_nv_order) {
+         if (err && errlen)
+            snprintf(err, errlen, "unstructured: %u block(s) not listed in reverse post-order (the order nir_lower_goto_ifs "
+                     "does not need), set aside; nothing else", air_nv_order);
+         return true;
+      }
+      if (err && errlen && !err[0])
+         snprintf(err, errlen, "nir_validate failed %s", when);
+      return false;
+   }
+   air_nv_validate_shader(shader, when);
+   air_nv_jmp = prev;
+   air_nv_err = NULL;
+   return true;
 }

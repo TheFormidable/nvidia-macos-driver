@@ -5976,13 +5976,19 @@ static NSData *nvmtl_address_shader_g_uncached(const void *data, size_t len, uin
     }
     return d;
 }
+// Round 26: whether this thread's last address lowering kept its module as it was (the translator's lowering refused it,
+// or there is none): the module the descriptor retry then reads is not the lowered one, so it says nothing of what the
+// lowering keeps (NVMTLAirNir.m, the experimental mode's "no oracle")
+_Thread_local int g_nvmtl_lowering_refused;
 static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t flags, uint32_t *info) {
     if (info) memset(info, 0, 4 * sizeof *info);
+    g_nvmtl_lowering_refused = 0;
     __attribute__((objc_precise_lifetime)) NSData *prepared = nvmtl_preserve_readonly_metadata([NSData dataWithBytes:data length:len]);
     data = prepared.bytes; len = prepared.length;
     static unsigned said;
     if (!nvmtl_xlate_ready() || !xlate_lower || !xlate_free) {
         if (said++ < 40) nvlog("address lowering UNAVAILABLE (translator exports no nvmtl_lower_buffer_addresses): shader kept as-is");
+        g_nvmtl_lowering_refused = 1;
         return nvmtl_safe_physical_shader(data, len);
     }
     uint8_t *out = NULL; size_t n = 0; char err[512] = {0};
@@ -5991,6 +5997,7 @@ static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t fl
     if (ex ? xlate_lower_ex(data, len, flags | (ubo ? 2u : 0u), &out, &n, info, err, sizeof err) : xlate_lower(data, len, &out, &n, err, sizeof err)) {
         if (info) memset(info, 0, 4 * sizeof *info);
         if (said++ < 40) nvlog("address lowering REFUSED, shader kept as-is: %s", err);
+        g_nvmtl_lowering_refused = 1;
         return nvmtl_safe_physical_shader(data, len);
     }
     if (info && !nvmtl_align_guard_on()) memset(info, 0, 4 * sizeof *info);

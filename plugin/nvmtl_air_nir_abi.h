@@ -269,6 +269,30 @@
                                                  * translator's images::storage_level_image with its capability bit 6
                                                  * (the plugin's nvmtl_level_views). Without it such a write is refused. */
 
+/* Since version 15 (round 26; an older NVK ignores them and refuses or translates as without them): */
+#define NVMTL_AIR_NIR_NO_ORACLE     (1u << 30)  /* the experimental mode, for a function the translator cannot judge (its
+                                                 * module is not made: the translator refuses or errs on it), which a
+                                                 * development plugin asks with NVMTL_AIR_NIR_NO_ORACLE=1 in its
+                                                 * environment (a release plugin never sets the flag): no resource is
+                                                 * kept a storage-buffer descriptor for want of the translator's answer.
+                                                 * Every [[buffer(n)]] argument, argument buffers too, is read at its
+                                                 * address (the table's entry n), as Metal's contract binds it (the
+                                                 * buffer's GPU address plus the offset of setBuffer:offset:atIndex:),
+                                                 * and every pointer into it is that address in AIR's flat address
+                                                 * space (null is 0; a compare, a select, a phi, a store or a call of
+                                                 * it are those of a 64-bit address); textures, samplers and threadgroup
+                                                 * memory are bound as without the flag (their binding is the AIR
+                                                 * metadata's, not a choice). Each decision is written with its reason
+                                                 * in result.no_oracle, and the result carries
+                                                 * NVMTL_AIR_NIR_RES_NO_ORACLE. Implies NVMTL_AIR_NIR_VALIDATE. */
+#define NVMTL_AIR_NIR_VALIDATE      (1u << 31)  /* the validation without an oracle (tools/air-nir/no-oracle): the NIR
+                                                 * is validated (nir_validate, compiled in a unit of its own: NVK's build
+                                                 * has none) after each stage of the frontend, every memory access of
+                                                 * the final NIR is held to the AIR instruction that made it (address
+                                                 * space, bit size and components, alignment, the pointer it goes
+                                                 * through), and the descriptor bindings it reads are listed; all of it
+                                                 * in result.no_oracle. The NIR is the same as without the flag. */
+
 /* request.descriptor_elem_bits[n]: elements of more than one scalar width, typed member by member (round 11) */
 #define NVMTL_AIR_NIR_ELEM_MIXED     1u
 
@@ -479,6 +503,14 @@ struct nvmtl_air_nir_result {
     * uniform buffer the shader reads through the uniform buffer (the end of its last word read) */
    uint32_t gl_uniform_extent;
    uint32_t reserved_v11;
+
+   /* Since version 15, written with NVMTL_AIR_NIR_VALIDATE or NVMTL_AIR_NIR_NO_ORACLE when the caller's size reaches
+    * them, translated or refused after the arguments were bound: the validation report (JSON: the mode, each
+    * argument's resource decision and its reason, each stage's nir_validate, the final NIR's memory accesses held to
+    * the AIR, the bindings it reads, and whether every check passed), malloc'd (the caller frees it with free()),
+    * no_oracle_size bytes without a terminating 0 (one follows) */
+   char *no_oracle;
+   size_t no_oracle_size;
 };
 #define NVMTL_AIR_NIR_RES_HEAP      (1u << 0)   /* the bindless heap (set 2) and the table's texture slots */
 #define NVMTL_AIR_NIR_RES_DESCRIPTORS (1u << 1) /* storage-buffer descriptors (descriptor_mask) */
@@ -497,6 +529,9 @@ struct nvmtl_air_nir_result {
                                                  * the translator's reflection takes after its own inliner (Unused where
                                                  * it splices the helper): the reflection given may differ in that access,
                                                  * and the translator's reflection (nvmtl_reflect) is the one to use */
+#define NVMTL_AIR_NIR_RES_NO_ORACLE (1u << 6)   /* since version 15: made by the experimental mode's own decisions
+                                                 * (NVMTL_AIR_NIR_NO_ORACLE), which nothing has judged: a development
+                                                 * plugin's only, never a release's */
 #define NVMTL_AIR_NIR_RESULT_V1_SIZE 288u    /* the result up to its message */
 #define NVMTL_AIR_NIR_RESULT_V2_SIZE 1128u   /* the result up to global_align */
 #define NVMTL_AIR_NIR_RESULT_V3_SIZE 1136u   /* the result up to stage */
@@ -504,6 +539,7 @@ struct nvmtl_air_nir_result {
 #define NVMTL_AIR_NIR_RESULT_V5_SIZE 1336u   /* the result up to color_inputs */
 #define NVMTL_AIR_NIR_RESULT_V6_SIZE 1344u   /* the result up to descriptor_mask */
 #define NVMTL_AIR_NIR_RESULT_V7_SIZE 1352u   /* the result up to tess_domain */
+#define NVMTL_AIR_NIR_RESULT_V14_SIZE 2176u  /* the result up to no_oracle */
 
 #ifdef __cplusplus
 extern "C" {
@@ -530,9 +566,10 @@ typedef void *(*nvmtl_air_nir_deserialize_v1_fn)(void *device, const void *data,
  * version 8 ignores NVMTL_AIR_NIR_TESS and refuses a post-tessellation vertex function; one older than version 9
  * ignores NVMTL_AIR_NIR_NULL_TEXTURES and refuses a null texture; one older than version 10 ignores
  * NVMTL_AIR_NIR_KEPT_SELF (it always refuses with descriptor_wanted) and reads a constant the request does not give as
- * not known (it refuses what depends on it); one older than version 13 ignores NVMTL_AIR_NIR_FETCH_COPY. */
+ * not known (it refuses what depends on it); one older than version 13 ignores NVMTL_AIR_NIR_FETCH_COPY; one older than
+ * version 15 ignores NVMTL_AIR_NIR_NO_ORACLE and NVMTL_AIR_NIR_VALIDATE (it refuses such a function as before). */
 typedef int (*nvmtl_air_nir_version_v1_fn)(void);
-#define NVMTL_AIR_NIR_VERSION 14
+#define NVMTL_AIR_NIR_VERSION 15
 #ifdef __cplusplus
 }
 #endif
