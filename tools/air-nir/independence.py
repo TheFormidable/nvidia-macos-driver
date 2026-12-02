@@ -19,7 +19,9 @@
 # grouped by the entry they needed (the first, in a sweep the only one), with the reasons folded (numbers to N,
 # parentheses to (..)). A function a sweep finds naming visible functions or a table ("deferred-link": the plugin makes it
 # at its pipeline's link, from a linked text a sweep does not have) is said apart and not counted. The entry "load" (the translator's library opened for the cache tag) is process-wide: said, not
-# counted against a function.
+# counted against a function. Round 30: the translator's library is opened lazily (only for the SPIR-V road), and with
+# the switch never: a "load" line names the place in the plugin that asked for it; the table's process-wide line says
+# whether the library was opened at all (a log: "translate: opened"; a sweep never opens it).
 import collections, json, os, re, subprocess, sys, tempfile
 
 
@@ -39,6 +41,7 @@ class Count:
         self.names = collections.defaultdict(set)                 # entry -> function names
         self.crashes = 0
         self.process = collections.Counter()
+        self.opened = None             # round 30: the translator's library opened in the process (a log), None: a sweep
 
     def add(self, key, entry, why):
         s = self.functions.setdefault(key, set())
@@ -65,6 +68,7 @@ class Count:
         return {"set": self.name, "functions": n, "no_translator_call": free,
                 "percent": round(100.0 * free / n, 2) if n else 0.0, "by_entry": dict(by), "by_entries": dict(first),
                 "crashes": self.crashes, "process": dict(self.process), "deferred_link": deferred,
+                "library_opened": self.opened,
                 "deferred_names": sorted({k[1] for k, e in self.functions.items() if e == {"deferred-link"}})[:40],
                 "reasons": {k: dict(v.most_common(12)) for k, v in self.why.items()},
                 "names": {k: sorted(v)[:40] for k, v in self.names.items()}}
@@ -77,6 +81,8 @@ class Count:
         if s["deferred_link"]:
             print("   deferred to a pipeline's link (a sweep has no linked text; not counted): %d (%s)" %
                   (s["deferred_link"], ", ".join(s["deferred_names"])))
+        print("   process-wide: the translator's library opened: %s" %
+              ("no (a sweep never opens it)" if s["library_opened"] is None else "yes" if s["library_opened"] else "no"))
         for k, v in sorted(s["process"].items()):
             print("   process-wide (not a function's): %s x%d" % (k, v))
         for e, c in sorted(s["by_entry"].items(), key=lambda x: -x[1]):
@@ -138,8 +144,11 @@ def read_tsv(path, name):
 
 def read_log(paths, name):
     c = Count(name)
+    c.opened = False
     for path in paths:
         for line in open(path, errors="replace"):
+            if "NVMTL: translate: opened " in line:
+                c.opened = True
             i = line.find("NTX-FUNCTION\t")
             if i >= 0:
                 f = line[i:].rstrip("\n").split("\t")
@@ -153,8 +162,10 @@ def read_log(paths, name):
             if len(f) < 5:
                 continue
             entry, stage, fn, why = f[1], f[2], f[3], "\t".join(f[4:])
-            if entry == "load":
-                c.process["load: " + fold(why)] += 1
+            if entry == "load" and fn in ("-", ""):
+                # round 30: the place that asked for the library (named in the reason), not folded away
+                m = re.search(r"asked for by (\S+)", why)
+                c.process["load: asked for by %s" % m.group(1) if m else "load: " + fold(why)] += 1
                 continue
             c.add((stage, fn), entry, why)
     return c

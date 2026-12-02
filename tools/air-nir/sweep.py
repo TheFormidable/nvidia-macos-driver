@@ -114,6 +114,22 @@ def reflect_main(args):
                     noc["... every check passed" if f[5] == "PASS" else "... A CHECK FAILED"] += 1
                 o.write("NOORACLE\t%s\t%s\t%s\tstatus %s %s %s %s\n" % (f[1], f[2], f[3], f[4], f[5], f[6], f[7] if len(f) > 7 else ""))
                 continue
+            if f[0] == "ADDR" and len(f) >= 8:
+                # round 30: a pointer into a kept buffer used as a value (an address): production asks again with every
+                # buffer at its address (NVMTL_AIR_NIR_NO_ORACLE), not the translator; the translator's lowered module,
+                # where it is made, is the oracle: a buffer it keeps is read at its address here (the bug's direction)
+                noc["address class: made, every buffer at its address" if f[4] == "0" else "address class: refused"] += 1
+                if f[5] in ("PASS", "FAIL"):
+                    noc["... every check passed" if f[5] == "PASS" else "... A CHECK FAILED"] += 1
+                if f[7].startswith("ERR:"):
+                    noc["... no oracle (the translator's module not made or not lowered)"] += 1
+                elif f[7] not in ("0", "0x0"):
+                    descs["... BUG: the translator keeps a buffer the frontend reads at its address (address class)"] += 1
+                    o.write("KBUG\t%s\t%s\t%s\tfrontend 0 (addresses) translator %s\n" % (f[1], f[2], f[3], f[7]))
+                else:
+                    noc["... the translator keeps none of them either"] += 1
+                o.write("ADDR\t%s\t%s\t%s\tstatus %s %s %s translator %s\n" % (f[1], f[2], f[3], f[4], f[5], f[6], f[7]))
+                continue
             if f[0] == "KSELF" and len(f) >= 7:
                 # round 12: kept buffers the frontend decided itself, against the translator's module
                 descs["decided by the frontend: " + ("same as the translator" if f[6] == "SAME" else f[6][:40])] += 1
@@ -132,6 +148,11 @@ def reflect_main(args):
                             descs["... debt: the frontend keeps a buffer the translator does not"] += 1
                             descs["... debt, buffers"] += bin(fm & ~tm).count("1")
                             o.write("KDEBT\t%s\t%s\t%s\tfrontend %s translator %s\n" % (f[1], f[2], f[3], f[4], f[5]))
+                        elif f[6] == "FORM":
+                            # round 30: the frontend's own element form (each access as itself, by Metal's buffer
+                            # contract) where the translator's module types the buffer otherwise: a class of its own
+                            descs["... element form only: the same buffers kept, the frontend's own form (round 30)"] += 1
+                            o.write("KFORM\t%s\t%s\t%s\tfrontend %s translator %s\n" % (f[1], f[2], f[3], f[4], f[5]))
                         else:
                             descs["... both keep the same buffers, another element form"] += 1
                     except ValueError:

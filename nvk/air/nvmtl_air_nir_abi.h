@@ -418,6 +418,10 @@ struct nvmtl_air_nir_request {
    uint32_t gl_uniform_buffer;       /* since version 11, read only with NVMTL_AIR_NIR_GL_UNIFORM (reserved before, 0): the
                                       * [[buffer(n)]] slot of the GL uniform buffer */
    const uint32_t *stage_in_words;
+
+   /* Since version 16, read when the request's size reaches it: more flags (NVMTL_AIR_NIR2_*) */
+   uint32_t flags2;
+   uint32_t reserved16;
 };
 #define NVMTL_AIR_NIR_REQUEST_V1_SIZE 176u   /* the request without the fc_* fields */
 #define NVMTL_AIR_NIR_REQUEST_V3_SIZE 208u   /* the request without the varying_* fields */
@@ -426,6 +430,21 @@ struct nvmtl_air_nir_request {
 #define NVMTL_AIR_NIR_REQUEST_V7_SIZE 264u   /* the request without tess_spacing */
 #define NVMTL_AIR_NIR_REQUEST_V8_SIZE 312u   /* the whole version-8 request */
 #define NVMTL_AIR_NIR_REQUEST_V11_SIZE 328u  /* the whole version-11 request */
+#define NVMTL_AIR_NIR_REQUEST_V16_SIZE 336u  /* the whole version-16 request */
+
+/* request.flags2 (since version 16) */
+#define NVMTL_AIR_NIR2_OWN_DOUBTS   (1u << 0)   /* round 30, with NVMTL_AIR_NIR_KEPT_SELF: what the frontend would ask the
+                                                 * translator's module about (descriptor_wanted: the descriptor retry) it
+                                                 * decides itself, from the AIR's semantics and Metal's resource contract (a
+                                                 * buffer is its address and its length in bytes): a buffer kept by its own
+                                                 * analysis that is read as 64-bit values or stored to takes the frontend's
+                                                 * element form (result.descriptor_own, descriptor_kept8); an argument buffer
+                                                 * indexed with data is kept by the same analysis; and a function with a
+                                                 * pointer into such a buffer used as a value (a phi, a select of two buffers,
+                                                 * a compare, a store or a call of it: an address, which a descriptor does not
+                                                 * have) is refused with NVMTL_AIR_NIR_RES_ADDRESSES, for the caller to ask
+                                                 * again with NVMTL_AIR_NIR_NO_ORACLE (every buffer read at its address). No
+                                                 * refusal then names descriptor_wanted for the translator's module. */
 #define NVMTL_AIR_NIR_TESS_INPUTS   40u      /* the inputs a tessellation evaluation stage lists (nvmtl_vk.c nvt_tese) */
 
 struct nvmtl_air_nir_result {
@@ -453,7 +472,13 @@ struct nvmtl_air_nir_result {
 
    /* Since version 3, written when the caller's size reaches it: */
    uint32_t global_align;            /* the largest alignment a device or constant buffer access promises (bytes) */
-   uint32_t reserved;
+   uint32_t descriptor_own;          /* since version 16 (reserved before, 0), with NVMTL_AIR_NIR2_OWN_DOUBTS: of
+                                      * descriptor_mask, the buffers kept by the frontend's own analysis that it reads as
+                                      * 64-bit values or stores to, whose element form it chose itself (a buffer is its
+                                      * address and its length in bytes; Metal has no element form): every access read and
+                                      * written as itself, at its own width, bounds-checked whole (NVMTL_AIR_NIR_ELEM_MIXED),
+                                      * a store at an offset an index wider than 32 bits makes guarded against offsets past
+                                      * 4 GiB (dropped there, as the raw form's guard drops it) */
 
    /* Since version 4, written when the caller's size reaches them: */
    uint32_t stage;                   /* NVMTL_AIR_NIR_STAGE_* */
@@ -505,7 +530,11 @@ struct nvmtl_air_nir_result {
    /* Since version 11, written when the caller's size reaches it: with NVMTL_AIR_NIR_GL_UNIFORM, the bytes of the GL
     * uniform buffer the shader reads through the uniform buffer (the end of its last word read) */
    uint32_t gl_uniform_extent;
-   uint32_t reserved_v11;
+   /* Since version 16 (reserved before, 0), with NVMTL_AIR_NIR2_OWN_DOUBTS: of descriptor_mask, the buffers whose element
+    * form the frontend chose itself (descriptor_own, below) that it reads or writes with 64-bit accesses: the pipeline
+    * binds them only at offsets that are multiples of 8 (nvk_pipeline.kept8), as it binds a translator's module's 64-bit
+    * elements */
+   uint32_t descriptor_kept8;
 
    /* Since version 15, written with NVMTL_AIR_NIR_VALIDATE or NVMTL_AIR_NIR_NO_ORACLE when the caller's size reaches
     * them, translated or refused after the arguments were bound: the validation report (JSON: the mode, each
@@ -535,6 +564,11 @@ struct nvmtl_air_nir_result {
 #define NVMTL_AIR_NIR_RES_NO_ORACLE (1u << 6)   /* since version 15: made by the experimental mode's own decisions
                                                  * (NVMTL_AIR_NIR_NO_ORACLE), which nothing has judged: a development
                                                  * plugin's only, never a release's */
+#define NVMTL_AIR_NIR_RES_ADDRESSES (1u << 7)   /* since version 16, set on a refusal with NVMTL_AIR_NIR2_OWN_DOUBTS: a pointer
+                                                 * into a buffer the frontend keeps by its own analysis is used as a value (an
+                                                 * address: Metal's contract): the caller asks again with
+                                                 * NVMTL_AIR_NIR_NO_ORACLE, the function's buffers read at their addresses,
+                                                 * and does not ask the translator's module */
 #define NVMTL_AIR_NIR_RESULT_V1_SIZE 288u    /* the result up to its message */
 #define NVMTL_AIR_NIR_RESULT_V2_SIZE 1128u   /* the result up to global_align */
 #define NVMTL_AIR_NIR_RESULT_V3_SIZE 1136u   /* the result up to stage */
@@ -570,9 +604,10 @@ typedef void *(*nvmtl_air_nir_deserialize_v1_fn)(void *device, const void *data,
  * ignores NVMTL_AIR_NIR_NULL_TEXTURES and refuses a null texture; one older than version 10 ignores
  * NVMTL_AIR_NIR_KEPT_SELF (it always refuses with descriptor_wanted) and reads a constant the request does not give as
  * not known (it refuses what depends on it); one older than version 13 ignores NVMTL_AIR_NIR_FETCH_COPY; one older than
- * version 15 ignores NVMTL_AIR_NIR_NO_ORACLE and NVMTL_AIR_NIR_VALIDATE (it refuses such a function as before). */
+ * version 15 ignores NVMTL_AIR_NIR_NO_ORACLE and NVMTL_AIR_NIR_VALIDATE (it refuses such a function as before); one older
+ * than version 16 reads no flags2 (it refuses with descriptor_wanted, for the translator's module, as before). */
 typedef int (*nvmtl_air_nir_version_v1_fn)(void);
-#define NVMTL_AIR_NIR_VERSION 15
+#define NVMTL_AIR_NIR_VERSION 16
 #ifdef __cplusplus
 }
 #endif

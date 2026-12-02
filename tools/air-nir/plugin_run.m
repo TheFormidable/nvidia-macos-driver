@@ -35,6 +35,7 @@
 #import <IOKit/IOKitLib.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <mach-o/dyld.h>
 #include <dlfcn.h>
 #include <math.h>
 #include <stdbool.h>
@@ -1857,6 +1858,14 @@ main(int argc, char **argv)
    fclose(rtsv);
    read_counters(c1);
    print_counters("at end", c1);
+   /* round 30: whether this process loaded the translator's library at all (the road's independence, process-wide) */
+   {
+      const char *xl = NULL;
+      for (uint32_t i = 0; i < _dyld_image_count() && !xl; i++)
+         if (_dyld_get_image_name(i) && strstr(_dyld_get_image_name(i), "libnvmtl_translate"))
+            xl = _dyld_get_image_name(i);
+      printf("translator library: %s%s\n", xl ? "loaded " : "not loaded", xl ? xl : "");
+   }
    printf("pass %u, fail %u, skipped %u\n", pass, fail, skipped);
    fclose(tsv);
    return fail ? 1 : 0;

@@ -12,7 +12,8 @@
 # per-dispatch GPU times, render.tsv). OUTDIR must not exist yet: every run starts with empty caches.
 #
 # NVMTL_AIR_NIR in the environment picks the road (unset: AIR to NIR first; 0: the SPIR-V road only);
-# PLUGIN_RUN_CORRUPT=1 checks the checks. PLUGIN_RUN_VULKAN_INCLUDE: the Vulkan headers (default: the Mesa tree next
+# PLUGIN_RUN_CORRUPT=1 checks the checks. PLUGIN_RUN_NO_TRANSLATOR_LIB=1 (round 30): the bundle without the translator's
+# library (the run's output says whether the process loaded it: "translator library: ..."). PLUGIN_RUN_VULKAN_INCLUDE: the Vulkan headers (default: the Mesa tree next
 # to NVK.dylib). PLUGIN_RUN_INSTALLED: the installed bundle (default /Library/GPUBundles/NVMTLDriver.bundle). Exit as
 # plugin_run's (3: GPU work stopped). For a result that changes from run to run, on the render tests:
 # PLUGIN_RUN_TIMES=<n> runs each n times over from its setup (new resources and samplers each time),
@@ -32,7 +33,10 @@ cp "$PLUGIN" "$B/MacOS/NVMTLDriver" || exit 2
 ln -s "$INST/Contents/Info.plist" "$B/Info.plist"
 ln -s "$INST/Contents/Resources" "$B/Resources"
 for f in "$INST"/Contents/MacOS/*; do
-  n=$(basename "$f"); [ "$n" = NVMTLDriver ] || ln -s "$f" "$B/MacOS/$n"
+  n=$(basename "$f"); [ "$n" = NVMTLDriver ] && continue
+  # round 30: PLUGIN_RUN_NO_TRANSLATOR_LIB=1 leaves the translator's library out of the bundle (a road without it)
+  [ "$n" = libnvmtl_translate.dylib ] && [ "${PLUGIN_RUN_NO_TRANSLATOR_LIB:-}" = 1 ] && continue
+  ln -s "$f" "$B/MacOS/$n"
 done
 for f in "$HERE"/metal/*.metal "$HERE"/metal-render/*.metal; do
   n=$(basename "$f" .metal); flags=

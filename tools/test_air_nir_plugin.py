@@ -95,7 +95,8 @@ def cache_key(s):
     ky = body(an, 'static void nvmtl_air_nir_key_t(')
     # round 9: the descriptor buffers the frontend is asked with (NVMTL_AIR_NIR_DESCRIPTORS) key the entry too
     keys = all(f'@"{k}"' in ky for k in ("abi", "entry", "constants", "threadgroup", "size", "flags", "ids", "samplers", "descriptors"))
-    path = ('nvmtl_spvcache_path_air(ad, tail, @"nir1")' in ky and 'nvmtl_air_state(f->_air)' in ky and
+    # round 30: by the road's own tag (nvmtl_roadcache_path_air), not the translator's
+    path = ('nvmtl_roadcache_path_air(ad, tail, @"nir1")' in ky and 'nvmtl_air_state(f->_air)' in ky and
             'nvmtl_air_nir_key_t(f, tgLen, flags, local, varyings, stageKey, samplers, descriptors, path, memoKey, &tail);' in sh)
     ids = 'nvmtl_air_nir_image_uuid((const void *)pnvk_air_to_nir' in an and 'st.st_mtimespec' in an
     stored = re.search(r'if \(st == NVMTL_AIR_NIR_UNSUPPORTED \|\| st == NVMTL_AIR_NIR_BAD_AIR\) nvmtl_air_nir_store\(', sh) is not None
@@ -377,6 +378,22 @@ def ignored_globals(s):
             and 'if (air_translator_ignored_global(line, len)) {' in dd and 'llvm.global_ctors' not in sp
             and 'strcmp(section, "air.static_init")' in sp)
 
+# round 30: a process on the road needs no translator: its entries' tag, the library index's and the address table's form
+# are the plugin's own, and the translator's library is opened only by what asks for it (nvmtl_xlate_ready, lazily)
+def road_without_translator(s):
+    ll = strip_comments(s["plugin/NVMTLLibraryLoad.m"])
+    vk = strip_comments(s["plugin/nvmtl_vk.c"])
+    an = strip_comments(s["plugin/NVMTLAirNir.m"])
+    idx = body(ll, 'static NSString *nvmtl_idx_path(')
+    unc = body(ll, 'NSDictionary<NSString *, NSData *> *nvmtl_index_metallib_uncached(')
+    ubo = body(vk, 'static int nvmtl_table_ubo(')
+    cbuf = body(vk, 'static int nvmtl_uniform_cbuf_on(')
+    refl = body(an, 'static NSDictionary *nvmtl_air_nir_function_reflection(')
+    return ('nvmtl_idx_tag()' in idx and 'nvmtl_xlate_ready' not in idx and 'gXlateTag' not in idx and
+            'nvmtl_xlate_ready' not in unc and 'nvmtl_xlate_ready' not in ubo and 'xlate_' not in cbuf and
+            'nvmtl_roadcache_path_air(ad, tail, @"nrf1")' in refl and
+            'nvmtl_road_tag_set(g_air_nir_ids.UTF8String, nvmtl_vk_air_nir_version())' in an)
+
 def local_handle_store(s):
     c = strip_comments(s["nvk/air/air_to_nir.c"])
     st = c[c.find('   case OP_STORE: {\n      struct air_val *p = air_get(t, L.LLVMGetOperand(inst, 1));'):]
@@ -403,6 +420,9 @@ CHECKS = [
      ("plugin/NVMTLAirNir.m", '            *why = @"its constexpr samplers would not sit at the slots the translator\'s reflection binds";\n', '')),
     ("the shader cache key carries AIR, entry, constants, size, lengths, flags and NVK's and LLVM's identity", cache_key,
      ("plugin/NVMTLAirNir.m", '@"threadgroup": tgLen ?: @{},', '')),
+    ("a process on the road names its entries and its library index, and picks the table's form, without the translator", road_without_translator,
+     ("plugin/nvmtl_vk.c", '        const char *e = getenv("NVMTL_TABLE_SSBO");\n        v = g_scalar_layout && !(e && e[0] == \'1\');',
+      '        (void)nvmtl_xlate_ready();\n        const char *e = getenv("NVMTL_TABLE_SSBO");\n        v = g_scalar_layout && !(e && e[0] == \'1\');')),
     ("a threadgroup-size variant on the road is a copy of its NIR, and destroy frees the NIR", variants,
      ("plugin/nvmtl_vk.c", 'if (ni.nir) pnvk_air_nir_free(ni.nir);', '')),
     ("a stage-in kernel (its AIR the translator's rewrite) stays on SPIR-V", rewrites_stay,

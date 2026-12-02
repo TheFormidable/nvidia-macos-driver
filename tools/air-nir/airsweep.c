@@ -533,12 +533,30 @@ main(int argc, char **argv)
                   req.fc_sizes = fc_sz;
                   req.fc_payloads = fc_pay;
                }
+               /* round 30: as the plugin asks a version-16 NVK, the descriptor retry's doubts decided by the frontend
+                * (NVMTL_AIR_NIR2_OWN_DOUBTS; AIRSWEEP_NO_OWN_DOUBTS=1: round 29's request) */
+               if ((req.flags & NVMTL_AIR_NIR_KEPT_SELF) && !getenv("AIRSWEEP_NO_OWN_DOUBTS"))
+                  req.flags2 |= NVMTL_AIR_NIR2_OWN_DOUBTS;
                struct nvmtl_air_nir_result res = { sizeof res };
                /* round 29: the measure without the translator: the first answer decides the entry */
                if (ntx) {
                   int nst = to_nir(dev, &req, &res);
                   if (res.nir)
                      free_nir(res.nir);
+                  /* round 30: a pointer into a kept buffer used as a value (NVMTL_AIR_NIR_RES_ADDRESSES): the plugin asks
+                   * again with every buffer at its address (NVMTL_AIR_NIR_NO_ORACLE), not the translator: that answer
+                   * decides the entry */
+                  if (nst && (res.resource_flags & NVMTL_AIR_NIR_RES_ADDRESSES)) {
+                     struct nvmtl_air_nir_request ar = req;
+                     ar.flags |= NVMTL_AIR_NIR_NO_ORACLE;
+                     free(res.reflection);
+                     free(res.no_oracle);
+                     memset(&res, 0, sizeof res);
+                     res.size = sizeof res;
+                     nst = to_nir(dev, &ar, &res);
+                     if (res.nir)
+                        free_nir(res.nir);
+                  }
                   const bool nasked = (nst && res.descriptor_wanted) ||
                                       (!nst && (res.resource_flags & NVMTL_AIR_NIR_RES_NO_PIPELINE) && res.descriptor_wanted);
                   /* made without a reflection: newFunctionWithName: makes it with the translator (nvmtl_air_nir_lazy) */
@@ -576,6 +594,40 @@ main(int argc, char **argv)
                if (res.nir)
                   free_nir(res.nir);
                const bool render = l > 0;
+               /* round 30: a pointer into a kept buffer used as a value (NVMTL_AIR_NIR_RES_ADDRESSES): the plugin asks again
+                * with every buffer at its address (NVMTL_AIR_NIR_NO_ORACLE; with AIRSWEEP_NO_ORACLE=1 validated without an
+                * oracle too), and that answer, its reflection included, is production's: "ADDR<TAB>file<TAB>function<TAB>
+                * stage<TAB>status<TAB>PASS|FAIL|-<TAB>the report's checks<TAB>the translator's kept buffers (its lowered
+                * module: the oracle) or ERR:why"; the RFL line that follows is the second answer's */
+               if (st && (res.resource_flags & NVMTL_AIR_NIR_RES_ADDRESSES) && !getenv("AIRSWEEP_NO_OWN_DOUBTS")) {
+                  struct nvmtl_air_nir_request ar = req;
+                  ar.flags |= NVMTL_AIR_NIR_NO_ORACLE | (getenv("AIRSWEEP_NO_ORACLE") ? NVMTL_AIR_NIR_VALIDATE : 0);
+                  free(res.reflection);
+                  free(res.no_oracle);
+                  memset(&res, 0, sizeof res);
+                  res.size = sizeof res;
+                  st = to_nir(dev, &ar, &res);
+                  if (res.nir)
+                     free_nir(res.nir);
+                  const char *rep = res.no_oracle ? res.no_oracle : "";
+                  const char *checks = strstr(rep, "\"checks\":");
+                  char cbuf[96] = "-";
+                  if (checks)
+                     snprintf(cbuf, sizeof cbuf, "%.*s", (int)strcspn(checks, "}") + 1, checks);
+                  uint32_t akept = 0, aguarded = 0;
+                  uint8_t abits[32];
+                  char ake[512] = { 0 };
+                  const int ak = kept_buffers(data, lists[l][1], fc_idx, fc_sz, (const uint8_t *const *)fc_pay, fcs ? nfc : 0,
+                                              &akept, abits, &aguarded, ake, sizeof ake);
+                  clean(name);
+                  clean(ake);
+                  printf("ADDR\t%s\t%s\t%s\t%d\t%s\t%s\t", path, name, lists[l][1], st,
+                         !st && (ar.flags & NVMTL_AIR_NIR_VALIDATE) ? (strstr(rep, "\"pass\":true") ? "PASS" : "FAIL") : "-", cbuf);
+                  if (ak)
+                     printf("ERR:%s\n", ake);
+                  else
+                     printf("%#x\n", akept);
+               }
                /* round 13, AIRSWEEP_GL=1: a GL program's stage (its text names vs_uniform_buffer or fs_uniform_buffer at
                 * a [[buffer(n)]]) asked again as the plugin asks for its GL uniform-buffer variant (NVMTL_AIR_NIR_GL_UNIFORM,
                 * ALIGN4, no reflection): "GLU<TAB>file<TAB>function<TAB>stage<TAB>slot<TAB>OK extent|REFUSED message" */
@@ -617,16 +669,24 @@ main(int argc, char **argv)
                   char ke[512] = { 0 };
                   const int k = kept_buffers(data, lists[l][1], fc_idx, fc_sz, (const uint8_t *const *)fc_pay, fcs ? nfc : 0,
                                              &kept, bits, &guarded, ke, sizeof ke);
-                  bool same = !k && kept == res.descriptor_mask && !guarded;
+                  bool same = !k && kept == res.descriptor_mask && !guarded && !res.descriptor_own;
                   for (unsigned b = 0; same && b < 32; b++)
                      same = !(kept >> b & 1) || bits[b] == 32;
+                  /* round 30: the same buffers kept, some in the frontend's own element form (result.descriptor_own) where
+                   * the translator's module has another: a class of its own ("FORM"), neither debt nor a bug */
+                  bool form = !k && !same && kept == res.descriptor_mask && res.descriptor_own;
+                  for (unsigned b = 0; form && b < 32; b++)
+                     form = !(kept >> b & 1) || (res.descriptor_own >> b & 1) || (bits[b] == 32 && !(guarded >> b & 1));
                   clean(name);
                   clean(ke);
                   printf("KSELF\t%s\t%s\t%s\t%#x\t%#x", path, name, lists[l][1], res.descriptor_mask, kept);
                   for (unsigned b = 0; !k && b < 32; b++)
                      if (kept >> b & 1)
                         printf(" %u:%u", b, bits[b]);
-                  printf(" g%#x\t%s%s\n", guarded, k ? "ERR:" : same ? "SAME" : "DIFFERENT", k ? ke : "");
+                  printf(" g%#x", guarded);
+                  if (res.descriptor_own)
+                     printf(" own%#x", res.descriptor_own);
+                  printf("\t%s%s\n", k ? "ERR:" : same ? "SAME" : form ? "FORM" : "DIFFERENT", k ? ke : "");
                }
                /* round 14: with NVMTL_AIR_NIR_REFLECT_ONLY a function refused only for want of its kept buffers is
                 * reflected all the same (RES_NO_PIPELINE, descriptor_wanted written): the plugin's pipeline request

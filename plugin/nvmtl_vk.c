@@ -3874,25 +3874,31 @@ static void nvmtl_sampler_release(VkSampler handle)
 }
 
 
+// Round 30: the table's form is the plugin's own choice, made without the translator's library (until round 29 the
+// translator was opened here to ask whether it exports nvmtl_lower_buffer_addresses_ex, which every translator this
+// plugin ships with does). The SPIR-V road's lowering reads the table in that form; a module that still declares a
+// storage-buffer table is moved or refused (nvmtl_address_shader_g_uncached), as before.
 static int nvmtl_table_ubo(void)
 {
     static int v = -1;
     if (v < 0) {
-        (void)nvmtl_xlate_ready();
         const char *e = getenv("NVMTL_TABLE_SSBO");
-        v = g_scalar_layout && xlate_lower_ex && !(e && e[0] == '1');
-        nvlog("G1: address table (binding 640) is %s (NVMTL_TABLE_SSBO=%s, scalarBlockLayout %d, translator lower_ex %s)",
+        v = g_scalar_layout && !(e && e[0] == '1');
+        nvlog("G1: address table (binding 640) is %s (NVMTL_TABLE_SSBO=%s, scalarBlockLayout %d)",
               v ? "a UNIFORM_BUFFER_DYNAMIC - an NVK constant bank, read with ldc" : "a STORAGE buffer (as before)", e ? e : "unset",
-              g_scalar_layout, xlate_lower_ex ? "yes" : "NO");
+              g_scalar_layout);
     }
     return v;
 }
+// Round 30: without the translator's nvmtl_promote_gl_uniform in the gate (it opened the translator at the set layout's
+// creation): the road's variant is the frontend's (nvmtl_vk_gl_uniform_nir_on), the SPIR-V road's asks the translator
+// when it is made (nvmtl_vk_pipeline_try_gl_uniform)
 static int nvmtl_uniform_cbuf_on(void)
 {
     const char *e = getenv("NVMTL_UNIFORM_CBUF");
     return !(e && e[0] == '0') && g_cbuf_limit >= 4 && g_cbuf_alignment
         && g_cbuf_dynamic_limit >= 4 && g_cbuf_stage_limit >= 4
-        && xlate_promote_uniform && nvmtl_table_ubo();
+        && nvmtl_table_ubo();
 }
 static nvk_pipeline *nvmtl_uniform_cbuf_pick(nvk_cmdbuf *c, nvk_pipeline *base)
 {
@@ -5911,8 +5917,8 @@ static NSData *nvmtl_safe_physical_shader(const void *data, size_t len) {
 static int nvmtl_align_guard_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_NO_ALIGN_GUARD"); on = !(e && e[0] == '1');
-        nvlog("align guard: %s (NVMTL_NO_ALIGN_GUARD=%s, translator %s)", on ? "ON - a misaligned binding runs the SAFE module, as Apple runs it" : "OFF",
-              e ? e : "unset", xlate_lower_ex ? "reports promises" : "has NO nvmtl_lower_buffer_addresses_ex - guard inert"); }
+        nvlog("align guard: %s (NVMTL_NO_ALIGN_GUARD=%s)", on ? "ON - a misaligned binding runs the SAFE module, as Apple runs it" : "OFF",
+              e ? e : "unset"); }
     return on;
 }
 static _Atomic unsigned long long g_ag_render_safe, g_ag_untraceable, g_ag_guarded, g_ag_switched;
@@ -6653,6 +6659,7 @@ void nvmtl_vk_pipeline_try_gl_uniform(const void *vs, size_t vn, const void *fs,
 {
     if ((vi >= 32 && fi >= 32) || !base || !base->pipe || base->gl_uniform_alt
         || !nvmtl_uniform_cbuf_on() || !g_glUniformLayout) return;
+    if (!nvmtl_xlate_ready() || !xlate_promote_uniform) return;   // round 30: the SPIR-V road's promotion is the translator's
     base->gl_uniform_tracked = 1;
     if (g_cbuf_stats) atomic_fetch_add_explicit(&g_cbuf_pipeline_attempts, 1, memory_order_relaxed);
     NSData *original[2] = { [NSData dataWithBytes:vs length:vn], [NSData dataWithBytes:fs length:fn] };

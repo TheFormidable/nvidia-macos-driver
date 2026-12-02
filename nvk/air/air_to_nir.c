@@ -343,6 +343,11 @@ struct air_val {
     * whose offset this does not follow (a phi), which a guarded store through it refuses. */
    nir_def *off64;
    bool wide;
+   /* AIR_SSBO (round 30, NVMTL_AIR_NIR2_OWN_DOUBTS): a pointer chosen between buffers kept as descriptors (a select of
+    * two buffers' pointers, as the translator's module selects between its two storage buffers): the descriptor chosen,
+    * and every buffer it may point into (desc stays one of them, for the element form) */
+   nir_def *ddesc;
+   uint32_t dmask;
 };
 
 #define AIR_MAX_ELEMS 256    /* of one structure or array held as a value */
@@ -363,6 +368,8 @@ struct air_phi {
    uint8_t depth;                  /* an element of an aggregate phi: the indices down to it */
    uint16_t path[AIR_MAX_DEPTH];
    struct air_texchoice *choice;   /* AIR_TEXCHOICE (round 12): the textures its incoming values name */
+   nir_variable *dvar;             /* AIR_SSBO (round 30): the descriptor chosen, for a phi of pointers into kept buffers */
+   uint32_t dmask;                 /* ... and every buffer it may point into */
 };
 
 /* Argument buffers (version 7, NVMTL_AIR_NIR_ARGBUF): what the translator's meta::embedded finds in the arguments'
@@ -465,6 +472,13 @@ struct air_tr {
    uint32_t desc_guarded;
    uint32_t desc_doubt;          /* round 24: buffers kept by the frontend's own analysis, not by a ported rule */
    uint32_t desc_doubt_want;     /* ... and every buffer it would have asked about (the retry's descriptor_wanted) */
+   /* Round 30 (NVMTL_AIR_NIR2_OWN_DOUBTS): what the descriptor retry asked the translator's module, decided here */
+   bool own_doubts;
+   uint32_t own_form;            /* of desc_doubt, the buffers read as 64-bit values or stored to: the frontend's element
+                                  * form (each access as itself, bounds-checked whole; wide offsets guarded) */
+   uint32_t own_kept8;           /* ... and of those, the ones with a 64-bit access (bound at multiples of 8) */
+   bool own_addresses;           /* a pointer into a buffer of desc_doubt used as a value: refused with
+                                  * NVMTL_AIR_NIR_RES_ADDRESSES (every buffer at its address, the caller's next request) */
    struct set *dd_sources;      /* parameters that count as read from memory (air_data_dependent) */
    uint32_t pre_wanted;         /* the buffers air_dd_before_passes asks about */
    uint32_t pre_sure;           /* round 12: of those, the ones the translator's wrapper is sure to keep, as 32-bit words
@@ -862,6 +876,8 @@ air_derive(struct air_val *r, const struct air_val *base, nir_def *off)
    /* the raw form's 64-bit offset follows a cast (off NULL) as it is; a GEP or a constant step sets its own after */
    r->off64 = off ? NULL : base->off64;
    r->wide = base->wide;
+   r->ddesc = base->ddesc;
+   r->dmask = base->dmask;
    if (base->ab_param && (!off || nir_src_is_const(nir_src_for_ssa(off)))) {
       r->ab_param = base->ab_param;
       r->ab_off = base->ab_off + (off ? (uint32_t)nir_src_as_uint(nir_src_for_ssa(off)) : 0);
@@ -1401,7 +1417,8 @@ static nir_deref_instr *
 air_ssbo_deref(struct air_tr *t, const struct air_val *ptr, nir_def *off, unsigned components, unsigned bits, uint32_t align)
 {
    nir_builder *b = &t->b;
-   nir_deref_instr *d = nir_build_deref_cast(b, air_ssbo_desc(t, ptr->desc - 1u), nir_var_mem_ssbo, glsl_uint8_t_type(), 1);
+   nir_deref_instr *d = nir_build_deref_cast(b, ptr->ddesc ? ptr->ddesc : air_ssbo_desc(t, ptr->desc - 1u), nir_var_mem_ssbo,
+                                             glsl_uint8_t_type(), 1);
    d = nir_build_deref_ptr_as_array(b, d, off);
    const enum glsl_base_type base = bits == 8 ? GLSL_TYPE_UINT8 : bits == 16 ? GLSL_TYPE_UINT16 :
                                     bits == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT;
@@ -1432,15 +1449,63 @@ air_ssbo_align(struct air_tr *t, uint32_t align, unsigned comp_bits)
 static unsigned air_ssbo_elem_bits(const struct air_tr *t, unsigned n) { return t->desc_forms && n < 32 ? t->desc_bits[n] : 0; }
 
 /* round 24: an access the frontend's own form does not decide (a store, or a 64-bit value, through a buffer kept by its
- * own analysis): refused with the buffers it indexes with data, so the plugin asks the translator's module for them */
+ * own analysis): refused with the buffers it indexes with data, so the plugin asks the translator's module for them.
+ * Round 30 (NVMTL_AIR_NIR2_OWN_DOUBTS, Isaac's principle of 2026-12-01: a decision backed by the AIR's semantics and
+ * Metal's resource contract, not the translator's module): Metal's buffer is its address and its length in bytes, and
+ * has no element form; the translator's form (64-bit elements, a word array that reads a 64-bit value as two words,
+ * members of mixed widths, a raw form whose stores it guards) is its own typing of the AIR, and decides only what an
+ * access that straddles the buffer's end, or lies past 4 GiB, does: outside the buffer, where Metal defines nothing.
+ * So the frontend keeps the buffer (round 24's rule: in doubt, keep it bounds-checked) and chooses its form from the
+ * accesses themselves: each read and written as itself, at its own width (NVMTL_AIR_NIR_ELEM_MIXED: a 64-bit value one
+ * access, checked whole), and a store at an offset an index wider than 32 bits makes guarded against offsets past 4 GiB,
+ * which no buffer the descriptor can describe reaches (dropped there: the descriptor's 32-bit offset would land it
+ * inside the buffer; a load there stays inside the buffer and its bounds, as every load does). A pointer into the
+ * buffer used as a value is an address, which a descriptor has not: the function is refused with
+ * NVMTL_AIR_NIR_RES_ADDRESSES, and the caller asks again with every buffer read at its address (NVMTL_AIR_NIR_NO_ORACLE,
+ * Metal's contract), as production made such a function since round 29 after the translator found it had no oracle. */
 static void
 air_ssbo_doubt(struct air_tr *t, unsigned n, const char *what)
 {
    if (!(t->desc_doubt >> n & 1))
       return;
+   if (t->own_doubts && strncmp(what, "a pointer", 9)) {
+      if (!(t->own_form >> n & 1)) {
+         t->own_form |= 1u << n;
+         t->desc_bits[n] = NVMTL_AIR_NIR_ELEM_MIXED;
+         if (getenv("NVMTL_AIR_NIR_DEBUG"))
+            fprintf(stderr, "air-nir: k30 own form: buffer %u (%s it): every access as itself, checked whole; stores at "
+                    "wide offsets guarded\n", n, what);
+      }
+      return;
+   }
    t->desc_wanted = t->desc_doubt_want;
+   if (t->own_doubts) {
+      t->own_addresses = true;
+      unsupported(t, "%s buffer %u, which the frontend keeps by its own analysis: a pointer used as a value is an address, "
+                  "which a storage-buffer descriptor does not have; by Metal's contract the function's buffers are read at "
+                  "their addresses (NVMTL_AIR_NIR_RES_ADDRESSES: asked again with NVMTL_AIR_NIR_NO_ORACLE)", what, n);
+   }
    unsupported(t, "%s buffer %u, which the frontend keeps by its own analysis: the translator's element form decides "
                "what an access at the buffer's end does (NVMTL_AIR_NIR_DESCRIPTORS)", what, n);
+}
+
+static nir_def *air_ssbo_load_as(struct air_tr *t, struct air_val *ptr, unsigned components, unsigned bits, uint32_t align);
+
+/* round 30: a pointer chosen between kept buffers (dmask): each one's doubt decided as its own, and one element form for
+ * all of them (the access is emitted once, through the descriptor chosen) */
+static void
+air_ssbo_chosen(struct air_tr *t, const struct air_val *ptr, const char *what, bool store)
+{
+   if (!ptr->dmask)
+      return;
+   u_foreach_bit(n, ptr->dmask) {
+      if (what)
+         air_ssbo_doubt(t, n, what);
+      if (air_ssbo_elem_bits(t, n) != air_ssbo_elem_bits(t, ptr->desc - 1u))
+         unsupported(t, "a pointer chosen between kept buffers %#x of different element forms", ptr->dmask);
+      if (store && (t->desc_ro_mask >> n & 1))
+         unsupported(t, "a store through a pointer chosen between kept buffers %#x, one of them read only", ptr->dmask);
+   }
 }
 
 static nir_def *
@@ -1448,6 +1513,15 @@ air_ssbo_load(struct air_tr *t, struct air_val *ptr, unsigned components, unsign
 {
    if (bits > 32)
       air_ssbo_doubt(t, ptr->desc - 1u, "a 64-bit load from");
+   air_ssbo_chosen(t, ptr, bits > 32 ? "a 64-bit load from" : NULL, false);
+   if (bits > 32 && (t->own_form >> (ptr->desc - 1u) & 1))
+      t->own_kept8 |= (ptr->dmask ? ptr->dmask : 1u << (ptr->desc - 1u)) & t->own_form;   /* round 30: bound only at multiples of 8 */
+   return air_ssbo_load_as(t, ptr, components, bits, align);
+}
+
+static nir_def *
+air_ssbo_load_as(struct air_tr *t, struct air_val *ptr, unsigned components, unsigned bits, uint32_t align)
+{
    const unsigned eb = air_ssbo_elem_bits(t, ptr->desc - 1u);
    /* a 64-bit value: one value from an array of 64-bit elements, or of elements of mixed widths (round 11: a struct
     * the translator types member by member, NVMTL_AIR_NIR_ELEM_MIXED, its 64-bit members read as such); two words
@@ -1484,8 +1558,13 @@ static void
 air_ssbo_store(struct air_tr *t, struct air_val *ptr, nir_def *value, uint32_t align)
 {
    air_ssbo_doubt(t, ptr->desc - 1u, "a store to");
+   air_ssbo_chosen(t, ptr, "a store to", true);
    const unsigned n = ptr->desc - 1u, eb = air_ssbo_elem_bits(t, n), bits = value->bit_size;
-   const bool mixed = eb == NVMTL_AIR_NIR_ELEM_MIXED, guarded = (t->desc_guarded >> n & 1) && !mixed;
+   const bool own = t->own_form >> n & 1;   /* round 30: the frontend's own form, wide offsets guarded where followed */
+   const bool mixed = eb == NVMTL_AIR_NIR_ELEM_MIXED,
+              guarded = ((t->desc_guarded >> n & 1) && !mixed) || (own && ptr->wide && ptr->off64);
+   if (own && bits > 32)
+      t->own_kept8 |= (ptr->dmask ? ptr->dmask : 1u << n) & t->own_form;
    if (!eb || (!mixed && bits != eb && !(bits == 64 && eb == 32)))
       unsupported(t, "a store to buffer %u, which the SPIR-V road keeps a bounds-checked storage-buffer descriptor and "
                   "stores to %s", n, !eb ? "as elements it does not type (pointers, or of unknown widths)" :
@@ -4365,6 +4444,87 @@ air_k16_privatize_switch(struct air_tr *t, struct k16_graph *g)
    return made;
 }
 
+/* Round 30: normalize_switch_bypass_merges (blocks.rs:1822-2060), on the source graph before the switches are lowered
+ * (lower_switches runs it first), as far as it decides whether it rewrites anything. For each source switch s in layout
+ * order: the first block after it every live target reaches on every path (the merge) and the first before it every
+ * target reaches (the intermediate), the intermediate a `br` to the merge alone; the bypass predecessors, every block the
+ * cases reach other than the intermediate with an edge to the merge; the rewrite (rewrite_switch_bypass_merge) happens
+ * only when there is one, every phi of the merge takes from the intermediate one of the intermediate's phis (an
+ * instruction of it), at least one incoming of them is from a bypass predecessor, and every bypass predecessor is a `br`
+ * (conditional or not). Until round 29 the port refused every function where such an intermediate and merge exist;
+ * where the translator rewrites nothing the graph is the same, and that is the only case taken here: a rewrite (each
+ * bypass predecessor's edge to the merge through a block of its own put in after it in layout, which the port's layout
+ * numbering would have to make room for) is refused, as before. bb: the source blocks by node. 1 when a switch would be
+ * rewritten (t->k16_why), 0 when none is. */
+static int
+air_k16_bypass_rewrites(struct air_tr *t, const struct k16_graph *g, LLVMBasicBlockRef *bb)
+{
+   const unsigned n = g->src;
+   for (unsigned s = 0; s < n; s++) {
+      if (!g->sw[s])
+         continue;
+      int inter;
+      const int m = air_k16_switch_merge(g, s, &inter);
+      if (inter < 0 || m < 0 || g->nsucc[inter] != 1 || g->sw[inter] || g->succ[inter][0] != m)
+         continue;
+      unsigned all[K16_MAX_SUCC];
+      const unsigned na = air_k16_switch_targets(g, s, all);
+      k16_set cases = { 0 };
+      for (unsigned k = 0; k < na; k++) {
+         if (g->dead[all[k]])
+            continue;
+         k16_set r;
+         air_k16_reach(g, all[k], r);
+         for (unsigned w = 0; w < K16_W; w++)
+            cases[w] |= r[w];
+      }
+      unsigned preds[K16_MAX_BLOCKS], np = 0;
+      for (unsigned b = 0; b < n; b++) {
+         if (b == (unsigned)inter || !K16_HAS(cases, b))
+            continue;
+         for (unsigned k = 0; k < g->nsucc[b]; k++)
+            if (g->succ[b][k] == m) {
+               preds[np++] = b;
+               break;
+            }
+      }
+      if (!np)
+         continue;   /* bypass_preds empty: no rewrite */
+      /* the merge's phis: each takes from the intermediate one of its phis, and one takes from a bypass predecessor */
+      if (!g->phi[inter] || !g->phi[m])
+         continue;
+      bool ok = true, added = false;
+      for (LLVMValueRef phi = L.LLVMGetFirstInstruction(bb[m]); ok && phi && L.LLVMGetInstructionOpcode(phi) == OP_PHI;
+           phi = L.LLVMGetNextInstruction(phi)) {
+         bool from_inter = false;
+         for (unsigned k = 0; ok && k < L.LLVMCountIncoming(phi); k++) {
+            LLVMBasicBlockRef from = L.LLVMGetIncomingBlock(phi, k);
+            LLVMValueRef v = L.LLVMGetIncomingValue(phi, k);
+            if (from == bb[inter]) {
+               ok = L.LLVMIsAInstruction(v) && L.LLVMGetInstructionOpcode(v) == OP_PHI &&
+                    L.LLVMGetInstructionParent(v) == bb[inter];
+               from_inter = true;
+            }
+            for (unsigned q = 0; q < np; q++)
+               added |= from == bb[preds[q]];
+         }
+         ok &= from_inter;
+      }
+      if (!ok || !added)
+         continue;   /* typed_additions not made, or empty: no rewrite */
+      for (unsigned q = 0; q < np; q++)
+         ok &= !g->sw[preds[q]];
+      if (!ok)
+         continue;   /* a bypass predecessor that is no br: no rewrite */
+      if (getenv("NVMTL_AIR_NIR_DEBUG"))
+         fprintf(stderr, "air-nir: k30 switch bypass merge rewritten by the translator: switch %s, intermediate %s, merge %s, "
+                 "%u bypass block(s) (not ported)\n", g->name[s], g->name[inter], g->name[m], np);
+      t->k16_why = "a switch bypass merge the translator rewrites (normalize_switch_bypass_merges)";
+      return 1;
+   }
+   return 0;
+}
+
 /* The graph of fn's CFG as the planner reads it (above). Part 5, read in the translator:
  * - emit_function lowers the switches with lower_unstructured_switches when any switch's default is its inferred merge
  *   (switch_default_is_inferred_merge; construct_tree_enabled on the first emission), and keeps every switch otherwise.
@@ -4561,14 +4721,9 @@ air_k16_graph(struct air_tr *t, LLVMValueRef fn, struct k16_graph *g)
       smerge[s] = air_k16_switch_merge(g, s, &inter);
       lower |= smerge[s] >= 0 && smerge[s] == g->sw_default[s];
    }
-   for (unsigned s = 0; lower && s < n; s++) {
-      if (!g->sw[s])
-         continue;
-      int inter;
-      const int m = air_k16_switch_merge(g, s, &inter);
-      if (inter >= 0 && m >= 0 && g->nsucc[inter] == 1 && g->succ[inter][0] == m)
-         K16_NO("a switch bypass merge (normalize_switch_bypass_merges)");
-   }
+   /* round 30: normalize_switch_bypass_merges where it rewrites nothing (air_k16_bypass_rewrites); a rewrite is not ported */
+   if (lower && air_k16_bypass_rewrites(t, g, bb))
+      return 0;
    /* which switches need a ladder, on the source successors (lower_switches reads them before it lowers any) */
    bool ladder[K16_MAX_BLOCKS] = { false };
    for (unsigned s = 0; lower && s < n; s++)
@@ -6642,7 +6797,8 @@ struct k23_member {
 };
 
 /* a type of the class's blocks: scalars and vectors of half, float or integers of 8 to 64 bits, arrays of one or more
- * elements, structures (not packed, one member or more) of them; no pointer, no zero-length array */
+ * elements, structures (one member or more; round 30: packed ones too, whose members the block types at their packed
+ * offsets) of them; no pointer, no zero-length array */
 static bool
 air_k23_type_ok(LLVMTypeRef ty, unsigned depth)
 {
@@ -6664,7 +6820,7 @@ air_k23_type_ok(LLVMTypeRef ty, unsigned depth)
       return L.LLVMGetArrayLength2(ty) >= 1 && air_k23_type_ok(L.LLVMGetElementType(ty), depth + 1);
    case TY_STRUCT: {
       const unsigned n = L.LLVMCountStructElementTypes(ty);
-      if (!n || L.LLVMIsPackedStruct(ty))
+      if (!n)
          return false;
       for (unsigned i = 0; i < n; i++)
          if (!air_k23_type_ok(L.LLVMStructGetTypeAtIndex(ty, i), depth + 1))
@@ -8224,7 +8380,12 @@ air_descriptor_candidates(struct air_tr *t, const struct air_arg *args, unsigned
    struct hash_table *roots = _mesa_pointer_hash_table_create(t->mem);
    struct set *insts = _mesa_pointer_set_create(t->mem);
    for (unsigned i = 0; i < n; i++)
-      if (args[i].kind && !strcmp(args[i].kind, "air.buffer") && args[i].param && args[i].location < NVMTL_AIR_NIR_MAX_BUFFERS)
+      if (args[i].kind && (!strcmp(args[i].kind, "air.buffer") ||
+                           /* round 30 (NVMTL_AIR_NIR2_OWN_DOUBTS): an array of argument buffers indexed with data, which
+                            * the translator's module keeps as it keeps any buffer so indexed (kept_roots: its pointers
+                            * reach only access chains and loads) */
+                           (t->own_doubts && (t->req->flags & NVMTL_AIR_NIR_ARGBUF) && !strcmp(args[i].kind, "air.indirect_buffer"))) &&
+          args[i].param && args[i].location < NVMTL_AIR_NIR_MAX_BUFFERS)
          _mesa_hash_table_insert(roots, args[i].param, (void *)(uintptr_t)(args[i].location + 1));
    if (!roots->entries)
       return t->pre_done ? t->pre_wanted : 0;
@@ -9233,7 +9394,10 @@ air_bind_arguments(struct air_tr *t, LLVMValueRef args_node)
       for (unsigned i = 0; i < n; i++)
          argbuf |= args[i].kind && !strcmp(args[i].kind, "air.indirect_buffer") && args[i].location < 32 &&
                    (want >> args[i].location & 1);
-      if (!argbuf) {
+      /* round 30 (NVMTL_AIR_NIR2_OWN_DOUBTS): an argument buffer indexed with data is decided by the same analysis as any
+       * buffer so indexed (the port does not cover argument buffers, so it is kept, in doubt: its handles and pointers
+       * are 64-bit values read in the frontend's own form), not by the translator's module */
+      if (!argbuf || t->own_doubts) {
          t->desc_given = t->desc_forms = t->kept_self = true;
          t->desc_buffers = keep_own;
          /* the element form (32-bit words) is the frontend's own where no ported rule decided the buffer: a store or a
@@ -13876,6 +14040,22 @@ air_select(struct air_tr *t, nir_def *c, struct air_val *x, struct air_val *y)
       return air_texchoice_of(t, c, x, y);
    if (x->kind != y->kind)
       unsupported(t, "a select between pointers of two kinds");
+   if (x->kind == AIR_SSBO && (x->desc != y->desc || x->ddesc || y->ddesc) && t->own_doubts) {
+      /* Round 30: places in two buffers kept as descriptors (a select of two buffers' pointers): the descriptor chosen
+       * with the offset, as the translator's module selects between its two storage buffers (it keeps both: a pointer
+       * so chosen stays a descriptor's, not an address) */
+      nir_def *dx = x->ddesc ? x->ddesc : air_ssbo_desc(t, x->desc - 1u), *dy = y->ddesc ? y->ddesc : air_ssbo_desc(t, y->desc - 1u);
+      struct air_val *r = air_make(t, nir_bcsel(&t->b, c, x->def, y->def), AIR_SSBO, MIN2(x->align, y->align));
+      r->desc = x->desc;
+      r->desc_ro = x->desc_ro && y->desc_ro;
+      r->ddesc = nir_bcsel(&t->b, c, dx, dy);
+      r->dmask = (x->dmask ? x->dmask : 1u << (x->desc - 1u)) | (y->dmask ? y->dmask : 1u << (y->desc - 1u));
+      if (x->off64 && y->off64 && x->wide == y->wide) {
+         r->off64 = nir_bcsel(&t->b, c, x->off64, y->off64);
+         r->wide = x->wide;
+      }
+      return r;
+   }
    if (x->kind == AIR_SSBO && x->desc == y->desc) {
       /* two places in one descriptor buffer: the offset chosen (the translator's module chooses the element) */
       struct air_val *r = air_make(t, nir_bcsel(&t->b, c, x->def, y->def), AIR_SSBO, MIN2(x->align, y->align));
@@ -13982,7 +14162,7 @@ air_instruction(struct air_tr *t, LLVMValueRef inst)
       if ((x->kind == AIR_SSBO) != (y->kind == AIR_SSBO)) {
          const int pp = L.LLVMGetICmpPredicate(inst);
          struct air_val *p = x->kind == AIR_SSBO ? x : y;
-         if ((pp == ICMP_EQ || pp == ICMP_NE) && L.LLVMIsAConstantPointerNull(L.LLVMGetOperand(inst, x->kind == AIR_SSBO ? 1 : 0))) {
+         if ((pp == ICMP_EQ || pp == ICMP_NE) && !p->ddesc && L.LLVMIsAConstantPointerNull(L.LLVMGetOperand(inst, x->kind == AIR_SSBO ? 1 : 0))) {
             nir_def *addr = nir_iadd(b, air_table_entry(t, p->desc - 1u), p->off64 ? p->off64 : nir_u2u64(b, p->def));
             air_set(t, inst, pp == ICMP_EQ ? nir_ieq_imm(b, addr, 0) : nir_ine_imm(b, addr, 0), AIR_VALUE, 0);
             return;
@@ -14285,6 +14465,52 @@ air_ssbo_root(struct air_tr *t, LLVMValueRef v, struct set *seen, unsigned depth
    return r;
 }
 
+/* Round 30: every kept buffer a pointer v may point into, as air_ssbo_root follows it (bit n: [[buffer(n)]]): 0 when
+ * nothing translated yet says, ~0u when some value may point elsewhere (null, another kind) */
+static uint32_t
+air_ssbo_roots(struct air_tr *t, LLVMValueRef v, struct set *seen, unsigned depth)
+{
+   if (!v || depth > 64)
+      return ~0u;
+   struct hash_entry *e = _mesa_hash_table_search(t->values, v);
+   if (e) {
+      const struct air_val *x = e->data;
+      return x->kind != AIR_SSBO ? ~0u : x->dmask ? x->dmask : 1u << (x->desc - 1u);
+   }
+   if (_mesa_set_search(seen, v))
+      return 0;
+   _mesa_set_add(seen, v);
+   if (!L.LLVMGetInstructionParent(v))
+      return ~0u;
+   uint32_t r = 0;
+   LLVMValueRef from[64];
+   unsigned n = 0;
+   switch (L.LLVMGetInstructionOpcode(v)) {
+   case OP_GEP: case OP_BITCAST: case OP_ADDRSPACECAST: case OP_FREEZE:
+      from[n++] = L.LLVMGetOperand(v, 0);
+      break;
+   case OP_SELECT:
+      from[n++] = L.LLVMGetOperand(v, 1);
+      from[n++] = L.LLVMGetOperand(v, 2);
+      break;
+   case OP_PHI:
+      if (L.LLVMCountIncoming(v) > ARRAY_SIZE(from))
+         return ~0u;
+      for (unsigned k = 0; k < L.LLVMCountIncoming(v); k++)
+         from[n++] = L.LLVMGetIncomingValue(v, k);
+      break;
+   default:
+      return ~0u;
+   }
+   for (unsigned k = 0; k < n; k++) {
+      const uint32_t q = air_ssbo_roots(t, from[k], seen, depth + 1);
+      if (q == ~0u)
+         return ~0u;
+      r |= q;
+   }
+   return r;
+}
+
 /* round 12: the texture an incoming value of a phi names: a texture argument, or a null texture's placeholder (the call
  * may be in a block not read yet); NULL for anything else */
 static struct air_texture *
@@ -14367,6 +14593,27 @@ air_phi_value(struct air_tr *t, struct air_phi *phi, LLVMTypeRef lty)
       r->desc_ro = (t->desc_ro_mask >> (root - 1)) & 1;
       return r;
    }
+   if (root < 0 && t->own_doubts && ty.is_pointer && !phi->depth && t->desc_mask) {
+      /* Round 30: a pointer into one of several kept buffers whichever way it comes (an if and an else, each indexing its
+       * own buffer with data): its offset and the descriptor chosen, as the translator's module joins its two storage
+       * buffers' pointers (it keeps both) */
+      const uint32_t m = air_ssbo_roots(t, phi->phi, _mesa_pointer_set_create(t->mem), 0);
+      if (m && m != ~0u && util_bitcount(m) >= 2) {
+         phi->var = nir_local_variable_create(t->impl, glsl_uint_type(), "phi");
+         const unsigned dn = nir_address_format_num_components(t->ssbo_format), db = nir_address_format_bit_size(t->ssbo_format);
+         phi->dvar = nir_local_variable_create(t->impl, glsl_vector_type(db == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT, dn), "phid");
+         phi->kind = AIR_SSBO;
+         phi->desc = (uint8_t)(ffs(m));
+         phi->dmask = m;
+         util_dynarray_append(&t->phis, *phi);
+         struct air_val *r = air_make(t, nir_load_var(&t->b, phi->var), AIR_SSBO, 1);
+         r->desc = phi->desc;
+         r->desc_ro = (t->desc_ro_mask & m) == m;
+         r->ddesc = nir_load_var(&t->b, phi->dvar);
+         r->dmask = m;
+         return r;
+      }
+   }
    phi->var = nir_local_variable_create(t->impl, air_glsl_type(&ty), "phi");
    phi->kind = ty.is_pointer ? air_kind_of_space(ty.address_space) : AIR_VALUE;
    util_dynarray_append(&t->phis, *phi);
@@ -14431,6 +14678,15 @@ air_emit_function(struct air_tr *t)
             if (!x || j == phi->choice->n)
                unsupported(t, "a phi of texture handles whose arms changed");
             nir_store_var(&t->b, phi->var, nir_imm_int(&t->b, (int)j), 1);
+            continue;
+         }
+         if (phi->kind == AIR_SSBO && phi->dvar) {
+            /* round 30: the offset and the descriptor of the buffer this way comes from */
+            if (v->kind != AIR_SSBO || ((v->dmask ? v->dmask : 1u << (v->desc - 1u)) & ~phi->dmask))
+               unsupported(t, "a phi joining pointers into kept buffers %#x with another pointer", phi->dmask);
+            nir_store_var(&t->b, phi->var, v->def, 1);
+            nir_store_var(&t->b, phi->dvar, v->ddesc ? v->ddesc : air_ssbo_desc(t, v->desc - 1u),
+                          BITFIELD_MASK(nir_address_format_num_components(t->ssbo_format)));
             continue;
          }
          if (phi->kind == AIR_SSBO) {
@@ -21760,6 +22016,12 @@ air_translate(struct air_tr *t, struct vk_device *dev, const struct vk_pipeline_
       }
    }
 
+   /* round 30: the doubts the descriptor retry asked the translator's module about, decided here (air_ssbo_doubt) */
+   t->own_doubts = (t->req->flags & NVMTL_AIR_NIR_KEPT_SELF) && !(t->req->flags & NVMTL_AIR_NIR_DESCRIPTORS) &&
+                   !(t->req->flags & NVMTL_AIR_NIR_NO_ORACLE) &&
+                   t->req->size >= offsetof(struct nvmtl_air_nir_request, flags2) + sizeof t->req->flags2 &&
+                   (t->req->flags2 & NVMTL_AIR_NIR2_OWN_DOUBTS);
+
    if ((t->req->flags & NVMTL_AIR_NIR_A8_TARGETS) &&
        t->req->size >= offsetof(struct nvmtl_air_nir_request, a8_targets) + sizeof t->req->a8_targets)
       t->a8_targets = t->req->a8_targets;   /* round 13 */
@@ -23166,7 +23428,12 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
       res->fragment_flags = t->fragment_flags;
    }
    if (res->size >= offsetof(struct nvmtl_air_nir_result, resource_flags) + sizeof res->resource_flags && !t->out)
-      res->resource_flags = t->tg_unsized ? NVMTL_AIR_NIR_RES_TG_UNSIZED : 0;   /* round 24, version 14 */
+      res->resource_flags = (t->tg_unsized ? NVMTL_AIR_NIR_RES_TG_UNSIZED : 0) |   /* round 24, version 14 */
+                            (t->own_addresses ? NVMTL_AIR_NIR_RES_ADDRESSES : 0);  /* round 30, version 16 */
+   if (res->size >= offsetof(struct nvmtl_air_nir_result, descriptor_own) + sizeof res->descriptor_own)
+      res->descriptor_own = t->out ? t->own_form & t->desc_mask : 0;               /* round 30, version 16 */
+   if (res->size >= offsetof(struct nvmtl_air_nir_result, descriptor_kept8) + sizeof res->descriptor_kept8)
+      res->descriptor_kept8 = t->out ? t->own_kept8 & t->own_form & t->desc_mask : 0;
    if (res->size >= offsetof(struct nvmtl_air_nir_result, resource_flags) + sizeof res->resource_flags && t->out) {
       res->color_inputs = t->color_inputs;
       res->resource_flags = (t->heap_textures ? NVMTL_AIR_NIR_RES_HEAP : 0) |
@@ -23216,10 +23483,12 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
          snprintf(res->reflection_why, sizeof res->reflection_why, "%s", t->rf_why ? t->rf_why : "not reflected");
    }
    if (t->out)
-      snprintf(message, message_len, "%s: %u instructions, buffers 0x%x, %u B threadgroup, %u B thread%s%s",
+      snprintf(message, message_len, "%s: %u instructions, buffers 0x%x, %u B threadgroup, %u B thread%s%s%s",
                t->out->info.name, t->instructions, t->buffer_mask, t->shared_size, t->scratch_size,
                (t->fragment_flags & NVMTL_AIR_NIR_FS_HELPERS_RETURN) ? ", helper invocations return" : "",
-               t->desc_mask ? ", descriptor buffers" : "");
+               t->desc_mask ? ", descriptor buffers" : "",
+               (t->own_form & t->desc_mask) ? " (some in the frontend's own element form: each access as itself, by "
+                                              "Metal's buffer contract)" : "");
    ralloc_free(t);
    return res->status;
 }

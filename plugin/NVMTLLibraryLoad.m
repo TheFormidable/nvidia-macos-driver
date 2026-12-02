@@ -136,60 +136,149 @@ static nvmtl_promote_uniform_fn xlate_promote_uniform;
 typedef int (*nvmtl_tile_rewrite_fn)(const char *, uint32_t, uint32_t, uint32_t, uint8_t **, size_t *, char *, size_t);
 static nvmtl_tile_rewrite_fn xlate_tile_rewrite;
 
-static int nvmtl_xlate_ready(void) {
+// The mode suffixes a cache tag carries after its build: each changes what a module translates to, so an entry made in
+// one mode is never served in another: unrolled AIR, canonical pointers, argument-buffer samplers and the two translator
+// switches an application profile sets; typed dummy slots (a null resource id redirected), a device's minimum-LOD clamp
+// (the translator's capability bit 4), the heap's read sampler (bit 5, round 14), the table's level views (bit 6, round
+// 20); the translator's way back from the whole-object views of pull request 524 of the original project
+// (NVMTL_WHOLE_VIEWS=0) and from its device-address construction (NVMTL_XLATE_ADDR_RETRY=0). Round 30: shared by the
+// translator's tag (SPIR-V entries), the road's (its NIR and reflection) and the library index's, so the road's and the
+// index's are made without the translator's library. 0 when the tag cannot name every mode (no entry may be read or
+// written then): tag is "untagged".
+static int nvmtl_cache_tag_modes(char *tag, size_t cap, const char *build)
+{
+    extern int nvmtl_typed_dummies_wanted(void); extern int nvmtl_vk_min_lod(void);
+    extern int nvmtl_vk_read_sampler_wanted(void); extern int nvmtl_level_views_wanted(void);
+    const char *as = getenv("NVMTL_ARGBUF_SAMPLERS");
+    if (!nvmtl_spvcache_mode_tag(tag, cap, build, !getenv("NVMTL_NO_AIR_UNROLL"), getenv("NVMTL_CANONICAL_POINTERS") != NULL,
+                                 as && !strcmp(as, "1"), getenv("NVMTL_NO_PTR_PHI_LOAD") != NULL,
+                                 getenv("NVMTL_NO_PIXEL_HW_FILTER") != NULL) ||
+        (nvmtl_typed_dummies_wanted() && strlcat(tag, "-td1", cap) >= cap) ||
+        (nvmtl_vk_min_lod() && strlcat(tag, "-ml1", cap) >= cap) ||
+        (nvmtl_vk_read_sampler_wanted() && strlcat(tag, "-cr1", cap) >= cap) ||
+        (nvmtl_level_views_wanted() && strlcat(tag, "-lv1", cap) >= cap) ||
+        !nvmtl_spvcache_escape_tag(tag, cap, getenv("NVMTL_WHOLE_VIEWS")) ||
+        !nvmtl_spvcache_addr_retry_tag(tag, cap, getenv("NVMTL_XLATE_ADDR_RETRY"))) {
+        strlcpy(tag, "untagged", cap);
+        return 0;
+    }
+    return 1;
+}
+
+// ---- round 30: the road's own cache tags, made without the translator's library ------------------------------------
+// The AIR-to-NIR road's entries (the frontend's NIR, nir1; its reflection, nrf1) are named by the road's build: this
+// plugin's, NVK's (its image UUID), LLVM's (the air-runtime the frontend reads AIR with: size, time, inode) and the
+// frontend's ABI version, with the modes above (nvmtl_road_tag_set, when the road is decided on). The library index's
+// records by the plugin's build and the AIR decoders' (the air-runtime's LLVM, nvmtl-air-dis): the text the index reads
+// is theirs, not the translator's. Until round 29 both took the translator's build (the hash of its library), so every
+// process opened the translator's library for them.
+static char gRoadTag[NVMTL_SPVCACHE_TAG_MAX] = "untagged";      // road-<sha256> and the modes
+static char gRoadBuildTag[NVMTL_SPVCACHE_TAG_MAX] = "untagged"; // road-<sha256> alone (the stale sweep)
+static char gIdxTag[NVMTL_SPVCACHE_TAG_MAX] = "untagged";       // idx-<sha256> and the modes
+static int nvmtl_air_nir_image_uuid(const void *addr, char out[33]);   // NVMTLAirNir.m
+static void nvmtl_build_tag(char *out, size_t cap, const char *prefix, const char *who)
+{
+    unsigned char h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(who, (CC_LONG)strlen(who), h);
+    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+    snprintf(out, cap, "%s-%s", prefix, hex);
+}
+static void nvmtl_file_ident(const char *path, char *out, size_t cap)
+{
+    struct stat st;
+    if (path && stat(path, &st) == 0) snprintf(out, cap, "%llu.%ld.%llu", (unsigned long long)st.st_size, (long)st.st_mtimespec.tv_sec,
+                                               (unsigned long long)st.st_ino);
+    else snprintf(out, cap, "none");
+}
+// ids: NVK's and LLVM's identity as the road keys its entries (NVMTLAirNir.m g_air_nir_ids); abi: NVK's frontend version
+static void nvmtl_road_tag_set(const char *ids, int abi)
+{
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        Dl_info info; NSString *bundled = nil;
-        if (dladdr((const void *)&nvmtl_xlate_ready, &info) && info.dli_fname)
+        char plug[33] = "unknown", who[600];
+        nvmtl_air_nir_image_uuid((const void *)&nvmtl_road_tag_set, plug);
+        snprintf(who, sizeof who, "road plugin %s %s abi %d", plug, ids ?: "", abi);
+        nvmtl_build_tag(gRoadBuildTag, sizeof gRoadBuildTag, "road", who);
+        if (!nvmtl_cache_tag_modes(gRoadTag, sizeof gRoadTag, gRoadBuildTag))
+            nvlog("air-nir: the road's cache tag does not fit - its entries are not cached in this process");
+        else nvlog("air-nir: the road's cache tag %s (its own build: no translator in it)", gRoadTag);
+    });
+}
+static const char *nvmtl_idx_tag(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        char plug[33] = "unknown", llvm[64], dis[64], who[400];
+        nvmtl_air_nir_image_uuid((const void *)&nvmtl_idx_tag, plug);
+        Dl_info info;
+        NSString *dir = dladdr((const void *)&nvmtl_idx_tag, &info) && info.dli_fname ? [@(info.dli_fname) stringByDeletingLastPathComponent] : nil;
+        nvmtl_file_ident([dir stringByAppendingPathComponent:@"air-runtime/libLLVM.dylib"].fileSystemRepresentation, llvm, sizeof llvm);
+        nvmtl_file_ident([dir stringByAppendingPathComponent:@"nvmtl-air-dis"].fileSystemRepresentation, dis, sizeof dis);
+        snprintf(who, sizeof who, "idx plugin %s llvm %s dis %s", plug, llvm, dis);
+        char build[NVMTL_SPVCACHE_TAG_MAX];
+        nvmtl_build_tag(build, sizeof build, "idx", who);
+        if (!nvmtl_cache_tag_modes(gIdxTag, sizeof gIdxTag, build))
+            nvlog("library index: its record tag does not fit - no record is read or written in this process");
+    });
+    return gIdxTag;
+}
+
+// the measure's context (nvmtl_ntx_context, below): the function a caller asks a translation of
+typedef struct { char stage[24]; char name[360]; char why[640]; } nvmtl_ntx_ctx_t;
+static _Thread_local nvmtl_ntx_ctx_t g_ntx_ctx;
+// Round 30: under NVMTL_AIR_NIR_NO_TRANSLATOR=1 the translator's library is not opened at all: each caller that asks for
+// it is said once (the measure's process-wide entry "load"), by its place in this plugin
+static void nvmtl_xlate_load_said(const void *caller, int blocked)
+{
+    Dl_info ci; char where[160] = "?";
+    if (caller && dladdr(caller, &ci) && ci.dli_fbase)
+        snprintf(where, sizeof where, "%s+%#lx%s%s", ci.dli_fname ? strrchr(ci.dli_fname, '/') ? strrchr(ci.dli_fname, '/') + 1 : ci.dli_fname : "?",
+                 (unsigned long)((const char *)caller - (const char *)ci.dli_fbase), ci.dli_sname ? " near " : "", ci.dli_sname ?: "");
+    if (blocked) {
+        /* a function's (the context a caller gave names it: its translation was asked for) or the process's */
+        const int fn = g_ntx_ctx.name[0] != 0;
+        char line[1400], why[1000];
+        snprintf(why, sizeof why, "%s%sthe translator's library asked for by %s: not opened (NVMTL_AIR_NIR_NO_TRANSLATOR=1)",
+                 fn ? g_ntx_ctx.why : "", fn && g_ntx_ctx.why[0] ? ": " : "", where);
+        nvmtl_ntx_line(line, sizeof line, NVMTL_NTX_LOAD, fn ? g_ntx_ctx.stage : "-", fn ? g_ntx_ctx.name : "-", why);
+        static struct nvmtl_ntx_seen seen; static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+        os_unfair_lock_lock(&lock);
+        const int first = nvmtl_ntx_first(&seen, NVMTL_NTX_LOAD, fn ? g_ntx_ctx.stage : "-", fn ? g_ntx_ctx.name : where);
+        os_unfair_lock_unlock(&lock);
+        if (first) nvlog_every("%s", line);
+    } else nvlog("translate: the translator's library is opened now, first asked for by %s (only the SPIR-V road and the "
+                 "translator's own tools need it)", where);
+}
+
+static int nvmtl_xlate_ready(void) {
+    // Round 30: opened lazily, the first time the SPIR-V road (or the translator's reflection, link or lowering) is really
+    // asked for, never for a cache tag or the library index; under NVMTL_AIR_NIR_NO_TRANSLATOR=1 never
+    if (nvmtl_ntx_on()) { nvmtl_xlate_load_said(__builtin_return_address(0), 1); return 0; }
+    static dispatch_once_t once;
+    const void *caller = __builtin_return_address(0);
+    dispatch_once(&once, ^{
+        nvmtl_xlate_load_said(caller, 0);
+        Dl_info info; NSString *bundled = nil; BOOL installed = NO;
+        if (dladdr((const void *)&nvmtl_xlate_ready, &info) && info.dli_fname) {
             bundled = [[@(info.dli_fname) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"libnvmtl_translate.dylib"];
-        const char *xpath = bundled && access(bundled.fileSystemRepresentation,R_OK)==0 ? bundled.fileSystemRepresentation : NVMTL_XLATE_LIB;
-        void *h = dlopen(xpath, RTLD_NOW | RTLD_LOCAL);
-        if (h) nvmtl_translator_cache_tag(xpath, gXlateTag, sizeof gXlateTag);
+            installed = !strncmp(info.dli_fname, "/Library/GPUBundles/", 20);
+        }
+        // round 30: the translator beside the plugin; the shared folder's only for the installed bundle (a bundle copied
+        // elsewhere, without its own, does not take another build's)
+        const char *xpath = bundled && access(bundled.fileSystemRepresentation,R_OK)==0 ? bundled.fileSystemRepresentation :
+                            installed ? NVMTL_XLATE_LIB : NULL;
+        void *h = xpath ? dlopen(xpath, RTLD_NOW | RTLD_LOCAL) : NULL;
+        if (!h) {
+            nvlog_notice("the SPIR-V road is unavailable in %s: this plugin's bundle has no translator library (%s%s%s): a "
+                         "function the AIR-to-NIR road does not make, and every function with the road off (nvairnir=0, "
+                         "NVMTL_AIR_NIR=0), is refused", getprogname() ?: "?", bundled.lastPathComponent.UTF8String ?: "libnvmtl_translate.dylib",
+                         xpath ? ": " : " not beside it", xpath ? dlerror() ?: "?" : "");
+            return;
+        }
+        nvmtl_translator_cache_tag(xpath, gXlateTag, sizeof gXlateTag);
         strlcpy(gXlateBuildTag, gXlateTag, sizeof gXlateBuildTag);
-        // Each mode below changes the SPIR-V a module translates to, so a cache entry written in one mode must never be
-        // served in another: unrolled AIR, canonical pointers, argument-buffer samplers, and the two translator switches
-        // an application profile sets.
-        { const char *as = getenv("NVMTL_ARGBUF_SAMPLERS");
-          if (h && !nvmtl_spvcache_mode_tag(gXlateTag, sizeof gXlateTag, gXlateBuildTag, !getenv("NVMTL_NO_AIR_UNROLL"),
-                                       getenv("NVMTL_CANONICAL_POINTERS") != NULL, as && !strcmp(as, "1"),
-                                       getenv("NVMTL_NO_PTR_PHI_LOAD") != NULL, getenv("NVMTL_NO_PIXEL_HW_FILTER") != NULL)) {
-              // A tag that cannot name every mode cannot keep the modes apart: no cache entry is read or written.
-              strlcpy(gXlateTag, "untagged", sizeof gXlateTag);
-              nvlog("translate: cache tag does not fit - the shader cache is OFF in this process");
-          } }
-        // Typed dummy slots change every module that indexes the heap (a null resource id is redirected), so their
-        // SPIR-V never shares a cache entry with the other mode.
-        { extern int nvmtl_typed_dummies_wanted(void);
-          if (h && strcmp(gXlateTag, "untagged") && nvmtl_typed_dummies_wanted()) strlcat(gXlateTag, "-td1", sizeof gXlateTag); }
-        // So does a device that applies a minimum-LOD clamp (the translator's capability bit 4, set below)
-        { extern int nvmtl_vk_min_lod(void);
-          if (h && strcmp(gXlateTag, "untagged") && nvmtl_vk_min_lod()) strlcat(gXlateTag, "-ml1", sizeof gXlateTag); }
-        // So does a heap whose last sampler slot holds the read sampler (the translator's capability bit 5, round 14)
-        { extern int nvmtl_vk_read_sampler_wanted(void);
-          if (h && strcmp(gXlateTag, "untagged") && nvmtl_vk_read_sampler_wanted()) strlcat(gXlateTag, "-cr1", sizeof gXlateTag); }
-        // So do the level views the per-draw table carries (the translator's capability bit 6, round 20)
-        { extern int nvmtl_level_views_wanted(void);
-          if (h && strcmp(gXlateTag, "untagged") && nvmtl_level_views_wanted()) strlcat(gXlateTag, "-lv1", sizeof gXlateTag); }
-        // So does the translator's way back from the whole-object views of pull request 524 of the original project,
-        // NVMTL_WHOLE_VIEWS=0: without its mark, a module cached with the views on would still be served after they
-        // were turned off in the settings file.
-        if (h && strcmp(gXlateTag, "untagged") && !nvmtl_spvcache_escape_tag(gXlateTag, sizeof gXlateTag, getenv("NVMTL_WHOLE_VIEWS"))) {
-            strlcpy(gXlateTag, "untagged", sizeof gXlateTag);
+        if (!nvmtl_cache_tag_modes(gXlateTag, sizeof gXlateTag, gXlateBuildTag))
             nvlog("translate: cache tag does not fit - the shader cache is OFF in this process");
-        }
-        // And the translator's way back from its device-address construction, NVMTL_XLATE_ADDR_RETRY=0: a module that
-        // only that construction translates must not be served from the cache once the retry is turned off.
-        if (h && strcmp(gXlateTag, "untagged") && !nvmtl_spvcache_addr_retry_tag(gXlateTag, sizeof gXlateTag, getenv("NVMTL_XLATE_ADDR_RETRY"))) {
-            strlcpy(gXlateTag, "untagged", sizeof gXlateTag);
-            nvlog("translate: cache tag does not fit - the shader cache is OFF in this process");
-        }
-        if (!h) { nvlog("translate: dlopen(%s): %s", NVMTL_XLATE_LIB, dlerror()); return; }
-        if (nvmtl_ntx_on()) {   // round 29: the one use the measure does not block, said once
-            char line[512];
-            nvmtl_ntx_line(line, sizeof line, NVMTL_NTX_LOAD, "-", "-", "the translator's library opened: its build names the "
-                           "cache tag (SPIR-V, NIR and library-index entries) and the library index requires it; not blocked");
-            nvlog_every("%s", line);   /* never dropped by the repeat limiter: the measure counts every line */
-        }
         xlate = (nvmtl_translate_fn)dlsym(h, "nvmtl_translate");
         { char tid[1200];
           nvlog("translate: opened %s (cache tag %s)%s", nvmtl_image_ident((const void *)xlate, tid, sizeof tid), gXlateTag,
@@ -514,9 +603,15 @@ static BOOL nvmtl_dir_writable(NSString *d) {
 // with nothing on screen. The size cap had never noticed, because the total stayed below it.
 // The sweep must not run before the translator has been opened. Until then the build tag is "untagged", nothing would
 // match it, and a cache the running driver can use would be deleted.
-static void nvmtl_spvcache_drop_stale(const char *dirc) {
-    if (!dirc || !strcmp(gXlateBuildTag, "untagged")) {
-        nvlog("spvcache: stale-tag sweep SKIPPED - the translator has no cache tag yet; nothing was deleted");
+// Round 30: the road's entries (road-<build>) and the translator's (sha256-<build>) are swept apart, each once its own
+// build is known in the process (road: an entry of another road build is dropped; translator: one of another translator
+// build): a process on the road that never opens the translator leaves the SPIR-V entries alone, which it cannot judge.
+static void nvmtl_spvcache_drop_stale_kind(const char *dirc, int road);
+static void nvmtl_spvcache_drop_stale(const char *dirc) { nvmtl_spvcache_drop_stale_kind(dirc, 0); }
+static void nvmtl_spvcache_drop_stale_kind(const char *dirc, int road) {
+    const char *build = road ? gRoadBuildTag : gXlateBuildTag;
+    if (!dirc || !strcmp(build, "untagged")) {
+        nvlog("spvcache: stale-tag sweep SKIPPED - %s has no cache tag yet; nothing was deleted", road ? "the road" : "the translator");
         return;
     }
     // Every process shares this folder unless it names its own cache, and each process's modes (canonical pointers,
@@ -536,7 +631,8 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
     while ((de = readdir(eh)) != NULL) {
         const size_t n = strlen(de->d_name);
         if (n < 7 || strcmp(de->d_name + n - 7, ".c3.spv") != 0) continue;   /* not one of ours */
-        if (nvmtl_spvcache_same_build(de->d_name, gXlateBuildTag)) { kept++; continue; }
+        if ((strstr(de->d_name, ".road-") != NULL) != (road != 0)) continue;   /* round 30: the other kind's */
+        if (nvmtl_spvcache_same_build(de->d_name, build)) { kept++; continue; }
         char full[1200];
         if (snprintf(full, sizeof full, "%s/%s", dirc, de->d_name) >= (int)sizeof full) continue;
         struct stat st;
@@ -546,7 +642,7 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
     closedir(eh);
     if (gone || failed)
         nvlog("spvcache: dropped %lu entries / %llu MiB left by earlier drivers (%lu of build %s kept, %lu could not be removed)",
-              gone, freed >> 20, kept, gXlateBuildTag, failed);
+              gone, freed >> 20, kept, build, failed);
 }
 static NSString *nvmtl_spvcache_dir(void) {
     static NSString *dir; static dispatch_once_t once;
@@ -565,27 +661,32 @@ static NSString *nvmtl_spvcache_dir(void) {
     });
     return dir;
 }
-static NSString *nvmtl_spvcache_path_digest(const unsigned char h[CC_SHA256_DIGEST_LENGTH], NSString *stage) {
+static NSString *nvmtl_spvcache_path_digest_k(const unsigned char h[CC_SHA256_DIGEST_LENGTH], NSString *stage, int road) {
+    const char *tag = road ? gRoadTag : gXlateTag;
     // No tag, no file: an entry named without its modes could be served to a process in another mode.
-    if (!strcmp(gXlateTag, "untagged")) return nil;
+    if (!strcmp(tag, "untagged")) return nil;
     NSString *d = nvmtl_spvcache_dir();
     if (!d) return nil;
     // Sweep the folder clear of other builds' entries once, here rather than where the folder is chosen: a process
     // that picks its folder before the translator is open does not know the build yet and would skip the sweep for
     // good. The window server does exactly that, so its cache kept seven builds' entries. By the time a path is
-    // being built the build tag is real, because the name below is made from it.
-    static dispatch_once_t sweepOnce;
-    if (!getenv("NVMTL_SPVCACHE_KEEP_STALE")) dispatch_once(&sweepOnce, ^{
+    // being built the build tag is real, because the name below is made from it. Round 30: once per kind (the road's
+    // entries, the translator's), each when its own build names a path.
+    static dispatch_once_t sweepOnce[2];
+    if (!getenv("NVMTL_SPVCACHE_KEEP_STALE")) dispatch_once(&sweepOnce[road ? 1 : 0], ^{
         NSString *chosen = d;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             char dirc[1024];
-            if ([chosen getFileSystemRepresentation:dirc maxLength:sizeof dirc]) nvmtl_spvcache_drop_stale(dirc);
+            if ([chosen getFileSystemRepresentation:dirc maxLength:sizeof dirc]) nvmtl_spvcache_drop_stale_kind(dirc, road);
         });
     });
     char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
     nvmtl_spvcache_trim_async(d);
-    return [d stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.%@.%s.c3.spv", hex, stage, gXlateTag]];
+    return [d stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.%@.%s.c3.spv", hex, stage, tag]];
+}
+static NSString *nvmtl_spvcache_path_digest(const unsigned char h[CC_SHA256_DIGEST_LENGTH], NSString *stage) {
+    return nvmtl_spvcache_path_digest_k(h, stage, 0);
 }
 static NSString *nvmtl_spvcache_path(NSData *air, NSString *stage) {
     unsigned char h[CC_SHA256_DIGEST_LENGTH];
@@ -650,14 +751,28 @@ static NSString *nvmtl_spvcache_path_air(NVMTLAirDigest *ad, NSData *tail, NSStr
 }
 // The memo's name for an entry when this process has no cache folder (a sandbox that allows none): the same digest
 // without a directory, so a process that cannot store files still keeps what it translated.
-static NSString *nvmtl_spvcache_memo_key_air(NVMTLAirDigest *ad, NSData *tail, NSString *stage) {
+static NSString *nvmtl_spvcache_memo_key_air_k(NVMTLAirDigest *ad, NSData *tail, NSString *stage, int road) {
     CC_SHA256_CTX c = ad->_ctx;
     unsigned char h[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Update(&c, tail.bytes, (CC_LONG)tail.length);
     CC_SHA256_Final(h, &c);
     char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
-    return [NSString stringWithFormat:@"memo:%s.%@.%s", hex, stage, gXlateTag];
+    return [NSString stringWithFormat:@"memo:%s.%@.%s", hex, stage, road ? gRoadTag : gXlateTag];
+}
+static NSString *nvmtl_spvcache_memo_key_air(NVMTLAirDigest *ad, NSData *tail, NSString *stage) {
+    return nvmtl_spvcache_memo_key_air_k(ad, tail, stage, 0);
+}
+// Round 30: the road's entries (the frontend's NIR, nir1; its reflection, nrf1) by the road's own tag (nvmtl_road_tag_set)
+static NSString *nvmtl_roadcache_path_air(NVMTLAirDigest *ad, NSData *tail, NSString *stage) {
+    CC_SHA256_CTX c = ad->_ctx;
+    unsigned char h[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Update(&c, tail.bytes, (CC_LONG)tail.length);
+    CC_SHA256_Final(h, &c);
+    return nvmtl_spvcache_path_digest_k(h, stage, 1);
+}
+static NSString *nvmtl_roadcache_memo_key_air(NVMTLAirDigest *ad, NSData *tail, NSString *stage) {
+    return nvmtl_spvcache_memo_key_air_k(ad, tail, stage, 1);
 }
 /* Cache-file contents kept in memory, by file name. The name is the content digest plus the translator tag, so an entry is the
  * answer for that exact input and translator; it is dropped by NSCache under memory pressure. */
@@ -1025,8 +1140,6 @@ static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
 // gate below is a constant 0). The context a caller gives (nvmtl_ntx_context) names the function and says why its
 // translation is asked when the entry itself knows neither; a context names one function, so a gate for another function
 // does not take its reason. The once-per-function set is process-wide.
-typedef struct { char stage[24]; char name[360]; char why[640]; } nvmtl_ntx_ctx_t;
-static _Thread_local nvmtl_ntx_ctx_t g_ntx_ctx;
 _Static_assert(sizeof(nvmtl_ntx_ctx_t) <= 1024, "nvmtl_ntx_context's saved buffer holds the context");
 static int nvmtl_ntx_on(void)
 {
@@ -1037,7 +1150,7 @@ static int nvmtl_ntx_on(void)
     if (on < 0) {
         on = nvmtl_ntx_env_on(getenv("NVMTL_AIR_NIR_NO_TRANSLATOR"));
         if (on) nvlog("air-nir: NVMTL_AIR_NIR_NO_TRANSLATOR=1 (development plugins only): every entry into the translator a function causes is "
-                      "blocked and logged once per function (NO-TRANSLATOR lines); the translator's library is still opened for the cache tag");
+                      "blocked and logged once per function (NO-TRANSLATOR lines); the translator's library is not opened (round 30)");
     }
     return on;
 #endif
@@ -1437,9 +1550,19 @@ static int nvmtl_pretranslate_on(void) {
 // with its AIR and its LLVM text, until a worker reaches its jobs, so at most this many jobs wait. A job past the bound
 // is not queued: it is counted as skipped, and its shader is translated when it is first asked for, as in 3.0.
 #define NVMTL_PRE_QUEUED_MAX 512
+static int nvmtl_air_nir_on(void);   // NVMTLAirNir.m
 void nvmtl_pretranslate_library(NVMTLLibrary *lib) {
-    if (!lib || !lib->_fns.count || !lib->_airs || !nvmtl_pretranslate_on() || !nvmtl_xlate_ready()) return;
+    if (!lib || !lib->_fns.count || !lib->_airs || !nvmtl_pretranslate_on()) return;
     if (nvmtl_ntx_on()) { nvlog("pretranslate: off (NVMTL_AIR_NIR_NO_TRANSLATOR=1: no background translation)"); return; }
+    // round 30: on the road a function is made from its AIR by the frontend and needs no SPIR-V; one the road refuses is
+    // translated when it is asked for, so the background translation of every function (a game's default) is off there
+    if (nvmtl_air_nir_on()) {
+        static dispatch_once_t said;
+        dispatch_once(&said, ^{ nvlog("pretranslate: off on the AIR-to-NIR road (a function it makes needs no SPIR-V; one it "
+                                      "refuses is translated when asked for)"); });
+        return;
+    }
+    if (!nvmtl_xlate_ready()) return;
     unsigned long n = 0, refused = 0;
     for (NSString *name in lib->_fns) {
         nvmtl_pre_job *j = malloc(sizeof *j); if (!j) break;
@@ -1463,7 +1586,7 @@ NSDictionary<NSString *, NSData *> *nvmtl_index_metallib_uncached(NSData *lib, N
 {
     if (stageOut) *stageOut = nil;
     if (airOut) *airOut = nil;
-    if (!nvmtl_xlate_ready()) return nil;
+    // round 30: the index reads the library's AIR as text (the air-runtime's LLVM, nvmtl-air-dis): no translator
     NSMutableDictionary<NSString *, NSData *> *out = [NSMutableDictionary dictionary];
     NSMutableDictionary *stages = [NSMutableDictionary new], *airs = [NSMutableDictionary new];
     const uint8_t *b = lib.bytes; NSUInteger n = lib.length, found = 0, visible = 0;
@@ -1515,12 +1638,14 @@ NSDictionary<NSString *, NSData *> *nvmtl_index_metallib_uncached(NSData *lib, N
 // modes (canonical pointers inline helpers). It is named by the library AND the full cache tag, so a record written in
 // one mode is never read in another; without a tag there is no record.
 static NSString *nvmtl_idx_path(NSData *key) {
-    (void)nvmtl_xlate_ready();   // the tag is made there
-    if (!strcmp(gXlateTag, "untagged")) return nil;
+    // round 30: the index's own tag (nvmtl_idx_tag: this plugin's build and the AIR decoders', with the modes), not the
+    // translator's: the index is made and read without the translator's library
+    const char *tag = nvmtl_idx_tag();
+    if (!strcmp(tag, "untagged")) return nil;
     NSMutableString *h = [NSMutableString stringWithString:@"idx2-"]; const uint8_t *d = key.bytes;
     for (NSUInteger i = 0; i < key.length; i++) [h appendFormat:@"%02x", d[i]];
     char name[NVMTL_SPVCACHE_TAG_MAX + 160];
-    if (!nvmtl_idx_record_name(name, sizeof name, h.UTF8String, gXlateTag)) return nil;
+    if (!nvmtl_idx_record_name(name, sizeof name, h.UTF8String, tag)) return nil;
     return [nvmtl_aircache_dir() stringByAppendingPathComponent:@(name)];
 }
 static _Atomic unsigned long gLazyLibs, gLazyNames, gLazyForced, gLazyFail;

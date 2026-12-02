@@ -3254,6 +3254,149 @@ rk_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k30_wide, r_k30_store, r_k30_choice, r_k30_argbuf (round 30): the descriptor retry's doubts, decided by the frontend
+ * r_k30.metal: buffers indexed with values read from memory (rk_idx, a permutation of the 4096 pixels), kept bounds-checked
+ * by the frontend's own analysis as by the translator, each reached the way that asked the translator's module until
+ * round 29: 64-bit values read (wide), stores (store), a pointer into one of two such buffers chosen by an if and an else
+ * (choice: both kept, the descriptor chosen), an array of argument buffers indexed with data (argbuf: kept, and missed
+ * by the frontend's candidates until this round, read at its address where the translator keeps it). The address class
+ * (a pointer joined with null, which the translator cannot lower) has its cards in r_k26_release, r_k29_noracle and
+ * r_k29_text, on the road only (the SPIR-V road has no module of it). Every access
+ * lies inside its buffer or wholly past its end (0 read, store dropped), where both roads agree byte for byte. */
+#define RK30_TAB 3000u    /* ulongs (wide), floats (store) */
+#define RK30_OUT64 2500u  /* ulongs (store) */
+static uint64_t rk30_pal(uint32_t i) { return (uint64_t)(i * 2654435761u) | (uint64_t)(i * 40503u + 7u) << 40; }
+static void
+rk30_idx_buf(struct rrun *r)
+{
+   setup_quad(r);
+   uint32_t idx[RW * RH];
+   for (uint32_t p = 0; p < RW * RH; p++)
+      idx[p] = rk_idx(p);
+   r->fbuf[0] = rbuf(idx, sizeof idx);
+}
+static void
+rk30w_setup(struct rrun *r)
+{
+   rk30_idx_buf(r);
+   r->fbuf[1] = rbuf(NULL, RK30_TAB * 8);
+   uint64_t *t = r->fbuf[1].contents;
+   for (uint32_t i = 0; i < RK30_TAB; i++)
+      t[i] = rk30_pal(i);
+}
+static bool
+rk30w_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const uint32_t k = rk_idx(py * RW + px);
+         const uint64_t v = k < RK30_TAB ? rk30_pal(k) : 0;   /* past the end: 0, the whole value */
+         const float want[4] = { (float)(uint32_t)(v & 0xffffffu), (float)(uint32_t)(v >> 40), (float)k, 1 };
+         if (!rwant(r, 0, px, py, want, 4, 0))
+            return false;
+      }
+   return true;
+}
+static void
+rk30s_setup(struct rrun *r)
+{
+   rk30_idx_buf(r);
+   r->fbuf[1] = rbuf(NULL, RK30_TAB * 4);
+   memset(r->fbuf[1].contents, 0xab, RK30_TAB * 4);
+   r->fbuf[2] = rbuf(NULL, RK30_OUT64 * 8);
+   memset(r->fbuf[2].contents, 0xab, RK30_OUT64 * 8);
+}
+static bool
+rk30s_check(struct rrun *r)
+{
+   static uint32_t pix[RW * RH];   /* the pixel that writes element k */
+   for (uint32_t p = 0; p < RW * RH; p++)
+      pix[rk_idx(p)] = p;
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const uint32_t p = py * RW + px;
+         const float want[4] = { (float)rk_idx(p), (float)p, 0, 1 };
+         if (!rwant(r, 0, px, py, want, 4, 0))
+            return false;
+      }
+   const float *of = r->fbuf[1].contents;
+   for (uint32_t k = 0; k < RK30_TAB; k++)
+      if (of[k] != (float)pix[k] * 0.5f) {
+         snprintf(r->why, sizeof r->why, "float element %u: %.9g, want %.9g", k, of[k], (float)pix[k] * 0.5f);
+         return false;
+      }
+   const uint64_t *ol = r->fbuf[2].contents;
+   for (uint32_t k = 0; k < RK30_OUT64; k++) {
+      const uint64_t want = (uint64_t)pix[k] * 0x100000001ull ^ 0x0123456789abcdefull;
+      if (ol[k] != want) {
+         snprintf(r->why, sizeof r->why, "ulong element %u: %#llx, want %#llx", k, (unsigned long long)ol[k],
+                  (unsigned long long)want);
+         return false;
+      }
+   }
+   return true;
+}
+static float rk30_tab[2][1025][4];
+static void
+rk30a_setup(struct rrun *r)
+{
+   rk30_idx_buf(r);
+   for (unsigned t = 0; t < 2; t++)
+      for (unsigned i = 0; i < 1025; i++)
+         for (unsigned c = 0; c < 4; c++)
+            rk30_tab[t][i][c] = (float)((i * 7u + c * 3u + t * 11u) % 64u) * 0.125f;
+   r->fbuf[1] = rbuf(rk30_tab[0], sizeof rk30_tab[0]);
+   r->fbuf[2] = rbuf(rk30_tab[1], sizeof rk30_tab[1]);
+}
+static bool
+rk30a_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const uint32_t k = rk_idx(py * RW + px) & 1023u, e = (k & 1u) ? k : k ^ 5u;
+         const float (*t)[4] = rk30_tab[(k & 1u) ? 0 : 1];
+         float want[4];
+         for (unsigned c = 0; c < 4; c++)
+            want[c] = t[e][c] * (float)((k & 3u) + 1u) + t[e + 1][c];
+         if (!rwant(r, 0, px, py, want, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+static float rk30_data[4][16][4], rk30_scale[4];
+static void
+rk30b_setup(struct rrun *r)
+{
+   rk30_idx_buf(r);
+   struct { uint64_t data; float scale; uint32_t pad; } args[4];
+   _Static_assert(sizeof args[0] == 16, "the shader's K30Arg: a pointer and a float, 16 bytes");
+   for (unsigned i = 0; i < 4; i++) {
+      for (unsigned e = 0; e < 16; e++)
+         for (unsigned c = 0; c < 4; c++)
+            rk30_data[i][e][c] = (float)((i * 5u + e * 3u + c) % 32u) * 0.25f;
+      rk30_scale[i] = 0.5f * (float)(i + 1);
+      r->fbuf[4 + i] = rbuf(rk30_data[i], sizeof rk30_data[i]);
+      args[i].data = rab_faddr(r, 4 + i, 0);
+      args[i].scale = rk30_scale[i];
+      args[i].pad = 0;
+   }
+   r->fbuf[3] = rbuf(args, sizeof args);
+}
+static bool
+rk30b_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         const uint32_t k = rk_idx(py * RW + px);
+         float want[4];
+         for (unsigned c = 0; c < 4; c++)
+            want[c] = rk30_data[k & 3u][k & 15u][c] * rk30_scale[k & 3u];
+         if (!rwant(r, 0, px, py, want, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_oob_misaligned (rounds 10, 11): a kept descriptor bound at offset 4 ---------------------------------------- */
 
 /* the write dummy's kernel (r_dummy.metal rdw_k), dispatched before each draw of the test with nothing bound: it writes
@@ -4084,6 +4227,21 @@ static const struct rtest rtests[] = {
      "(without the switch); until round 28 refused by the road and made by the SPIR-V road (the translator's module as the "
      "plugin keeps it when its address lowering refuses); since round 29 on the road without an oracle, with the run-time checks",
      .road = true, .unless_env = "NVMTL_AIR_NIR_NO_ORACLE", .vair = "r_k26", .variant_log = "without an oracle" },
+   { "r_k30_wide", "r_k30", "rk30_vs", "rk30w_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk30w_setup,
+     rk30w_check, "exact; round 30: a ulong table kept by the frontend's own analysis read as 64-bit values (in range and "
+     "wholly past its end: 0), its element form the frontend's (each access as itself, by Metal's buffer contract); until "
+     "round 29 the translator's module was asked", .road = true },
+   { "r_k30_store", "r_k30", "rk30_vs", "rk30s_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk30s_setup,
+     rk30s_check, "exact; round 30: a float and a ulong buffer kept by the frontend's own analysis stored to (past their "
+     "ends: dropped), the frontend's own element form; until round 29 the translator's module was asked", .road = true },
+   { "r_k30_choice", "r_k30", "rk30_vs", "rk30a_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk30a_setup,
+     rk30a_check, "1e-6; round 30: a pointer into one of two buffers indexed with data, chosen by an if and an else (a phi of "
+     "two buffers' pointers): both kept, the descriptor chosen with the offset, as the translator's module joins its two "
+     "storage buffers; until round 29 a pointer used as a value, and the translator's module was asked", .road = true },
+   { "r_k30_argbuf", "r_k30", "rk30_vs", "rk30b_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk30b_setup,
+     rk30b_check, "1e-6; round 30: an array of argument buffers indexed with data (a pointer and a scale each), kept by the "
+     "frontend's own analysis, its pointer read in the frontend's own element form; until round 29 the translator's module "
+     "was asked", .road = true },
    { "r_k29_text", "sa_text", "rk26_textvs", "textFragment_watchPreview", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6,
      1, 0, NULL, NULL, rk26t_setup, rk26t_check, "exact (0); round 29: textFragment_watchPreview in production (Isaac's choice "
      "of 2026-12-02): on the road without an oracle, the access checker and the bindings check at run time (before round 29 "

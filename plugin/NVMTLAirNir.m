@@ -46,6 +46,7 @@ static int g_air_nir_v11;                          // the NVK reads version 11: 
 static int g_air_nir_v12;                          // the NVK reads version 12: a sampled cube read by texel through the read sampler
 static int g_air_nir_v13;                          // the NVK reads version 13: [[color(n)]] read through copies (NVMTL_AIR_NIR_FETCH_COPY)
 static int g_air_nir_v15;                          // the NVK reads version 15: the experimental mode (NVMTL_AIR_NIR_NO_ORACLE, round 26)
+static int g_air_nir_v16;                          // version 16: the frontend decides what the descriptor retry asked (round 30)
 static int nvmtl_air_nir_stage_in_ok(void) { return nvmtl_air_nir_on() && g_air_nir_v11; }
 static NSString *g_air_nir_ids;                    // this NVK's and this LLVM's identity, in every cache key
 
@@ -216,8 +217,10 @@ static int nvmtl_air_nir_on(void)
             g_air_nir_v12 = nvmtl_vk_air_nir_version() >= 12;
             g_air_nir_v13 = nvmtl_vk_air_nir_version() >= 13;
             g_air_nir_v15 = nvmtl_vk_air_nir_version() >= 15;
+            g_air_nir_v16 = nvmtl_vk_air_nir_version() >= 16;
             g_air_nir_ids = [NSString stringWithFormat:@"nvk %s llvm %llu.%ld.%llu", uuid, (unsigned long long)st.st_size,
                              (long)st.st_mtimespec.tv_sec, (unsigned long long)st.st_ino];
+            nvmtl_road_tag_set(g_air_nir_ids.UTF8String, nvmtl_vk_air_nir_version());   // round 30: the road's cache tag
             if (nvmtl_air_nir_off_listed_here(g_air_nir_ids.UTF8String))
                 off = "the process faulted the GPU on the road before, with this driver build: it is on the fallback list";
             else if (g_air_nir_ws && g_air_nir_ws_marker[0] && access(g_air_nir_ws_marker, F_OK) == 0) {
@@ -442,6 +445,11 @@ static int nvmtl_air_nir_translate(NVMTLFunction *f, NSDictionary *tgLen, uint32
         req.descriptor_store_guarded = descriptors->guarded;
     }
     if (tess) { req.tess_spacing = tess[0]; req.tess_order = tess[1]; }   /* read with NVMTL_AIR_NIR_TESS only */
+    // round 30 (version 16): with the buffers kept by the frontend's own analysis, what the descriptor retry asked the
+    // translator's module about is decided by the frontend too (NVMTL_AIR_NIR2_OWN_DOUBTS); a function of NVK's version
+    // and the flags, both in the entry's key
+    if ((req.flags & NVMTL_AIR_NIR_KEPT_SELF) && !(req.flags & (NVMTL_AIR_NIR_DESCRIPTORS | NVMTL_AIR_NIR_NO_ORACLE)) && g_air_nir_v16)
+        req.flags2 |= NVMTL_AIR_NIR2_OWN_DOUBTS;
     if (a8) { req.flags |= NVMTL_AIR_NIR_A8_TARGETS; req.a8_targets = a8; }
     if (amp > 1) { req.flags |= NVMTL_AIR_NIR_AMPLIFIED; req.amplification_count = amp; }
     // round 13: the GL uniform buffer's slot for the GL uniform-buffer variant (nvmtl_air_nir_gl_variant)
@@ -494,8 +502,8 @@ static void nvmtl_air_nir_key_t(NVMTLFunction *f, NSDictionary *tgLen, uint32_t 
     }
     NSData *tail = [NSJSONSerialization dataWithJSONObject:k options:NSJSONWritingSortedKeys error:NULL];
     if (ad && tail) {
-        *path = nvmtl_spvcache_path_air(ad, tail, @"nir1");
-        *memoKey = *path ?: nvmtl_spvcache_memo_key_air(ad, tail, @"nir1");
+        *path = nvmtl_roadcache_path_air(ad, tail, @"nir1");   // round 30: the road's own tag
+        *memoKey = *path ?: nvmtl_roadcache_memo_key_air(ad, tail, @"nir1");
     }
     if (tailOut) *tailOut = tail;
 }
@@ -689,9 +697,13 @@ static int nvmtl_air_nir_no_oracle_retry(NVMTLFunction *f, NSDictionary *tgLen, 
         if (firstTime) [said addObject:f->_fname];
         os_unfair_lock_unlock(&lock);
         if (firstTime)
-            nvlog_notice("AIR to NIR made %s %s without an oracle in %s: every buffer at its address by Metal's contract (the "
-                         "translator keeps no lowered module of it), the access and binding checks %s", varyings ? "stage" : "kernel",
-                         f->_fname.UTF8String ?: "?", getprogname() ?: "?", *hit ? "passed when it was made" : "passed");
+            nvlog_notice("AIR to NIR made %s %s without an oracle in %s: every buffer at its address by Metal's contract (%s), "
+                         "the access and binding checks %s", varyings ? "stage" : "kernel",
+                         f->_fname.UTF8String ?: "?", getprogname() ?: "?",
+                         g_air_nir_v16 ? "a pointer into a buffer it indexes with data is used as a value, an address no storage-"
+                                         "buffer descriptor holds; the translator is not asked"
+                                       : "the translator keeps no lowered module of it",
+                         *hit ? "passed when it was made" : "passed");
     } else
         *why = [NSString stringWithFormat:@"%@; without an oracle%s too: %@", first ?: @"", dev ? " (NVMTL_AIR_NIR_NO_ORACLE=1)" : "",
                 *why ?: @"?"];
@@ -719,16 +731,37 @@ static int nvmtl_air_nir_shader(NVMTLFunction *f, NSDictionary *tgLen, uint32_t 
     // version 10: the frontend kept buffers it was sure the translator keeps, every one 32-bit words (kept8 stays 0);
     // round 24: an NVK of this round decides them by its own analysis, every buffer it indexes with data kept (bounds-
     // checked) unless the ported rules prove the translator does not keep it: no descriptor retry
+    if (rc == 0 && (res->resource_flags & NVMTL_AIR_NIR_RES_KEPT_SELF) && g_air_nir_v16 && kept8)
+        *kept8 = res->descriptor_kept8;   // round 30: the frontend's own form's 64-bit buffers, bound at multiples of 8
     if (rc == 0 && (res->resource_flags & NVMTL_AIR_NIR_RES_KEPT_SELF) && !*hit) {
         static _Atomic unsigned saidSelf;
         if (atomic_fetch_add(&saidSelf, 1) < 64)
             nvlog("air-nir: %s indexes buffer(s) with values read from memory; the frontend keeps %#x as storage-buffer "
                   "descriptors by its own reading of the AIR, without the translator's module", f->_fname.UTF8String ?: "?",
                   res->descriptor_mask);
+        // round 30: the element form the frontend chose where the translator's module was asked before, with its reason
+        static _Atomic unsigned saidOwn;
+        if (g_air_nir_v16 && res->descriptor_own && atomic_fetch_add(&saidOwn, 1) < 64)
+            nvlog("air-nir: %s reads buffer(s) %#x kept by the frontend's own analysis as 64-bit values or stores to them: "
+                  "their element form is the frontend's own, by Metal's buffer contract (a buffer is its address and its length "
+                  "in bytes; Metal has no element form): every access read and written as itself, bounds-checked whole, a store "
+                  "at an offset past 4 GiB dropped; %#x bound only at offsets that are multiples of 8 (64-bit accesses); the "
+                  "translator's module is not asked", f->_fname.UTF8String ?: "?", res->descriptor_own, res->descriptor_kept8);
     }
     if (rc == 0 || !g_air_nir_v7 || res->size < offsetof(struct nvmtl_air_nir_result, descriptor_wanted) + sizeof res->descriptor_wanted ||
         !res->descriptor_wanted)
         return rc;
+    // round 30 (version 16, NVMTL_AIR_NIR2_OWN_DOUBTS): the frontend decided what this retry asked; a pointer into a buffer
+    // it keeps, used as a value, is an address (NVMTL_AIR_NIR_RES_ADDRESSES): asked again with every buffer read at its
+    // address by Metal's contract (the mode production took after the translator found no oracle, round 29), and the
+    // translator is not asked. Anything else it refuses for its own reason.
+    if (g_air_nir_v16 && (flags & NVMTL_AIR_NIR_KEPT_SELF)) {
+        if ((res->resource_flags & NVMTL_AIR_NIR_RES_ADDRESSES) && g_air_nir_v15) {
+            *why = [NSString stringWithFormat:@"%@; by Metal's contract its buffers are read at their addresses", *why ?: @""];
+            return nvmtl_air_nir_no_oracle_retry(f, tgLen, flags, local, varyings, stageKey, samplers, res, nir, why, path, memoKey, hit);
+        }
+        return rc;
+    }
     const uint32_t wanted = res->descriptor_wanted;
     // round 29: the measure (NVMTL_AIR_NIR_NO_TRANSLATOR=1, development plugins): the retry asks the translator's module
     if (nvmtl_ntx_blocked(NVMTL_NTX_DESCRIPTORS, f->_stage, f->_fname,
@@ -1538,8 +1571,8 @@ static NSDictionary *nvmtl_air_nir_function_reflection(NVMTLFunction *f, NSStrin
     NSDictionary *k = @{ @"abi": @8, @"entry": f->_fname ?: @"", @"constants": f->_fc ?: @{}, @"stage": f->_stage ?: @"",
                          @"ids": g_air_nir_ids ?: @"", @"flags": @(flags) };
     NSData *tail = [NSJSONSerialization dataWithJSONObject:k options:NSJSONWritingSortedKeys error:NULL];
-    NSString *path = ad && tail ? nvmtl_spvcache_path_air(ad, tail, @"nrf1") : nil;
-    NSString *memoKey = path ?: (ad && tail ? nvmtl_spvcache_memo_key_air(ad, tail, @"nrf1") : nil);
+    NSString *path = ad && tail ? nvmtl_roadcache_path_air(ad, tail, @"nrf1") : nil;   // round 30: the road's own tag
+    NSString *memoKey = path ?: (ad && tail ? nvmtl_roadcache_memo_key_air(ad, tail, @"nrf1") : nil);
     const BOOL warm = f->_fc.count && !g_nirwarm_job;   // round 13: the warm-up of a function made with constants
     if (warm) nvmtl_nirwarm_kick(f, path);
     NSData *e = memoKey ? [nvmtl_memo() objectForKey:memoKey] : nil;
@@ -1571,8 +1604,20 @@ static NSDictionary *nvmtl_air_nir_function_reflection(NVMTLFunction *f, NSStrin
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     // round 13: for its reflection only (NVMTL_AIR_NIR_REFLECT_ONLY, not in the keys): a kernel's [[stage_in]] members, whose
     // layout only a pipeline gives, read 0 and the result is not kept as the kernel's NIR (NVMTL_AIR_NIR_RES_NO_PIPELINE)
-    const int st = nvmtl_air_nir_translate(f, nil, flags | NVMTL_AIR_NIR_REFLECT | (g_air_nir_v11 ? NVMTL_AIR_NIR_REFLECT_ONLY : 0),
-                                           local, nil, nil, NULL, NULL, 0, 0, &res);
+    int st = nvmtl_air_nir_translate(f, nil, flags | NVMTL_AIR_NIR_REFLECT | (g_air_nir_v11 ? NVMTL_AIR_NIR_REFLECT_ONLY : 0),
+                                     local, nil, nil, NULL, NULL, 0, 0, &res);
+    // round 30 (version 16): a pointer into a buffer the frontend keeps, used as a value, is an address: reflected as its
+    // stage is then made, every buffer read at its address by Metal's contract (NVMTL_AIR_NIR_NO_ORACLE; the reflection does
+    // not depend on which buffers are kept); the translator is not asked. Its NIR is not kept as the kernel's.
+    BOOL addresses = NO;
+    if (st == NVMTL_AIR_NIR_UNSUPPORTED && g_air_nir_v16 && g_air_nir_v15 &&
+        (res.resource_flags & NVMTL_AIR_NIR_RES_ADDRESSES)) {
+        if (res.nir) pnvk_air_nir_free(res.nir);
+        free(res.reflection); free(res.no_oracle);
+        addresses = YES;
+        st = nvmtl_air_nir_translate(f, nil, flags | NVMTL_AIR_NIR_NO_ORACLE | NVMTL_AIR_NIR_REFLECT |
+                                     (g_air_nir_v11 ? NVMTL_AIR_NIR_REFLECT_ONLY : 0), local, nil, nil, NULL, NULL, 0, 0, &res);
+    }
     if (warm && tail && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 >= nvmtl_fcwarm_record_ns())
         nvmtl_nirwarm_record(ad, @"nrf1", tail);
     NSString *kpath = nil, *kmemo = nil;
@@ -1611,7 +1656,7 @@ static NSDictionary *nvmtl_air_nir_function_reflection(NVMTLFunction *f, NSStrin
                                    "and a buffer's access may differ from the translator's", f->_stage.UTF8String ?: "?",
                                    f->_fname.UTF8String ?: "?", te[0] ? te : "?");
         }
-        if (kernel && res.nir && !(res.resource_flags & NVMTL_AIR_NIR_RES_NO_PIPELINE)) {
+        if (kernel && res.nir && !(res.resource_flags & NVMTL_AIR_NIR_RES_NO_PIPELINE) && !addresses) {
             void *data = NULL; size_t n = 0;
             if (!pnvk_air_nir_serialize(res.nir, &data, &n) && data && n) nvmtl_air_nir_store(kpath, kmemo, NVMTL_AIR_NIR_OK, &res, data, n);
             free(data);
@@ -1624,7 +1669,7 @@ static NSDictionary *nvmtl_air_nir_function_reflection(NVMTLFunction *f, NSStrin
         }
     } else {
         no = @(res.message[0] ? res.message : "the frontend said no");
-        if (kernel && (st == NVMTL_AIR_NIR_UNSUPPORTED || st == NVMTL_AIR_NIR_BAD_AIR)) nvmtl_air_nir_store(kpath, kmemo, st, &res, NULL, 0);
+        if (kernel && !addresses && (st == NVMTL_AIR_NIR_UNSUPPORTED || st == NVMTL_AIR_NIR_BAD_AIR)) nvmtl_air_nir_store(kpath, kmemo, st, &res, NULL, 0);
     }
     if (no && (st == NVMTL_AIR_NIR_OK || st == NVMTL_AIR_NIR_UNSUPPORTED || st == NVMTL_AIR_NIR_BAD_AIR)) {
         NSMutableData *ent = [NSMutableData dataWithBytes:"N" length:1];
@@ -1634,6 +1679,7 @@ static NSDictionary *nvmtl_air_nir_function_reflection(NVMTLFunction *f, NSStrin
     }
     if (res.nir) pnvk_air_nir_free(res.nir);
     free(res.reflection);
+    free(res.no_oracle);
     if (no) *why = no;
     return d;
 }
@@ -1663,7 +1709,7 @@ static void nvmtl_nirwarm_kick(NVMTLFunction *f, NSString *mine) {
             continue;
         k[@"ids"] = g_air_nir_ids ?: @"";   // this NVK's and LLVM's identity, as a live miss keys it now
         NSData *now = [NSJSONSerialization dataWithJSONObject:k options:NSJSONWritingSortedKeys error:NULL];
-        NSString *path = now ? nvmtl_spvcache_path_air(ad, now, kind) : nil;
+        NSString *path = now ? nvmtl_roadcache_path_air(ad, now, kind) : nil;
         if (!path || [path isEqualToString:mine] || [[NSFileManager defaultManager] fileExistsAtPath:path]) continue;
         NVMTLFunction *tf = [NVMTLFunction new];
         tf->_air = f->_air; tf->_fname = k[@"entry"]; tf->_fc = k[@"constants"];
