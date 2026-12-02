@@ -14251,9 +14251,25 @@ air_local_handle_load(struct air_tr *t, LLVMValueRef inst, LLVMValueRef p)
       struct hash_entry *e = _mesa_hash_table_search(t->values, r->value);
       struct air_val *v = e ? e->data : (L.LLVMIsAGlobalVariable(r->value) || L.LLVMIsAConstantPointerNull(r->value) || L.LLVMIsAUndefValue(r->value) ||
                                     L.LLVMIsAConstantExpr(r->value)) ? air_get(t, r->value) : NULL;
-      if (!v)
-         unknown++;   /* a value not made yet (a store later in the layout than this load) */
-      else if ((v->kind == AIR_TEXTURE || v->kind == AIR_SAMPLER) && !v->def) {
+      if (!v) {
+         /* a value not made yet (a store later in the layout than this load): a placeholder handle only if it is an
+          * argument's or a global's handle through casts (what round 15 stores 0 for); any other pointer (a GEP of a
+          * buffer, a load, a phi) is a value of its own */
+         LLVMValueRef base = r->value;
+         for (unsigned d = 0; d < 8 && base && L.LLVMIsAInstruction(base) &&
+                              (L.LLVMGetInstructionOpcode(base) == OP_BITCAST || L.LLVMGetInstructionOpcode(base) == OP_ADDRSPACECAST); d++)
+            base = L.LLVMGetOperand(base, 0);
+         e = base ? _mesa_hash_table_search(t->values, base) : NULL;
+         v = e ? e->data : base && L.LLVMIsAGlobalVariable(base) ? air_get(t, base) : NULL;
+         if (!v || !((v->kind == AIR_TEXTURE || v->kind == AIR_SAMPLER) && !v->def)) {
+            if (L.LLVMIsAArgument(base) || L.LLVMIsAGlobalVariable(base))
+               unknown++;   /* an argument or a global not made yet: not decided here */
+            else
+               others++;
+            continue;
+         }
+      }
+      if ((v->kind == AIR_TEXTURE || v->kind == AIR_SAMPLER) && !v->def) {
          if (r->loc.dynamic)
             unsupported(t, "a texture or sampler handle stored at a run-time place of a local object");
          if (hv && hv != r->value)
@@ -14271,8 +14287,8 @@ air_local_handle_load(struct air_tr *t, LLVMValueRef inst, LLVMValueRef p)
          others++;
    }
    const bool tainted = t->ltainted && _mesa_hash_table_search(t->ltainted, at.root);
-   if (!handles && !unknown)
-      return false;
+   if (!handles)
+      return false;   /* no handle's placeholder can be what it reads: the object as before */
    if (others || unknown || tainted)
       unsupported(t, "a texture or sampler handle loaded from a local object where another pointer%s may be read instead",
                   tainted ? " (a copy or a call writes into the object)" : unknown ? " (a store this does not see yet)" : "");
