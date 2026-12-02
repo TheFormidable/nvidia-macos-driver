@@ -1071,6 +1071,29 @@ elif [ -f "$HERE/dlss_fetch.sh" ]; then
   fi
 fi
 
+# Vulkan applications on the driver's NVK directly, without MoltenVK in between (on by default after 3.0.51): the Vulkan
+# loader finds the native Vulkan runtime by itself, and nvk-run gives it to a program that carries MoltenVK inside
+# (vulkan-for-apps.sh has the details; measured with llama.cpp on an RTX 5050: 3x the generation and 8x the prompt speed
+# of the MoltenVK path). NULLMOTH_VULKAN_DIRECT=0 removes it instead, which leaves Vulkan applications as 3.0.51 did.
+# Metal is not touched: the plugin opens NVK by its own path, not through the loader. Run only from the checked
+# root-owned copy; a failure never undoes the driver install.
+if [ -f "$HERE/vulkan-for-apps.sh" ] && grep -qE '[ *](\./)?vulkan-for-apps\.sh$' "$HERE/SHA256SUMS" 2>/dev/null; then
+  if [ "${NULLMOTH_VULKAN_DIRECT:-1}" != 0 ]; then
+    step "Vulkan applications on NVK directly"
+    if /bin/bash "$HERE/vulkan-for-apps.sh" --install; then
+      echo "   A program that carries MoltenVK inside (llama.cpp, many ports) runs on NVK with: nvk-run <program> [arguments]"
+      echo "   (leave Vulkan applications on MoltenVK with: sudo env NULLMOTH_VULKAN_DIRECT=0 ./install.sh)"
+    else
+      echo "   NOTE: Vulkan applications were not pointed at NVK; the driver itself is installed."
+    fi
+  else
+    /bin/bash "$HERE/vulkan-for-apps.sh" --remove >/dev/null 2>&1 || true
+    echo "   Vulkan applications left on MoltenVK (NULLMOTH_VULKAN_DIRECT=0); nvk-run is not installed."
+  fi
+elif [ -f "$HERE/vulkan-for-apps.sh" ]; then
+  echo "   NOTE: this package's SHA256SUMS does not cover vulkan-for-apps.sh; Vulkan applications stay as they were."
+fi
+
 # Optional, off by default: a copy of the driver bundle where Safari's sandboxed graphics process looks for GPU bundles
 # (WebGL in Safari). Run only from the checked root-owned copy; a failure never undoes the driver install.
 if [ "${NULLMOTH_SAFARI_GPU_COPY:-0}" = 1 ]; then

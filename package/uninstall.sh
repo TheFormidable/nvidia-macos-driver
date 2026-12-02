@@ -127,6 +127,8 @@ rm -rf /Library/NullMoth/kexts /Library/NullMoth/nvfw /Library/NullMoth/licenses
 # the firmware used to live here; an install no longer writes it, so take the leftover with us
 rm -rf /Users/Shared/nvfw 2>/dev/null || true
 # the install's fallback job and the boot guard's counters (a removed driver has nothing to fall back to)
+# Vulkan applications on NVK (package/vulkan-for-apps.sh): the loader manifest, nvk-run and the loader link it made
+[ ! -f "$(dirname "$0")/vulkan-for-apps.sh" ] || /bin/bash "$(dirname "$0")/vulkan-for-apps.sh" --remove >/dev/null 2>&1 || true
 # the optional GPU boost daemon (package/boost_daemon.sh), if one was installed
 [ ! -f "$(dirname "$0")/boost_daemon.sh" ] || /bin/bash "$(dirname "$0")/boost_daemon.sh" remove || true
 launchctl bootout system/com.nullmoth.lastgood 2>/dev/null || true

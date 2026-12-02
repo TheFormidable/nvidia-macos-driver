@@ -39,6 +39,22 @@ from that answer and then places a buffer it rounded up to 256 bytes: llama.cpp 
 heap for a 119558400-byte buffer, the placement was refused, and the whole model could not go on the card with 6.3 GB
 free. Measured on the owner's RTX 5050 with 3.0.51 and the plugin's log.
 
+**Vulkan applications on NVK directly, by default** (after round 26, not packaged). The installer now runs
+`vulkan-for-apps.sh --install` on every install (before, it was a manual opt-in). An application that uses the Vulkan
+loader finds the native Vulkan runtime (`/Library/GPUBundles/nvmtl/minecraft`, frames copied into the window on the GPU)
+through a manifest in `/usr/local/share/vulkan/icd.d`, with no setting; the driver's own Khronos loader is linked at
+`/usr/local/lib/libvulkan.1.dylib` when no other loader is there. A program that carries MoltenVK inside runs on NVK
+with `nvk-run <program> [arguments]` (`/usr/local/bin`), which sets `DYLD_LIBRARY_PATH` and `VK_DRIVER_FILES` for that
+program alone; nothing is set globally, and macOS drops `DYLD_LIBRARY_PATH` for its own programs and for apps signed
+with the hardened runtime. Measured on the owner's RTX 5050 with llama.cpp (Qwen3.5 9B IQ2_M) before this change: the
+MoltenVK path did 16 tokens/s of prompt and 6.2 of generation with 20 layers on the card (`int dot: 0`, no matrix
+cores); NVK directly, with the whole model on the card, 900 and 23.8 (`int dot: 1`, `KHR_coopmat`). Metal is not
+touched: the plugin opens NVK by its own path. `uninstall.sh` removes the manifest, `nvk-run` and the loader link.
+
+| Way back | Kind | What it does |
+|---|---|---|
+| `NULLMOTH_VULKAN_DIRECT=0` | install time (`sudo env NULLMOTH_VULKAN_DIRECT=0 ./install.sh`) | Removes the manifest, `nvk-run` and the loader link an earlier install made; Vulkan applications stay on what they carry, as in 3.0.51 |
+
 ## 3.0.51
 
 **AIR to NIR, round 25** (not released; packaged and signed for the owner's RTX 5050, not installed). On top of 3.0.50.

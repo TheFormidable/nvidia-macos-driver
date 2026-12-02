@@ -103,6 +103,7 @@ put_kext() {   # <src.kext> <rel.kext>: the whole bundle; signed ad hoc when the
 put_file "$P/install.sh" install.sh 755
 put_file "$P/uninstall.sh" uninstall.sh 755
 put_file "$P/fw_fetch.sh" fw_fetch.sh 755
+put_file "$P/vulkan-for-apps.sh" vulkan-for-apps.sh 755   # install.sh runs it by default (Vulkan applications on NVK)
 for s in safari_gpu_copy.sh boost_daemon.sh dmc_fetch.sh dmc_pins.sh nm-dmc-load.sh; do
   if [ -f "$R/$s" ]; then put_file "$P/$s" "$s" 755; fi
 done
