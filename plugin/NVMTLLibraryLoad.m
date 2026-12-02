@@ -608,8 +608,25 @@ static BOOL nvmtl_dir_writable(NSString *d) {
 // build): a process on the road that never opens the translator leaves the SPIR-V entries alone, which it cannot judge.
 static void nvmtl_spvcache_drop_stale_kind(const char *dirc, int road);
 static void nvmtl_spvcache_drop_stale(const char *dirc) { nvmtl_spvcache_drop_stale_kind(dirc, 0); }
+// A process on the road that has not opened the translator still clears the SPIR-V entries of another translator
+// build (an update leaves the older driver's there, in a folder of its own such as WindowServer's): the translator
+// file beside the plugin named by its content, read here in the background sweep, not loaded; none there, none swept.
+static char gXlateFileBuild[NVMTL_SPVCACHE_TAG_MAX] = "untagged";
+static void nvmtl_spvcache_drop_stale_kind(const char *dirc, int road);
+static void nvmtl_spvcache_drop_stale_translator_file(const char *dirc) {
+    if (strcmp(gXlateBuildTag, "untagged")) return;   // the translator is open: its own sweep runs
+    Dl_info info;
+    if (!dladdr((const void *)&nvmtl_spvcache_drop_stale_translator_file, &info) || !info.dli_fname) return;
+    NSString *bundled = [[@(info.dli_fname) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"libnvmtl_translate.dylib"];
+    if (access(bundled.fileSystemRepresentation, R_OK) != 0) return;
+    nvmtl_translator_cache_tag(bundled.fileSystemRepresentation, gXlateFileBuild, sizeof gXlateFileBuild);
+    if (strncmp(gXlateFileBuild, "sha256-", 7)) return;
+    nvmtl_spvcache_drop_stale_kind(dirc, 2);
+}
 static void nvmtl_spvcache_drop_stale_kind(const char *dirc, int road) {
-    const char *build = road ? gRoadBuildTag : gXlateBuildTag;
+    // road 2 (round 30): the translator's entries, its build named by its file (nvmtl_spvcache_drop_stale_translator_file)
+    const char *build = road == 2 ? gXlateFileBuild : road ? gRoadBuildTag : gXlateBuildTag;
+    if (road == 2) road = 0;
     if (!dirc || !strcmp(build, "untagged")) {
         nvlog("spvcache: stale-tag sweep SKIPPED - %s has no cache tag yet; nothing was deleted", road ? "the road" : "the translator");
         return;
@@ -677,7 +694,10 @@ static NSString *nvmtl_spvcache_path_digest_k(const unsigned char h[CC_SHA256_DI
         NSString *chosen = d;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             char dirc[1024];
-            if ([chosen getFileSystemRepresentation:dirc maxLength:sizeof dirc]) nvmtl_spvcache_drop_stale_kind(dirc, road);
+            if ([chosen getFileSystemRepresentation:dirc maxLength:sizeof dirc]) {
+                nvmtl_spvcache_drop_stale_kind(dirc, road);
+                if (road) nvmtl_spvcache_drop_stale_translator_file(dirc);   // round 30: a road process sweeps both kinds
+            }
         });
     });
     char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
