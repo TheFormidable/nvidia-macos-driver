@@ -1858,13 +1858,13 @@ void nvmtl_air_nir_refl_check(NVMTLFunction *f)
 // round 29: the measure's reason for a function newFunctionWithName: makes with the translator before the frontend is asked
 static BOOL nvmtl_air_nir_lazy_no(NVMTLFunction *f, NSString *why)
 {
-    if (nvmtl_ntx_on() && f) { char saved[1024]; nvmtl_ntx_context(f->_stage, f->_fname, [@"made with the translator at newFunctionWithName: " stringByAppendingString:why], saved); }
+    if (f) { char saved[1024]; nvmtl_ntx_context(f->_stage, f->_fname, [@"made with the translator at newFunctionWithName: " stringByAppendingString:why], saved); }
     return NO;
 }
 BOOL nvmtl_air_nir_lazy(NVMTLFunction *f)
 {
     if (!f || !f->_air.length) return NO;
-    if (nvmtl_ntx_on()) nvmtl_ntx_function(f->_stage, f->_fname);   // round 29: the measure's count
+    nvmtl_ntx_function(f->_stage, f->_fname);   // round 29: the measure's count (round 31: the production path's too, development plugins)
     if (nvmtl_air_nir_refl_check_on() || g_app_profile || getenv("NVMTL_BDA_PROBE_FILE"))
         return nvmtl_air_nir_lazy_no(f, @"(a reflection check, an application profile or the address probe reads its SPIR-V)");
     if (![f->_stage isEqualToString:@"kernel"] && ![f->_stage isEqualToString:@"vertex"] && ![f->_stage isEqualToString:@"fragment"])
@@ -1893,7 +1893,7 @@ BOOL nvmtl_air_nir_lazy(NVMTLFunction *f)
         nvmtl_air_nir_line("air-nir: %s %s is made with the translator: %s", f->_stage.UTF8String ?: "?", f->_fname.UTF8String ?: "?",
                            why.UTF8String ?: "?");
         // round 29: the measure's reason for the translation newFunctionWithName: asks next (a context for this function only)
-        if (nvmtl_ntx_on()) { char saved[1024]; nvmtl_ntx_context(f->_stage, f->_fname, [NSString stringWithFormat:@"made with the translator at "
+        { char saved[1024]; nvmtl_ntx_context(f->_stage, f->_fname, [NSString stringWithFormat:@"made with the translator at "
                                                   "newFunctionWithName: (the frontend does not reflect it): %@", why ?: @"?"], saved); }
         // round 15: a linked function (nvmtl_link_stage's text) is made with the translator at the link, not at newFunctionWithName:
         nvmtl_air_nir_spirv_notice(f->_stage.UTF8String, f->_fname, [(f->_linkedAir ? @"made with the translator at the link: " : @"made with the translator at newFunctionWithName: ") stringByAppendingString:why ?: @"?"]);

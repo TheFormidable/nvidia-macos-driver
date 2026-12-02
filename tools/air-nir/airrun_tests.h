@@ -1979,6 +1979,48 @@ vft_tex_check(struct run *r)
    return ok;
 }
 
+/* --- k31_vft (round 31): a table whose functions are handed a byte buffer none of them reads ------------------------
+ * out[i] = t[sel[i]](in[i], i, aux, tx): slot 0 k31_va (x * 3), 1 k31_vb (x + tx[(i >> 2 & 1) ? (i + 1) & 3 : i & 3]),
+ * 2 k31_va, 3 k31_vb; tx a 4x1 r32f texture (metal/k31_vft.metal, k31_vft_fx.metal) */
+static float k31v_in[128], k31v_tex[4];
+static uint32_t k31v_sel[128];
+static void
+k31_vft_setup(struct run *r)
+{
+   const unsigned n = r->threads;
+   slot(r, 0, n * 4);
+   float *in = slot(r, 1, n * 4);
+   uint32_t *sel = slot(r, 2, n * 4);
+   uint8_t *aux = slot(r, 4, 64);
+   for (unsigned k = 0; k < 64; k++)
+      aux[k] = (uint8_t)rnd();
+   for (unsigned i = 0; i < n; i++) {
+      in[i] = (float)(int)(rnd() % 64) * 0.25f - 8.0f;
+      sel[i] = (i * 3u + (rnd() & 1u)) % 4u;
+      if (i < 128) { k31v_in[i] = in[i]; k31v_sel[i] = sel[i]; }
+   }
+   tex_image(r, 0, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32_SFLOAT, 4, 4, 1, 1, 1, 1, false);
+   float *tx = r->tex[0].stage.map;
+   for (unsigned k = 0; k < 4; k++)
+      tx[k] = k31v_tex[k] = (float)(int)(rnd() % 32) * 0.5f;
+}
+static bool
+k31_vft_check(struct run *r)
+{
+   const unsigned n = r->threads;
+   if (n > 128) { snprintf(r->why, sizeof r->why, "%u threads, the check keeps 128 inputs", n); return false; }
+   float *want = calloc(n, 4);
+   for (unsigned i = 0; i < n; i++) {
+      const float x = k31v_in[i];
+      const unsigned at = ((i >> 2) & 1u) ? (i + 1u) & 3u : i & 3u;
+      want[i] = (k31v_sel[i] & 1u) ? x + k31v_tex[at] : x * 3.0f;
+   }
+   static const float tol[1] = { 0.0f };
+   bool ok = check_f32(r, "out", S(r, 0), want, n, 1, tol, tol);
+   free(want);
+   return ok;
+}
+
 /* --- u2f_frac (round 21): float(ushort) and float(uchar) plus constants with a fraction, exactly ------------------- */
 static uint16_t u2f_us[256];
 static uint8_t u2f_uc[256];
@@ -4668,6 +4710,8 @@ static const struct test tests[] = {
    { "u2f_frac", NULL, "u2f_frac", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, MUST_ROAD, NULL, u2f_frac_setup, u2f_frac_check },
    { "vft_tex", NULL, "vft_tex", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, vft_tex_setup, vft_tex_check,
      .linked_air = "vft_tex_fx", .vft_fns = "rbx_tint,rbx_read,rbx_mix", .vft_slots = "0121", .vft_buffer = 3 },
+   { "k31_vft", NULL, "k31_vft", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, PLUGIN_ONLY | MUST_ROAD | NO_SPIRV, NULL, k31_vft_setup, k31_vft_check,
+     .linked_air = "k31_vft_fx", .vft_fns = "k31_va,k31_vb", .vft_slots = "0101", .vft_buffer = 3 },
    { "sgmat_mac", "sgmat", "sgmat_mac", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, sgmat_setup, sgmat_check },
    { "fc_kernel_a", "fc_kernel", "fc_kernel", { 64, 1, 1 }, { 16, 1, 1 }, { 0 }, 0, &fc_a, fc_kernel_setup, fc_kernel_check },
    { "fc_argindex", NULL, "fc_argindex", { 8, 8, 1 }, { 1, 1, 1 }, { 0 }, 0, &fc_argidx, fc_argindex_setup, fc_argindex_check },

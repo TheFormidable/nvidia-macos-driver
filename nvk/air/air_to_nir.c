@@ -583,6 +583,11 @@ struct air_tr {
    uint32_t tg_default[NVMTL_AIR_NIR_MAX_BUFFERS];   /* round 25: a void [[threadgroup(n)]] pointer's default length as
                                                        * the translator types it, 0 where not decided (air_tg_before_passes) */
    const char *tg_default_why[NVMTL_AIR_NIR_MAX_BUFFERS];
+   /* round 31: the stores of pointers into local objects (air_lstore), read once, when a pointer is first loaded from
+    * one (air_local_handle_load); the local objects a copy may have filled with a handle's placeholder (alloca -> 1) */
+   struct util_dynarray lstores;
+   bool lstores_read;
+   struct hash_table *ltainted;
    bool rf_access_unsure;       /* round 24: a buffer's reflected access is the translator's inliner's (AIR_RF_UNSURE);
                                  * round 25: only where that inliner runs and does not splice every helper on the way */
    bool rf_inliner;             /* round 25: the translator's text inliner runs on this text (air_rf_before_passes) */
@@ -14084,6 +14089,231 @@ air_select(struct air_tr *t, nir_def *c, struct air_val *x, struct air_val *y)
    return r;
 }
 
+/* ---- round 31: a texture or sampler handle kept in a local object and loaded back -------------------------------- */
+/* Round 15 stores an argument's texture or sampler handle into a field of a local object as a placeholder (0: the
+ * translator's OpConstantNull, the handle kept aside), for a load of that field to forward. A load that LLVM's SROA did
+ * not forward (the object indexed at run time: RenderBox's custom effects keep their layers in an array) read that 0 as
+ * an argument buffer's handle word (air_is_handle): heap slot 0, a wrong texture with no refusal (round 31's r_k31_link
+ * drew 0 where the SPIR-V road drew the texel). As the translator does (reinterpret_pointer.rs
+ * emit_pointer_from_local_field_key and emit_pointer_from_local_dynamic_field_load): a load at a place known here
+ * forwards the handle stored there; a load at a run-time index forwards the one handle every place it can read holds
+ * (the translator selects between different ones: not ported, refused); a load that may read another pointer beside a
+ * handle, or a store this cannot place, is refused. */
+struct air_local_loc {
+   LLVMValueRef root;     /* the alloca */
+   uint64_t off;          /* the constant part of the byte offset */
+   uint64_t stride;       /* dynamic: the run-time index's stride in bytes */
+   uint64_t count;        /* dynamic: how many elements it ranges over (0: not bounded by an array) */
+   LLVMValueRef index;    /* dynamic: the run-time index */
+   bool dynamic;
+};
+
+/* the place p points to in a local object: through casts and GEPs whose indices are constants but for at most one */
+static bool
+air_local_loc(struct air_tr *t, LLVMValueRef p, struct air_local_loc *loc)
+{
+   memset(loc, 0, sizeof *loc);
+   uint64_t off = 0;
+   for (unsigned k = 0; p && k < 32; k++) {
+      const bool cexpr = L.LLVMIsAConstantExpr(p) != NULL;
+      const int op = cexpr ? (int)L.LLVMGetConstOpcode(p) : L.LLVMIsAInstruction(p) ? (int)L.LLVMGetInstructionOpcode(p) : 0;
+      if (op == OP_ALLOCA && !cexpr) {
+         loc->root = p;
+         loc->off = off;
+         return true;
+      }
+      if (op == OP_BITCAST || op == OP_ADDRSPACECAST) {
+         p = L.LLVMGetOperand(p, 0);
+         continue;
+      }
+      if (op != OP_GEP)
+         return false;
+      LLVMTypeRef ty = L.LLVMGetGEPSourceElementType(p);
+      const int n = L.LLVMGetNumOperands(p);
+      for (int i = 1; i < n; i++) {
+         LLVMValueRef ix = L.LLVMGetOperand(p, i);
+         const bool c = L.LLVMIsAConstantInt(ix) != NULL;
+         const long long v = c ? L.LLVMConstIntGetSExtValue(ix) : 0;
+         uint64_t stride, count = 0;
+         LLVMTypeRef next = ty;
+         if (i > 1 && L.LLVMGetTypeKind(ty) == TY_STRUCT) {
+            if (!c || v < 0)
+               return false;
+            off += L.LLVMOffsetOfElement(t->layout, ty, (unsigned)v);
+            ty = L.LLVMStructGetTypeAtIndex(ty, (unsigned)v);
+            continue;
+         }
+         if (i > 1 && L.LLVMGetTypeKind(ty) == TY_ARRAY) {
+            next = L.LLVMGetElementType(ty);
+            count = L.LLVMGetArrayLength2(ty);
+         } else if (i > 1 && L.LLVMGetTypeKind(ty) == TY_VECTOR) {
+            next = L.LLVMGetElementType(ty);
+            count = L.LLVMGetVectorSize(ty);
+         } else if (i > 1)
+            return false;
+         stride = L.LLVMABISizeOfType(t->layout, next);
+         if (c)
+            off += (uint64_t)v * stride;
+         else if (loc->dynamic)
+            return false;   /* two run-time indices */
+         else {
+            loc->dynamic = true;
+            loc->stride = stride;
+            loc->count = count;
+            loc->index = ix;
+         }
+         ty = next;
+      }
+      p = L.LLVMGetOperand(p, 0);
+   }
+   return false;
+}
+
+/* whether a pointer-sized access at b may read what one at a wrote (8 bytes each) */
+static bool
+air_local_overlap(const struct air_local_loc *a, const struct air_local_loc *b)
+{
+   if (a->dynamic && b->dynamic)
+      return true;
+   if (!a->dynamic && !b->dynamic)
+      return a->off < b->off + 8 && b->off < a->off + 8;
+   const struct air_local_loc *d = a->dynamic ? a : b, *f = a->dynamic ? b : a;
+   if (!d->stride)
+      return true;
+   for (uint64_t i = 0; d->count ? i < d->count : i < 4096; i++) {
+      const uint64_t o = d->off + i * d->stride;
+      if (o >= f->off + 8)
+         break;
+      if (f->off < o + 8)
+         return true;
+   }
+   return false;
+}
+
+struct air_lstore { struct air_local_loc loc; LLVMValueRef value; bool placed; };
+
+/* every store of a pointer into a local object, and the objects a memcpy, a memmove or a call may write */
+static void
+air_lstores_read(struct air_tr *t)
+{
+   t->lstores_read = true;
+   t->ltainted = _mesa_pointer_hash_table_create(t->mem);
+   for (LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(t->function); bb; bb = L.LLVMGetNextBasicBlock(bb)) {
+      for (LLVMValueRef i = L.LLVMGetFirstInstruction(bb); i; i = L.LLVMGetNextInstruction(i)) {
+         const int op = (int)L.LLVMGetInstructionOpcode(i);
+         if (op == OP_STORE && L.LLVMGetTypeKind(L.LLVMTypeOf(L.LLVMGetOperand(i, 0))) == TY_POINTER) {
+            struct air_lstore r = { .value = L.LLVMGetOperand(i, 0) };
+            r.placed = air_local_loc(t, L.LLVMGetOperand(i, 1), &r.loc);
+            if (r.placed)
+               util_dynarray_append(&t->lstores, r);
+            continue;
+         }
+         if (op == OP_CALL) {
+            /* a call that is handed a local object (memcpy and its siblings, a helper left uninlined) may write a
+             * pointer, or a copy of a placeholder, anywhere in it */
+            const unsigned n = L.LLVMGetNumArgOperands(i);
+            LLVMValueRef callee = L.LLVMGetCalledValue(i);
+            const char *name = callee && L.LLVMIsAFunction(callee) ? air_name(callee, NULL) : "";
+            if (air_starts(name, "llvm.lifetime.") || air_starts(name, "llvm.experimental.noalias.scope.decl"))
+               continue;
+            for (unsigned a = 0; a < n; a++) {
+               struct air_local_loc l;
+               if (L.LLVMGetTypeKind(L.LLVMTypeOf(L.LLVMGetOperand(i, a))) == TY_POINTER &&
+                   air_local_loc(t, L.LLVMGetOperand(i, a), &l) && !(air_starts(name, "llvm.memcpy.") && a == 1) &&
+                   !(air_starts(name, "llvm.memmove.") && a == 1))
+                  _mesa_hash_table_insert(t->ltainted, l.root, (void *)1);
+            }
+         }
+      }
+   }
+}
+
+/* A pointer loaded from a local object (inst, through p): true when this decided it (the handle forwarded); false: the
+ * load reads the object as before (no handle can be what it reads). Refuses what it cannot decide. */
+static bool
+air_local_handle_load(struct air_tr *t, LLVMValueRef inst, LLVMValueRef p)
+{
+   struct air_local_loc at;
+   if (!air_local_loc(t, p, &at))
+      return false;
+   if (!t->lstores_read)
+      air_lstores_read(t);
+   struct air_val *handle = NULL;
+   LLVMValueRef hv = NULL;
+   unsigned handles = 0, others = 0, unknown = 0;
+   /* a load at a run-time index: the handle each element holds (the translator's selection, by index) */
+   struct { uint64_t element; struct air_val *v; } at_el[16];
+   unsigned nel = 0;
+   bool placeable = at.dynamic && at.stride && (!at.count || at.count <= 16);
+   util_dynarray_foreach(&t->lstores, struct air_lstore, r) {
+      if (r->loc.root != at.root || !air_local_overlap(&r->loc, &at))
+         continue;
+      struct hash_entry *e = _mesa_hash_table_search(t->values, r->value);
+      struct air_val *v = e ? e->data : (L.LLVMIsAGlobalVariable(r->value) || L.LLVMIsAConstantPointerNull(r->value) || L.LLVMIsAUndefValue(r->value) ||
+                                    L.LLVMIsAConstantExpr(r->value)) ? air_get(t, r->value) : NULL;
+      if (!v)
+         unknown++;   /* a value not made yet (a store later in the layout than this load) */
+      else if ((v->kind == AIR_TEXTURE || v->kind == AIR_SAMPLER) && !v->def) {
+         if (r->loc.dynamic)
+            unsupported(t, "a texture or sampler handle stored at a run-time place of a local object");
+         if (hv && hv != r->value)
+            handles = 2;   /* two different handles may be read here */
+         else if (!handles)
+            handles = 1;
+         hv = r->value;
+         handle = v;
+         if (placeable && r->loc.off >= at.off && (r->loc.off - at.off) % at.stride == 0 && nel < ARRAY_SIZE(at_el)) {
+            at_el[nel].element = (r->loc.off - at.off) / at.stride;
+            at_el[nel++].v = v;
+         } else
+            placeable = false;
+      } else
+         others++;
+   }
+   const bool tainted = t->ltainted && _mesa_hash_table_search(t->ltainted, at.root);
+   if (!handles && !unknown)
+      return false;
+   if (others || unknown || tainted)
+      unsupported(t, "a texture or sampler handle loaded from a local object where another pointer%s may be read instead",
+                  tainted ? " (a copy or a call writes into the object)" : unknown ? " (a store this does not see yet)" : "");
+   if (handles == 2) {
+      /* textures at a run-time index: a choice of them by the index, as the translator selects (the element of the
+       * lowest index stored first, then each other element's when the index names it: an index no store names reads
+       * the first) */
+      if (!placeable || nel < 2)
+         unsupported(t, "a run-time choice of texture or sampler handles kept in a local object at places this does not follow");
+      for (unsigned i = 1; i < nel; i++)
+         for (unsigned j = i; j > 0 && at_el[j - 1].element > at_el[j].element; j--) {
+            const uint64_t e = at_el[j].element; struct air_val *v = at_el[j].v;
+            at_el[j] = at_el[j - 1]; at_el[j - 1].element = e; at_el[j - 1].v = v;
+         }
+      struct air_texchoice *ch = rzalloc(t->mem, struct air_texchoice);
+      nir_def *idx = air_def(t, at.index), *arm = NULL;
+      for (unsigned i = 0; i < nel; i++) {
+         struct air_val *v = at_el[i].v;
+         if (v->kind != AIR_TEXTURE || ((struct air_texture *)v->res)->absent)
+            unsupported(t, "a run-time choice of sampler handles, or of a texture a function constant leaves out, kept in a "
+                        "local object");
+         unsigned j = 0;
+         while (j < ch->n && ch->arm[j] != v->res)
+            j++;
+         if (j == ch->n) {
+            if (ch->n >= AIR_CHOICE_ARMS)
+               unsupported(t, "a choice among more than %u texture handles", AIR_CHOICE_ARMS);
+            ch->arm[ch->n++] = v->res;
+         }
+         nir_def *a = nir_imm_int(&t->b, (int)j);
+         arm = !arm ? a : nir_bcsel(&t->b, nir_ieq_imm(&t->b, idx, (int64_t)at_el[i].element), a, arm);
+      }
+      struct air_val *r = air_make(t, arm, AIR_TEXCHOICE, 1);
+      r->res = ch;
+      air_set_val(t, inst, r);
+      return true;
+   }
+   air_set_val(t, inst, handle);
+   return true;
+}
+
 static void
 air_instruction(struct air_tr *t, LLVMValueRef inst)
 {
@@ -14266,6 +14496,9 @@ air_instruction(struct air_tr *t, LLVMValueRef inst)
    }
    case OP_LOAD: {
       struct air_val *p = air_get(t, L.LLVMGetOperand(inst, 0));
+      /* round 31: a handle kept in a local object (round 15's placeholder) forwarded, not read as a handle word */
+      if (p->kind == AIR_SCRATCH && L.LLVMGetTypeKind(lty) == TY_POINTER && air_local_handle_load(t, inst, L.LLVMGetOperand(inst, 0)))
+         return;
       air_load(t, inst, p, lty, L.LLVMGetAlignment(inst));
       return;
    }
@@ -20854,8 +21087,14 @@ air_rf_refined_access(struct air_tr *t, uint32_t param, const char *access)
     * so the plugin takes the frontend's. Not measured: a text the inliner runs on where a helper on the way is not
     * internal (try_inline leaves that call, and the name, in the entry); that one still takes the translator's
     * reflection (NVMTL_AIR_NIR_RES_REFLECT_ACCESS) */
-   if ((m & AIR_RF_DEAD) && !(m & AIR_RF_READNONE) && t->rf_inliner && !(m & AIR_RF_SPLICED))
-      t->rf_access_unsure = true;
+   /* round 31: that text is a link's (the linked functions are not internal: the effect RenderBox's custom fragments hand
+    * their custom_args to, a visible function table's functions), and the case is decided here too: try_inline leaves
+    * the call to a helper that is not internal, so the parameter's name stays in the entry's text and the translator's
+    * refine_buffer_access_from_entry reads the attributes or the metadata, as for a used parameter, which is the
+    * reading below. Measured against the translator's reflection on the linked texts (w41: tools/air-nir/linkm.sh with
+    * NVMTL_AIR_NIR_REFL_CHECK=1, the cards r_k31_*): equal. The plugin asked the translator for it (3.0.53 called a null
+    * pointer there when nothing had opened the translator's library: SecurityAgent); it no longer does
+    * (NVMTL_AIR_NIR_RES_REFLECT_ACCESS is not set). */
    /* round 25: the frontend's own reading (air_rf_dead_param), "Unused" where the translator's inliner splices the
     * helpers it is passed through (air_rf_dead_spliced) */
    if (!(m & AIR_RF_USED) || (m & AIR_RF_READNONE) || ((m & AIR_RF_DEAD) && (m & AIR_RF_SPLICED)))
@@ -23318,6 +23557,7 @@ nvmtl_air_to_nir_v1(void *device, const struct nvmtl_air_nir_request *req, struc
    util_dynarray_init(&t->ab_samps, t);
    util_dynarray_init(&t->ab_fields, t);
    util_dynarray_init(&t->heap_vars, t);
+   util_dynarray_init(&t->lstores, t);
    /* round 26: the experimental mode and the validation without an oracle (version 15) */
    t->no_oracle = (req->flags & NVMTL_AIR_NIR_NO_ORACLE) != 0;
    t->nc_on = t->no_oracle || (req->flags & NVMTL_AIR_NIR_VALIDATE);

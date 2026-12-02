@@ -29,6 +29,13 @@ static char kNVMTLMeshInfo;
 static char kNVMTLMeshBinds;
 // defined in NVMTLLibraryLoad.m
 static int nvmtl_xlate_ready(void);
+// round 31: the calls into the translator's library (NVMTLLibraryLoad.m): each opens it first and refuses plainly without it
+static int xl_lower_mesh2(const char *, const char *, const char *, const char *, uint32_t, uint32_t,
+    uint8_t **, size_t *, uint8_t **, size_t *, uint8_t **, size_t *, uint32_t *, char *, size_t);
+static int xl_lower_mesh3(const char *, const char *, const char *, const char *, uint32_t, uint32_t,
+    const uint32_t *, const uint32_t *, const uint8_t *const *, size_t,
+    uint8_t **, size_t *, uint8_t **, size_t *, uint8_t **, size_t *, uint32_t *, char *, size_t);
+static void xl_free(uint8_t *p, size_t n);
 // round 29 (nvmtl_no_translator.h): NVMTL_AIR_NIR_NO_TRANSLATOR=1 in a development plugin blocks every entry into the
 // translator a function causes; nvmtl_ntx_blocked says it once per function and entry and answers 1 (the caller fails as
 // the translator's refusal would). stage and name may be nil: then the context's (nvmtl_ntx_context), else the AIR's.

@@ -64,12 +64,17 @@ static inline int nvmtl_ntx_first(struct nvmtl_ntx_seen *s, const char *entry, c
     return 1;
 }
 
-/* The log line: tabs and newlines in a field become spaces so a line is always five fields */
-static inline size_t nvmtl_ntx_line(char *out, size_t cap, const char *entry, const char *stage, const char *name, const char *why)
+/* The log line: tabs and newlines in a field become spaces so a line is always five fields. Round 31: the production
+   path's measure (the switch off) says each entry into the translator actually called, once per function and entry, as
+   "TRANSLATOR-CALL<TAB>entry<TAB>stage<TAB>function<TAB>why" (nvmtl_ntx_line_tag with that tag). */
+#define NVMTL_NTX_TAG_BLOCKED "NO-TRANSLATOR"
+#define NVMTL_NTX_TAG_CALLED  "TRANSLATOR-CALL"
+static inline size_t nvmtl_ntx_line_tag(char *out, size_t cap, const char *tag, const char *entry, const char *stage,
+                                        const char *name, const char *why)
 {
     if (!cap) return 0;
-    const char *f[5] = { "NO-TRANSLATOR", entry ? entry : "?", stage && *stage ? stage : "-", name && *name ? name : "?",
-                         why && *why ? why : "no reason given" };
+    const char *f[5] = { tag ? tag : NVMTL_NTX_TAG_BLOCKED, entry ? entry : "?", stage && *stage ? stage : "-",
+                         name && *name ? name : "?", why && *why ? why : "no reason given" };
     size_t at = 0;
     for (int i = 0; i < 5; i++) {
         if (i && at + 1 < cap) out[at++] = '\t';
@@ -77,6 +82,10 @@ static inline size_t nvmtl_ntx_line(char *out, size_t cap, const char *entry, co
     }
     out[at] = 0;
     return at;
+}
+static inline size_t nvmtl_ntx_line(char *out, size_t cap, const char *entry, const char *stage, const char *name, const char *why)
+{
+    return nvmtl_ntx_line_tag(out, cap, NVMTL_NTX_TAG_BLOCKED, entry, stage, name, why);
 }
 
 #endif

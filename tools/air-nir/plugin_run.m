@@ -1692,6 +1692,132 @@ run_render_test(const struct rtest *t)
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
 @end
 
+
+/* ---- round 31, PLUGIN_RUN_LINKM=<file>: linked functions made as the plugin makes them ------------------------------ */
+/* Each line "library<TAB>function<TAB>linked library<TAB>function[,function...][<TAB>index=hex,index=hex...]": the
+ * function made from its .metallib (with those constant values: one byte a bool, 2 a ushort, 4 a uint, 12 an int3, 16 a
+ * uint4), the linked functions from theirs, and the plugin's own link of them (its nvmtl_link_stage, which a pipeline's
+ * creation calls first: the production path, no switch; nothing is drawn or dispatched). One line each:
+ * "LINKM<TAB>function<TAB>linked<TAB>ok|why". The measure reads the driver log's TRANSLATOR-CALL lines for them
+ * (tools/air-nir/independence.py log). A path that does not begin with '/' is AIRDIR's. */
+static id<MTLFunction>
+linkm_function(const char *lib_path, const char *name, const char *consts, char *why, size_t why_n)
+{
+   char path[1024];
+   snprintf(path, sizeof path, "%s%s%s", lib_path[0] == '/' ? "" : air_dir, lib_path[0] == '/' ? "" : "/", lib_path);
+   NSError *e = nil;
+   id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&e];
+   if (!lib) {
+      snprintf(why, why_n, "no library %s: %s", path, e.localizedDescription.UTF8String ?: "?");
+      return nil;
+   }
+   id<MTLFunction> f = nil;
+   if (consts && *consts) {
+      MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+      char *list = strdup(consts), *save = NULL;
+      for (char *tok = strtok_r(list, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+         char *eq = strchr(tok, '=');
+         uint8_t bytes[16] = { 0 };
+         size_t n = 0;
+         if (!eq)
+            continue;
+         for (const char *h = eq + 1; h[0] && h[1] && n < sizeof bytes; h += 2) {
+            unsigned b = 0;
+            sscanf(h, "%2x", &b);
+            bytes[n++] = (uint8_t)b;
+         }
+         const MTLDataType ty = n == 1 ? MTLDataTypeBool : n == 2 ? MTLDataTypeUShort : n == 12 ? MTLDataTypeInt3 :
+                                n == 16 ? MTLDataTypeUInt4 : MTLDataTypeUInt;
+         [cv setConstantValue:bytes type:ty atIndex:(NSUInteger)strtoul(tok, NULL, 10)];
+      }
+      free(list);
+      f = [lib newFunctionWithName:@(name) constantValues:cv error:&e];
+      [cv release];
+   } else
+      f = [lib newFunctionWithName:@(name)];
+   if (!f)
+      snprintf(why, why_n, "no function %s in %s%s%s", name, path, e ? ": " : "", e ? e.localizedDescription.UTF8String : "");
+   [lib release];
+   return f;
+}
+
+static int
+run_linkm(const char *plugin, const char *list)
+{
+   void *h = dlopen(plugin, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+   id<MTLFunction> (*link_stage)(id<MTLFunction>, MTLLinkedFunctions *, NSArray *, NSError **) =
+      h ? (id<MTLFunction> (*)(id<MTLFunction>, MTLLinkedFunctions *, NSArray *, NSError **))dlsym(h, "nvmtl_link_stage") : NULL;
+   if (!link_stage) {
+      fprintf(stderr, "plugin_run: the plugin has no nvmtl_link_stage\n");
+      return 2;
+   }
+   FILE *f = fopen(list, "r");
+   if (!f) {
+      fprintf(stderr, "plugin_run: cannot read %s\n", list);
+      return 2;
+   }
+   char line[4096];
+   unsigned ok = 0, refused = 0;
+   while (fgets(line, sizeof line, f)) {
+      line[strcspn(line, "\r\n")] = 0;
+      if (!line[0] || line[0] == '#')
+         continue;
+      char *field[5] = { 0 };
+      unsigned nf = 0;
+      for (char *q = line; nf < 5; nf++) {
+         field[nf] = q;
+         char *tab = strchr(q, '\t');
+         if (!tab) { nf++; break; }
+         *tab = 0;
+         q = tab + 1;
+      }
+      if (nf < 4) {
+         printf("LINKM\t%s\t-\tbad line\n", field[0]);
+         refused++;
+         continue;
+      }
+      char why[1024] = "";
+      @autoreleasepool {
+         id<MTLFunction> fn = linkm_function(field[0], field[1], nf > 4 ? field[4] : NULL, why, sizeof why);
+         NSMutableArray *cands = [NSMutableArray array];
+         char *names = strdup(field[3]), *save = NULL;
+         for (char *c = strtok_r(names, ",", &save); c && fn; c = strtok_r(NULL, ",", &save)) {
+            id<MTLFunction> cf = linkm_function(field[2], c, NULL, why, sizeof why);
+            if (!cf) { [fn release]; fn = nil; break; }
+            [cands addObject:cf];
+            [cf release];
+         }
+         free(names);
+         if (fn) {
+            MTLLinkedFunctions *lf = [MTLLinkedFunctions linkedFunctions];
+            lf.functions = cands;
+            NSError *e = nil;
+            id<MTLFunction> linked = link_stage(fn, lf, nil, &e);
+            if (linked)
+               ok++;
+            else {
+               snprintf(why, sizeof why, "the link refused: %s", e.localizedDescription.UTF8String ?: "?");
+               refused++;
+            }
+            [fn release];
+         } else
+            refused++;
+      }
+      printf("LINKM\t%s\t%s\t%s\n", field[1], field[3], why[0] ? why : "ok");
+      fflush(stdout);
+   }
+   fclose(f);
+   printf("linkm: %u linked, %u not\n", ok, refused);
+   {
+      const char *xl = NULL;
+      for (uint32_t i = 0; i < _dyld_image_count() && !xl; i++)
+         if (_dyld_get_image_name(i) && strstr(_dyld_get_image_name(i), "libnvmtl_translate"))
+            xl = _dyld_get_image_name(i);
+      printf("translator library: %s%s\n", xl ? "loaded " : "not loaded", xl ? xl : "");
+   }
+   return refused ? 1 : 0;
+}
+
 int
 main(int argc, char **argv)
 { @autoreleasepool {
@@ -1796,6 +1922,8 @@ main(int argc, char **argv)
    }
    queue = [dev newCommandQueue];
    printf("device %s, NVMTL_AIR_NIR=%s, corrupt %d\n", dev.name.UTF8String, getenv("NVMTL_AIR_NIR") ?: "unset", corrupt);
+   if (getenv("PLUGIN_RUN_LINKM"))
+      return run_linkm(argv[1], getenv("PLUGIN_RUN_LINKM"));
 
    unsigned pass = 0, fail = 0, skipped = 0;
    for (unsigned i = 0; i < sizeof tests / sizeof *tests; i++) {

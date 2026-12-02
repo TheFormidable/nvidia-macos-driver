@@ -2640,6 +2640,52 @@ rls_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k31_link (round 31): a buffer handed only to a linked visible function that does not read it ------------- */
+
+static void
+rk31l_setup(struct rrun *r)
+{
+   rt_setup(r);
+   static const uint8_t args[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+   r->fbuf[3] = rbuf(args, sizeof args);
+}
+
+static bool
+rk31l_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         /* uv * 2 - 0.5 at the pixel's centre, in texels (never on a texel edge), sampled nearest with repeat */
+         const float tx = (px_u(px) * 2 - 0.5f) * 16, ty = (px_w(py) * 2 - 0.5f) * 16;
+         const int x = (int)floorf(tx), y = (int)floorf(ty);
+         float want[4];
+         for (unsigned c = 0; c < 4; c++)
+            want[c] = rls_texel(r, x, y, c, true);
+         if (!rwant(r, 0, px, py, want, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
+/* ---- r_k31_choice (round 31): two textures in a linked effect's local layers, the one a run-time index picks ------ */
+
+static bool
+rk31c_check(struct rrun *r)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++) {
+         /* uv * 2 - 0.5 at the pixel's centre, in texels (never on a texel edge), nearest with repeat, of texture px & 1 */
+         const float tx = (px_u(px) * 2 - 0.5f) * 16, ty = (px_w(py) * 2 - 0.5f) * 16;
+         const int x = (((int)floorf(tx) % 16) + 16) % 16, y = (((int)floorf(ty) % 16) + 16) % 16;
+         float want[4];
+         for (unsigned c = 0; c < 4; c++)
+            want[c] = r->texn[px & 1u][(y * 16 + x) * 4 + c] / 255.0f;
+         if (!rwant(r, 0, px, py, want, 4, 1e-6f))
+            return false;
+      }
+   return true;
+}
+
 /* ---- r_handlechoice: a texture call through a phi of argument handles chosen by a known value ------------------- */
 
 static void
@@ -4088,6 +4134,18 @@ static const struct rtest rtests[] = {
      rlc_check, "1e-5; a linked visible function whose module runs its own static initializer: the linked text gives "
      "@llvm.global_ctors twice, differently, and both initializers run (round 15)", false, false, "r_linkctor_fx", "rlc_fx",
      .road = true },
+   { "r_k31_link", "r_k31", "rk31l_vs", "rk31l_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk31l_setup,
+     rk31l_check, "exact; a buffer handed only to a linked visible function that does not read it, the effect keeping its "
+     "texture in a local object: RenderBox's custom effect fragment's shape, whose reflection 3.0.53 asked the translator "
+     "for (round 31)", false, false, "r_k31_fx", "rk31l_fx", .road = true },
+   { "r_k31_linkmd", "r_k31", "rk31l_vs", "rk31l_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk31l_setup,
+     rk31l_check, "exact; r_k31_link with its effect built as Metal builds it: the linked text names metadata nodes of the "
+     "effect's module (!tbaa) that it does not define, which LLVM's parser refused (the SPIR-V road) before round 31",
+     false, false, "r_k31md_fx", "rk31l_fx", .road = true },
+   { "r_k31_choice", "r_k31", "rk31l_vs", "rk31c_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rhc_setup,
+     rk31c_check, "exact; two textures kept in a linked effect's local array of layers, sampled at a run-time index: the "
+     "road read the index's element as a handle word (heap slot 0, a wrong texture with no refusal) before round 31",
+     false, false, "r_k31c_fx", "rk31c_fx", .road = true },
    { "r_k16", "r_k16", "rk16_vs", "rk16_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk16_setup,
      rk16_check, "1e-6; a vertex helper's buffer read at an index of [[vertex_id]] and [[instance_id]], a fragment's byte "
      "read at an index of [[position]] through floor, min and a conversion: the translator keeps neither, and with "

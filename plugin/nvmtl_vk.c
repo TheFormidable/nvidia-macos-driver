@@ -5967,8 +5967,8 @@ static NSData *nvmtl_address_shader_g_uncached(const void *data, size_t len, uin
         // storage buffer. The descriptor path serves such a module as it did before the table became a Uniform block;
         // only the table has to move with it.
         uint8_t *out = NULL; size_t n = 0; char err[512] = {0};
-        if (xlate_to_uniform && !xlate_to_uniform(d.bytes, d.length, &out, &n, err, sizeof err)) {
-            NSData *moved = [NSData dataWithBytes:out length:n]; xlate_free(out, n);
+        if (xlate_to_uniform && !xl_to_uniform(d.bytes, d.length, &out, &n, err, sizeof err)) {
+            NSData *moved = [NSData dataWithBytes:out length:n]; xl_free(out, n);
             if (!nvmtl_spirv_ssbo_table(moved.bytes, moved.length)) {
                 const unsigned long long k = atomic_fetch_add(&g_g1_descriptors, 1) + 1;
                 if (k <= 16 || !(k & (k - 1))) nvlog("G1: a module address lowering refused keeps its buffer descriptors; its table at 640 moved to a Uniform block (%llu so far)", k);
@@ -6002,14 +6002,14 @@ static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t fl
     uint8_t *out = NULL; size_t n = 0; char err[512] = {0};
     const int ubo = nvmtl_table_ubo();
     const int ex = xlate_lower_ex && (nvmtl_align_guard_on() || ubo);
-    if (ex ? xlate_lower_ex(data, len, flags | (ubo ? 2u : 0u), &out, &n, info, err, sizeof err) : xlate_lower(data, len, &out, &n, err, sizeof err)) {
+    if (ex ? xl_lower_ex(data, len, flags | (ubo ? 2u : 0u), &out, &n, info, err, sizeof err) : xl_lower(data, len, &out, &n, err, sizeof err)) {
         if (info) memset(info, 0, 4 * sizeof *info);
         if (said++ < 40) nvlog("address lowering REFUSED, shader kept as-is: %s", err);
         g_nvmtl_lowering_refused = 1;
         return nvmtl_safe_physical_shader(data, len);
     }
     if (info && !nvmtl_align_guard_on()) memset(info, 0, 4 * sizeof *info);
-    NSData *result = nvmtl_safe_physical_shader(out, n); xlate_free(out, n); return result;
+    NSData *result = nvmtl_safe_physical_shader(out, n); xl_free(out, n); return result;
 }
 static NSData *nvmtl_address_shader(const void *data, size_t len) {
     uint32_t info[4];
@@ -6671,9 +6671,9 @@ void nvmtl_vk_pipeline_try_gl_uniform(const void *vs, size_t vn, const void *fs,
         if (nvmtl_ntx_blocked(NVMTL_NTX_LOWER, nil, nil, @"a GL program's uniform buffer promoted in its SPIR-V", nil)) continue;
         NSData *prepared = nvmtl_preserve_readonly_metadata(original[stage]);
         uint8_t *bytes = NULL; size_t size = 0; char error[256] = {0};
-        if (!xlate_promote_uniform(prepared.bytes, prepared.length, index[stage], g_cbuf_limit,
+        if (!xl_promote_uniform(prepared.bytes, prepared.length, index[stage], g_cbuf_limit,
                                   &bytes, &size, &extents[stage], error, sizeof error)) {
-            modules[stage] = [NSData dataWithBytes:bytes length:size]; xlate_free(bytes, size);
+            modules[stage] = [NSData dataWithBytes:bytes length:size]; xl_free(bytes, size);
             slots[stage] = index[stage] + 1;
         } else {
             nvlog("uniform-cbuf: %s slot %u stays physical: %s", stage ? "fragment" : "vertex", index[stage], error);

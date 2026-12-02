@@ -42,6 +42,7 @@ for f in "$HERE"/metal/*.metal "$HERE"/metal-render/*.metal; do
   n=$(basename "$f" .metal); flags=
   [ "$n" = fmath_precise ] && flags=-fno-fast-math
   [ "$n" = r_handlechoice ] && flags=-O0   # the choice of handles stays a switch on a literal, as Apple's GL leaves it
+  [ "$n" = r_k31_fx ] && flags=-fno-strict-aliasing   # round 31: no !tbaa in the effect (r_k31md_fx has them)
   xcrun -sdk macosx metal $flags -c -o "$OUT/air/$n.air" "$f" || { echo "plugin-run.sh: $n.metal does not compile" >&2; exit 2; }
   xcrun -sdk macosx metallib -o "$OUT/air/$n.metallib" "$OUT/air/$n.air" || { echo "plugin-run.sh: $n.metallib not made" >&2; exit 2; }
 done
@@ -95,5 +96,26 @@ if [ -n "${PLUGIN_RUN_EXTRA_AIR:-}" ]; then cp "$PLUGIN_RUN_EXTRA_AIR"/*.metalli
 clang -O1 -fno-objc-arc -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-missing-field-initializers \
   -I"$ROOT/nvk/air" -I"$VKINC" -framework Foundation -framework Metal -framework IOKit \
   -o "$OUT/plugin_run" "$HERE/plugin_run.m" || { echo "plugin-run.sh: plugin_run does not build" >&2; exit 2; }
+# round 31: PLUGIN_RUN_LINKM=<list>: the linked functions' measure instead of the tests (plugin_run.m run_linkm, the
+# plugin's own nvmtl_link_stage, the production path): metal-linkm's effects compiled beside the tests, then each line of
+# the list in a process of its own (cold: its own caches, the translator's library not yet opened) in OUTDIR/linkm/<n>/;
+# one line each here, "linkm <n> rc=<rc> <function> <linked> <ok or why>" (rc 139: the process crashed). Exit: the
+# highest rc other than 0 and 1.
+if [ -n "${PLUGIN_RUN_LINKM:-}" ]; then
+  for f in "$HERE"/metal-linkm/*.metal; do
+    n=$(basename "$f" .metal)
+    xcrun -sdk macosx metal -c -o "$OUT/air/$n.air" "$f" && xcrun -sdk macosx metallib -o "$OUT/air/$n.metallib" "$OUT/air/$n.air" ||
+      { echo "plugin-run.sh: $n.metal not made" >&2; exit 2; }
+  done
+  i=0; rc=0
+  while IFS= read -r line; do
+    case "$line" in ''|'#'*) continue;; esac
+    i=$((i+1)); d="$OUT/linkm/$i"; mkdir -p "$d"; printf '%s\n' "$line" > "$d/list.txt"
+    PLUGIN_RUN_LINKM="$d/list.txt" "$OUT/plugin_run" "$B/MacOS/NVMTLDriver" "$NVK" "$OUT/air" "$d" > "$d/out.txt" 2>&1; r=$?
+    echo "linkm $i rc=$r $(grep '^LINKM' "$d/out.txt" | cut -f2- | tr '\t' ' ')"
+    [ $r -le 1 ] || [ $r -le $rc ] || rc=$r
+  done < "$PLUGIN_RUN_LINKM"
+  exit $rc
+fi
 # every pipeline is compiled (plugin_run turns Mesa's disk cache off), and the caches are OUTDIR's
 "$OUT/plugin_run" "$B/MacOS/NVMTLDriver" "$NVK" "$OUT/air" "$OUT" "$@"

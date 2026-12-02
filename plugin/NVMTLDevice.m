@@ -3656,12 +3656,12 @@ static NVMTLFunction *nvmtl_mesh_stage_function(NSString *ll, NSString *stage, N
         }
         uint8_t *oo = NULL, *ko = NULL, *vo = NULL; size_t on = 0, kn = 0, vn = 0; char e[1024] = {0};
         const int lr = xlate_lower_mesh3
-            ? xlate_lower_mesh3(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
+            ? xl_lower_mesh3(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
                                 mode, cap, fcidx, fcsz, fcpay, nfc, &oo, &on, &ko, &kn, &vo, &vn, lay, e, sizeof e)
-            : xlate_lower_mesh2(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
+            : xl_lower_mesh2(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
                                 mode, cap, &oo, &on, &ko, &kn, &vo, &vn, lay, e, sizeof e);
         if (lr != 0 || !ko || !vo || (mode == 1 && !oo)) {
-            if (oo) xlate_free(oo, on); if (ko) xlate_free(ko, kn); if (vo) xlate_free(vo, vn);
+            if (oo) xl_free(oo, on); if (ko) xl_free(ko, kn); if (vo) xl_free(vo, vn);
             *why = [NSString stringWithFormat:@"\"%@\"%@ did not lower (mode %u): %s", mf->_fname, of ? [NSString stringWithFormat:@" behind \"%@\"", of->_fname] : @"", mode, e[0] ? e : "no reason given"];
             return nil;
         }

@@ -588,5 +588,26 @@ with tempfile.TemporaryDirectory() as d:
             r.returncode == 0)
         if r.returncode: print(r.stdout[-1500:])
 
+# round 31: no call into the translator's library without the library opened first (tools/check_xlate_guards.py: every
+# call through one of its function pointers is an xl_* wrapper's, each opens the library and tests the pointer), and the
+# linked text's optimization hints dropped before the frontend reads it (plugin/nvmtl_link_hints.h, tools/test_link_hints.c)
+g = subprocess.run([sys.executable, str(root / 'tools/check_xlate_guards.py'), str(root / 'plugin')], stdout=subprocess.PIPE,
+                   stderr=subprocess.STDOUT, text=True)
+arm("every call into the translator's library opens it first and refuses plainly without it: " +
+    (g.stdout.strip().splitlines() or ['?'])[0], g.returncode == 0)
+if g.returncode: print(g.stdout[-1500:])
+arm("nvmtl_link_stage drops the linked text's optimization hints (their metadata numbers are their modules')",
+    'nvmtl_link_hints_dropped(lt, strlen(lt), &clean, &cn, &dropped)' in src["plugin/NVMTLLibraryLoad.m"])
+with tempfile.TemporaryDirectory() as d:
+    exe = pathlib.Path(d) / 'lh'
+    b = subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', str(root / 'plugin'),
+                        str(root / 'tools/test_link_hints.c'), '-o', str(exe)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    arm('tools/test_link_hints.c builds without a warning', b.returncode == 0)
+    if b.returncode: print(b.stdout[-1500:])
+    else:
+        r = subprocess.run([str(exe)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        arm('a linked text\'s hints dropped: ' + (r.stdout.strip().splitlines() or ['?'])[-1], r.returncode == 0)
+        if r.returncode: print(r.stdout[-1500:])
+
 print('FAILED %d' % fails if fails else 'ok')
 sys.exit(1 if fails else 0)

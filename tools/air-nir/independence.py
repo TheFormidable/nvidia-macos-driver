@@ -9,7 +9,11 @@
 #       request of a function made without constants).
 #   independence.py log DRIVER.log...
 #       a development plugin's log with NVMTL_AIR_NIR_NO_TRANSLATOR=1 (plugin/nvmtl_no_translator.h): the functions it
-#       made or tried (NTX-FUNCTION lines) and every blocked entry (NO-TRANSLATOR lines), counted the same way.
+#       made or tried (NTX-FUNCTION lines) and every blocked entry (NO-TRANSLATOR lines), counted the same way. Round 31:
+#       a log of the production path (the switch off) the same way: each entry into the translator a development plugin
+#       actually called, once per function and entry (TRANSLATOR-CALL lines, the xl_* wrappers of NVMTLLibraryLoad.m),
+#       the entry "load" naming the function the translator's library was first opened for. A function counts as made
+#       with no translator call only when no such line names it.
 #   independence.py table OUT.tsv...
 #       the table of sweeps already run (their OUT.tsv).
 #   --json FILE (before the mode): the counts as JSON too.
@@ -157,11 +161,16 @@ def read_log(paths, name):
                 continue
             i = line.find("NO-TRANSLATOR\t")
             if i < 0:
+                i = line.find("TRANSLATOR-CALL\t")   # round 31: the production path's calls
+            if i < 0:
                 continue
             f = line[i:].rstrip("\n").split("\t")
             if len(f) < 5:
                 continue
             entry, stage, fn, why = f[1], f[2], f[3], "\t".join(f[4:])
+            if fn in ("-", "", "?") and entry != "load":
+                c.process["%s: no function named (%s)" % (entry, fold(why))] += 1
+                continue
             if entry == "load" and fn in ("-", ""):
                 # round 30: the place that asked for the library (named in the reason), not folded away
                 m = re.search(r"asked for by (\S+)", why)
