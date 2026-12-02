@@ -137,10 +137,6 @@ in NVK or NAK (raster order groups' ordering ticket, for one) is outside this mo
   variables after them; `alloca`s LLVM could not remove are fixed slots of scratch memory; constant tables
   (address-space-2 globals with a value) go into the shader's constant data.
 
-The design follows the one Stela showed works (an AIR-to-NIR compiler for NVK, GPL-2.0-or-later, read from its tree
-of 2026-11-22). No code of Stela is used: this tree is under PolyForm Noncommercial and ships NVK, so GPL code
-compiled into it could not be published.
-
 ## What it translates
 
 Compute kernels with: buffer arguments in address spaces 1 and 2 (and OpenCL's `air.constant`; since round 6 also one

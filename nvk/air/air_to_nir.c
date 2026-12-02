@@ -13,9 +13,8 @@
  * vkCreateGraphicsPipelines) through VkPipelineShaderStageNirCreateInfoMESA. The interface, and the descriptor and push-constant contract the result
  * reads, are in nvmtl_air_nir_abi.h.
  *
- * The design follows the one Stela (an AIR-to-NIR compiler for NVK, GPL) showed works: walk LLVM's CFG into
- * unstructured NIR and let nir_lower_goto_ifs structure it, phis through local variables that nir_lower_vars_to_ssa
- * folds back, pointers as plain addresses. None of Stela's code is used.
+ * The design: walk LLVM's CFG into unstructured NIR and let nir_lower_goto_ifs structure it, phis through local
+ * variables that nir_lower_vars_to_ssa folds back, pointers as plain addresses.
  *
  * Memory model:
  *   device and constant pointers   64-bit GPU addresses: a buffer argument's from the address table, then
