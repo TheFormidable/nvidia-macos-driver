@@ -246,3 +246,52 @@ kernel void rq_inst(instance_acceleration_structure accel [[buffer(0)]],
    o.pad[0] = o.pad[1] = o.pad[2] = 0xa5a5a5a5u;
    out[tid.y * p.width + tid.x] = o;
 }
+
+/* round 29: the query calls the two kernels above leave out, on the road since round 29 (air_rt_query): a candidate's
+ * distance against the ray's minimum, abort after a candidate (with accept-any), the world-space ray's getters, and the
+ * committed instance's transforms and object-space ray. pad[1] and pad[2] hold the kernel's own checks of those (the
+ * ray's own values; the transforms take the object-space ray back to the world's and the world's origin to the object's) */
+kernel void rq_more(instance_acceleration_structure accel [[buffer(0)]],
+                    device rt_out *out [[buffer(1)]],
+                    constant rt_params &p [[buffer(2)]],
+                    uint2 tid [[thread_position_in_grid]])
+{
+   if (tid.x >= p.width || tid.y >= p.height)
+      return;
+   const ray r = rt_ray(p, tid);
+   intersection_query<instancing, triangle_data> q(r, accel, p.mask, rt_qparams(p));
+   while (q.next()) {
+      if (q.get_candidate_intersection_type() != intersection_type::triangle)
+         continue;
+      if (q.get_candidate_triangle_distance() >= q.get_ray_min_distance())
+         q.commit_triangle_intersection();
+      if (p.any)
+         q.abort();
+   }
+   rt_out o;
+   const bool hit = q.get_committed_intersection_type() == intersection_type::triangle;
+   o.type = hit ? 1u : 0u;
+   o.distance = hit ? q.get_committed_distance() : 0.0f;
+   o.primitive_id = hit ? q.get_committed_primitive_id() : 0u;
+   o.geometry_id = hit ? q.get_committed_geometry_id() : 0u;
+   o.instance_id = hit ? q.get_committed_instance_id() : 0u;
+   o.user_instance_id = hit ? q.get_committed_user_instance_id() : 0u;
+   const float2 bc = hit ? q.get_committed_triangle_barycentric_coord() : float2(0.0f);
+   o.bu = bc.x;
+   o.bv = bc.y;
+   o.front = 0;
+   const bool ok1 = all(q.get_world_space_ray_origin() == r.origin) && all(q.get_world_space_ray_direction() == r.direction) &&
+                    q.get_ray_min_distance() == r.min_distance;
+   bool ok2 = true;
+   if (hit) {
+      const float4x3 o2w = q.get_committed_object_to_world_transform(), w2o = q.get_committed_world_to_object_transform();
+      const float3 oo = q.get_committed_ray_origin(), od = q.get_committed_ray_direction();
+      const float3 wo = o2w * float4(oo, 1.0f), wd = o2w * float4(od, 0.0f), back = w2o * float4(r.origin, 1.0f);
+      ok2 = all(abs(wo - r.origin) < 1e-3f) && all(abs(wd - r.direction) < 1e-3f) && all(abs(back - oo) < 1e-3f);
+   }
+   o.pad[0] = 0xa5a5a5a5u;
+   o.pad[1] = ok1 ? 0xa5a5a5a5u : 0xbad1u;
+   o.pad[2] = ok2 ? 0xa5a5a5a5u : 0xbad2u;
+   out[tid.y * p.width + tid.x] = o;
+}
+

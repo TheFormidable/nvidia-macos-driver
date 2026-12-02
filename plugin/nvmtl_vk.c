@@ -5983,6 +5983,8 @@ _Thread_local int g_nvmtl_lowering_refused;
 static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t flags, uint32_t *info) {
     if (info) memset(info, 0, 4 * sizeof *info);
     g_nvmtl_lowering_refused = 0;
+    // round 29: the measure (NVMTL_AIR_NIR_NO_TRANSLATOR=1, development plugins): the translator lowers no module
+    if (nvmtl_ntx_blocked(NVMTL_NTX_LOWER, nil, nil, @"a SPIR-V module's buffer addresses (the plugin's own SPIR-V, or a module the translator made)", nil)) return nil;
     __attribute__((objc_precise_lifetime)) NSData *prepared = nvmtl_preserve_readonly_metadata([NSData dataWithBytes:data length:len]);
     data = prepared.bytes; len = prepared.length;
     static unsigned said;
@@ -6659,6 +6661,7 @@ void nvmtl_vk_pipeline_try_gl_uniform(const void *vs, size_t vn, const void *fs,
     uint32_t extents[2] = { 0, 0 }, slots[2] = { 0, 0 };
     for (unsigned stage = 0; stage < 2; stage++) {
         if (index[stage] >= 32) continue;
+        if (nvmtl_ntx_blocked(NVMTL_NTX_LOWER, nil, nil, @"a GL program's uniform buffer promoted in its SPIR-V", nil)) continue;
         NSData *prepared = nvmtl_preserve_readonly_metadata(original[stage]);
         uint8_t *bytes = NULL; size_t size = 0; char error[256] = {0};
         if (!xlate_promote_uniform(prepared.bytes, prepared.length, index[stage], g_cbuf_limit,

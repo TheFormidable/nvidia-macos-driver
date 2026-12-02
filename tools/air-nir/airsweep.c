@@ -33,6 +33,14 @@
  * the second answer's. AIRSWEEP_KEPT_ALL=1 does the same for every vertex and fragment function the frontend
  * translates without asking, so a function the translator keeps a buffer of that the frontend did not ask about shows
  * (DSC with wanted 0 and kept not 0).
+ *
+ * Round 29, AIRSWEEP_NO_TRANSLATOR=1 (the plugin's NVMTL_AIR_NIR_NO_TRANSLATOR for a sweep): the translator is not
+ * opened (its argument may be "-") and nothing asks it; each function's first request is the plugin's, and the line
+ * "NTX<TAB>file<TAB>function<TAB>stage<TAB>entry<TAB>why<TAB>constants as listed or -" says which entry into the translator the plugin would take
+ * for it at newFunctionWithName: and its pipeline: "none" (the road makes it and reflects it alone), "deferred-link" (it
+ * names visible functions or a table: the plugin makes it at its pipeline's link, not measured here), "descriptor-retry"
+ * (it asks the buffers the translator's module keeps), "reflection" (it takes the translator's reflection) or "spirv"
+ * (the road refuses it: the SPIR-V road makes it); no DSC, KSELF or RFL line follows (tools/air-nir/independence.py).
  */
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
@@ -211,7 +219,8 @@ int
 main(int argc, char **argv)
 {
    const bool reflect = argc == 6 && !strcmp(argv[1], "--reflect");
-   if (reflect) {
+   const bool ntx = getenv("AIRSWEEP_NO_TRANSLATOR") && getenv("AIRSWEEP_NO_TRANSLATOR")[0] == '1';
+   if (reflect && !ntx) {
       void *x = dlopen(argv[4], RTLD_NOW | RTLD_LOCAL);
       xrefl = x ? (refl_fn)dlsym(x, "nvmtl_reflect") : NULL;
       xrefl_fc = x ? (refl_fc_fn)dlsym(x, "nvmtl_reflect_fc") : NULL;
@@ -313,10 +322,14 @@ main(int argc, char **argv)
          continue;
       /* path [TAB entry [TAB index=hex,...]] */
       char *only = NULL, *fcs = NULL;
+      static char fcs_text[2048];   /* round 29: the list line's values as given, for the NTX line's last field */
+      fcs_text[0] = 0;
       if ((only = strchr(path, '\t'))) {
          *only++ = 0;
-         if ((fcs = strchr(only, '\t')))
+         if ((fcs = strchr(only, '\t'))) {
             *fcs++ = 0;
+            snprintf(fcs_text, sizeof fcs_text, "%s", fcs);
+         }
       }
       static uint32_t fc_idx[1024], fc_sz[1024];
       static uint8_t fc_bytes[1024][64];
@@ -521,6 +534,38 @@ main(int argc, char **argv)
                   req.fc_payloads = fc_pay;
                }
                struct nvmtl_air_nir_result res = { sizeof res };
+               /* round 29: the measure without the translator: the first answer decides the entry */
+               if (ntx) {
+                  int nst = to_nir(dev, &req, &res);
+                  if (res.nir)
+                     free_nir(res.nir);
+                  const bool nasked = (nst && res.descriptor_wanted) ||
+                                      (!nst && (res.resource_flags & NVMTL_AIR_NIR_RES_NO_PIPELINE) && res.descriptor_wanted);
+                  /* made without a reflection: newFunctionWithName: makes it with the translator (nvmtl_air_nir_lazy) */
+                  /* a function that names visible functions or a table: the plugin defers it to its pipeline's link
+                   * (nvmtl_needs_visible_link), whose linked text a sweep does not have: "deferred-link", not measured */
+                  const bool nlink = nst && (strstr(res.message, "visible_function_table") || strstr(res.message, "MTL_VISIBLE_FN_REF") ||
+                                             strstr(res.message, "intersection_function_table") ||
+                                             (data && (strstr((const char *)data, "air.visible_function_reference") ||
+                                                       strstr((const char *)data, "MTL_VISIBLE_FN_REF"))));
+                  const char *entry = nasked ? "descriptor-retry" : nlink ? "deferred-link" : nst || !res.reflection ? "spirv" :
+                                      (res.resource_flags & NVMTL_AIR_NIR_RES_REFLECT_ACCESS) ? "reflection" : "none";
+                  clean(name);
+                  clean(res.message);
+                  clean(res.reflection_why);
+                  printf("NTX\t%s\t%s\t%s\t%s\t", path, name, lists[l][1], entry);
+                  if (nasked)
+                     printf("buffers %#x indexed with data, not decided by the frontend: %s", res.descriptor_wanted,
+                            res.message[0] ? res.message : "-");
+                  else
+                     printf("%s%s", nst ? res.message : !res.reflection ? "not reflected by the frontend: " : "",
+                            nst ? "" : !res.reflection ? res.reflection_why : !strcmp(entry, "reflection") ? "REFLECT_ACCESS" : "-");
+                  printf("\t%s\n", fcs_text[0] ? fcs_text : "-");   /* the constants as listed (a function's variant) */
+                  free(res.reflection);
+                  free(res.no_oracle);
+                  alarm(0);
+                  continue;
+               }
                /* round 12, AIRSWEEP_TIME=1: the time of the first request, and of the descriptor retry (the translator's
                 * module, its lowering and the second request) when one follows: "TIME<TAB>function<TAB>first ms<TAB>retry ms" */
                struct timespec t0, t1, t2;

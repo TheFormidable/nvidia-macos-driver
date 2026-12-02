@@ -21,6 +21,7 @@
 extern char **environ;
 
 void nvlog(const char *fmt, ...);
+void nvlog_every(const char *fmt, ...);   /* a line the repeat limiter never drops (round 29's measure lines) */
 
 #import <CommonCrypto/CommonDigest.h>
 // The out-of-process AIR decoder: nvmtl-air-dis (plugin/air_dis.c) beside this plugin, built on the same upstream LLVM as the
@@ -183,6 +184,12 @@ static int nvmtl_xlate_ready(void) {
             nvlog("translate: cache tag does not fit - the shader cache is OFF in this process");
         }
         if (!h) { nvlog("translate: dlopen(%s): %s", NVMTL_XLATE_LIB, dlerror()); return; }
+        if (nvmtl_ntx_on()) {   // round 29: the one use the measure does not block, said once
+            char line[512];
+            nvmtl_ntx_line(line, sizeof line, NVMTL_NTX_LOAD, "-", "-", "the translator's library opened: its build names the "
+                           "cache tag (SPIR-V, NIR and library-index entries) and the library index requires it; not blocked");
+            nvlog_every("%s", line);   /* never dropped by the repeat limiter: the measure counts every line */
+        }
         xlate = (nvmtl_translate_fn)dlsym(h, "nvmtl_translate");
         { char tid[1200];
           nvlog("translate: opened %s (cache tag %s)%s", nvmtl_image_ident((const void *)xlate, tid, sizeof tid), gXlateTag,
@@ -1013,6 +1020,78 @@ static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
     return NO;
 }
 
+// ---- round 29: the measure of the road's independence from the translator (nvmtl_no_translator.h) ----
+// NVMTL_AIR_NIR_NO_TRANSLATOR=1, development plugins only (a release plugin compiles it out: nvmtl_ntx_on is 0 and every
+// gate below is a constant 0). The context a caller gives (nvmtl_ntx_context) names the function and says why its
+// translation is asked when the entry itself knows neither; a context names one function, so a gate for another function
+// does not take its reason. The once-per-function set is process-wide.
+typedef struct { char stage[24]; char name[360]; char why[640]; } nvmtl_ntx_ctx_t;
+static _Thread_local nvmtl_ntx_ctx_t g_ntx_ctx;
+_Static_assert(sizeof(nvmtl_ntx_ctx_t) <= 1024, "nvmtl_ntx_context's saved buffer holds the context");
+static int nvmtl_ntx_on(void)
+{
+#if NVMTL_RELEASE
+    return 0;
+#else
+    static int on = -1;
+    if (on < 0) {
+        on = nvmtl_ntx_env_on(getenv("NVMTL_AIR_NIR_NO_TRANSLATOR"));
+        if (on) nvlog("air-nir: NVMTL_AIR_NIR_NO_TRANSLATOR=1 (development plugins only): every entry into the translator a function causes is "
+                      "blocked and logged once per function (NO-TRANSLATOR lines); the translator's library is still opened for the cache tag");
+    }
+    return on;
+#endif
+}
+static void nvmtl_ntx_context(NSString *stage, NSString *name, NSString *why, char saved[1024])
+{
+    memcpy(saved, &g_ntx_ctx, sizeof g_ntx_ctx);
+    if (!nvmtl_ntx_on()) return;
+    strlcpy(g_ntx_ctx.stage, stage.UTF8String ?: "", sizeof g_ntx_ctx.stage);
+    strlcpy(g_ntx_ctx.name, name.UTF8String ?: "", sizeof g_ntx_ctx.name);
+    strlcpy(g_ntx_ctx.why, why.UTF8String ?: "", sizeof g_ntx_ctx.why);
+}
+// Every function newFunctionWithName: (or a link, a tile or mesh pipeline) makes, once: the measure's denominator
+static void nvmtl_ntx_function(NSString *stage, NSString *name)
+{
+#if !NVMTL_RELEASE
+    if (!nvmtl_ntx_on() || !name.length) return;
+    static struct nvmtl_ntx_seen seen; static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&lock);
+    const int first = nvmtl_ntx_first(&seen, "function", stage.UTF8String, name.UTF8String);
+    os_unfair_lock_unlock(&lock);
+    if (first) nvlog_every("NTX-FUNCTION\t%s\t%s", stage.length ? stage.UTF8String : "-", name.UTF8String);
+#else
+    (void)stage; (void)name;
+#endif
+}
+static int nvmtl_ntx_blocked(const char *entry, NSString *stage, NSString *name, NSString *why, NSString *ll)
+{
+#if NVMTL_RELEASE
+    (void)entry; (void)stage; (void)name; (void)why; (void)ll;
+    return 0;
+#else
+    if (!nvmtl_ntx_on()) return 0;
+    @autoreleasepool {
+        NSString *st = stage, *nm = name;
+        if (!nm.length && g_ntx_ctx.name[0]) { nm = @(g_ntx_ctx.name); if (!st.length && g_ntx_ctx.stage[0]) st = @(g_ntx_ctx.stage); }
+        if (!nm.length && ll.length) { NSString *n2 = nil, *s2 = nil; if (nvmtl_entry_of(ll, &n2, &s2)) { nm = n2; if (!st.length) st = s2; } }
+        NSString *w = why;
+        if (g_ntx_ctx.why[0] && nm.length && !strcmp(g_ntx_ctx.name, nm.UTF8String ?: ""))
+            w = w.length ? [NSString stringWithFormat:@"%@ (for: %s)", w, g_ntx_ctx.why] : @(g_ntx_ctx.why);
+        static struct nvmtl_ntx_seen seen; static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+        os_unfair_lock_lock(&lock);
+        const int first = nvmtl_ntx_first(&seen, entry, st.UTF8String, nm.UTF8String);
+        os_unfair_lock_unlock(&lock);
+        if (first) {
+            char line[1400];
+            nvmtl_ntx_line(line, sizeof line, entry, st.UTF8String, nm.UTF8String, w.UTF8String);
+            nvlog_every("%s", line);   /* never dropped by the repeat limiter: the measure counts every line */
+        }
+    }
+    return 1;
+#endif
+}
+
 static NSArray<NSString *> *nvmtl_visible_of(NSString *ll)
 {
     NSMutableDictionary<NSString *, NSString *> *node = [NSMutableDictionary new];
@@ -1217,6 +1296,7 @@ static void nvmtl_translate_failure_note(NSString *key, NSString *why) {
 NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, NSString *name, NSString **error) {
     if (!air || !ll || !stage || !nvmtl_xlate_ready()) { if(error)*error=@"missing entry or translator"; return nil; }
     if (air.length >= 20 && *(const uint32_t *)air.bytes == 0x07230203u) return air;
+    if (nvmtl_ntx_blocked(NVMTL_NTX_SPIRV, stage, name, nil, ll)) { if (error) *error = NVMTL_NTX_REFUSAL; return nil; }
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
         NSString *spvp = nvmtl_spvcache_path(air, stage);
         NSData *spvData = getenv("NVMTL_SPVCACHE_OFF") ? nil : nvmtl_cache_read(spvp);
@@ -1359,6 +1439,7 @@ static int nvmtl_pretranslate_on(void) {
 #define NVMTL_PRE_QUEUED_MAX 512
 void nvmtl_pretranslate_library(NVMTLLibrary *lib) {
     if (!lib || !lib->_fns.count || !lib->_airs || !nvmtl_pretranslate_on() || !nvmtl_xlate_ready()) return;
+    if (nvmtl_ntx_on()) { nvlog("pretranslate: off (NVMTL_AIR_NIR_NO_TRANSLATOR=1: no background translation)"); return; }
     unsigned long n = 0, refused = 0;
     for (NSString *name in lib->_fns) {
         nvmtl_pre_job *j = malloc(sizeof *j); if (!j) break;
@@ -1784,6 +1865,7 @@ NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *i
 {
     g_fc_refused = 0;
     if (!nvmtl_xlate_ready()) { if (err) *err = @"the AIR->SPIR-V translator is not loaded"; return nil; }
+    if (nvmtl_ntx_blocked(NVMTL_NTX_SPIRV, stage, nil, nil, ll)) { if (err) *err = NVMTL_NTX_REFUSAL; return nil; }
     if (!xlate_fc) { if (err) *err = @"this translator has no nvmtl_translate_fc — rebuild nvmtl_translate"; return nil; }
     if (!ll || !stage.length) { if (err) *err = @"no AIR kept for this function"; return nil; }
     uint8_t *out = NULL; size_t out_len = 0; char e[512] = {0};
@@ -2008,6 +2090,7 @@ static void nvmtl_fcwarm_work(void) {
 // First variant of this AIR text in this process: queue every recorded sibling whose cache file is missing. The
 // caller's own set (mine) is left to the caller, which translates it at once instead of queueing behind the others.
 static void nvmtl_fcwarm_kick(NSString *ll, NVMTLAirDigest *ad, NSString *mine) {
+    if (nvmtl_ntx_on()) return;   // round 29: no background translation while the translator is not asked
     NSString *file = nvmtl_fcwarm_records_path();
     if (!file || !ad || !nvmtl_fcwarm_on() || g_fcwarm_quiet) return;
     NSString *hex = nvmtl_fcwarm_air_hex(ad);
@@ -2108,6 +2191,7 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
                                        const uint32_t *idx, const uint32_t *sizes,
                                        const uint8_t *const *payloads, size_t n, NSString **err)
 {
+    if (nvmtl_ntx_blocked(NVMTL_NTX_SPIRV, stage, name, nil, ll)) { if (err) *err = NVMTL_NTX_REFUSAL; return nil; }
     if (!ll || !constants.count || !nvmtl_xlate_ready())
         return nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
     NSDictionary *config = @{ @"stage": stage ?: @"", @"entry": name ?: @"", @"constants": constants };
@@ -2176,6 +2260,8 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
 static int nvmtl_reflect_air(NVMTLFunction *function, NSString *ll, NSString *stage,
                              uint8_t **j, size_t *jn, char *e, size_t elen)
 {
+    if (nvmtl_ntx_blocked(NVMTL_NTX_REFLECT, stage, function ? function->_fname : nil, nil, ll)) {
+        snprintf(e, elen, "%s", NVMTL_NTX_REFUSAL.UTF8String); return -1; }
     NSDictionary *fc = function ? function->_fc : nil;
     BOOL have = [fc isKindOfClass:[NSDictionary class]] && fc.count > 0;
     if (have && xlate_refl_fc) {
@@ -2211,6 +2297,8 @@ static int nvmtl_reflect_air(NVMTLFunction *function, NSString *ll, NSString *st
 static _Atomic unsigned long gRfHit, gRfMiss, gRfStored;
 static NSData *nvmtl_reflect_air_cached(NVMTLFunction *function, NSString *ll, NSString *stage, char *e, size_t elen)
 {
+    if (nvmtl_ntx_blocked(NVMTL_NTX_REFLECT, stage, function ? function->_fname : nil, nil, ll)) {
+        snprintf(e, elen, "%s", NVMTL_NTX_REFUSAL.UTF8String); return nil; }
     NVMTLAirDigest *airDigest = nvmtl_air_state(ll);
     NSDictionary *fc = (function && [function->_fc isKindOfClass:[NSDictionary class]]) ? function->_fc : @{};
     NSDictionary *config = @{ @"stage": stage ?: @"", @"fc": fc, @"fcx": @(xlate_refl_fc != NULL) };
@@ -2261,6 +2349,7 @@ static _Atomic unsigned long gLkHit, gLkMiss, gLkStored;
 static NSData *nvmtl_translate_link_cached(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes,
                                            const uint8_t *const *payloads, size_t n, NSString **err)
 {
+    if (nvmtl_ntx_blocked(NVMTL_NTX_SPIRV, stage, nil, nil, ll)) { if (err) *err = NVMTL_NTX_REFUSAL; return nil; }
     NSData *air = [ll dataUsingEncoding:NSUTF8StringEncoding];
     NSData *st = [(stage ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
     size_t *ord = calloc(n ? n : 1, sizeof *ord);
@@ -2865,6 +2954,8 @@ NSArray<NSDictionary *> *nvmtl_embedded_bindings(NVMTLFunction *function)
 
 NSData *nvmtl_translate_variant_uncached(NVMTLFunction *fn, NSDictionary *states, NSDictionary *tgLen, NSString **err) {
     if (!states.count && !tgLen.count && !g_translate_variant_forced) return nvmtl_function_spirv(fn, "a variant without specialization");
+    if (nvmtl_ntx_blocked(NVMTL_NTX_SPIRV, fn->_stage, fn->_fname, states.count ? @"a sampler-state variant" : @"a threadgroup-memory variant", fn->_air)) {
+        if (err) *err = NVMTL_NTX_REFUSAL; return nil; }
     if (!fn->_air || !nvmtl_xlate_ready()) { if(err)*err=@"specialization has no AIR or translator";return nil; }
     if (states.count && !xlate_sampler) { if(err)*err=@"sampler specialization has no translator";return nil; }
     if (tgLen.count && !xlate_tglen) { if(err)*err=@"this translator cannot size threadgroup memory";return nil; }
@@ -2923,6 +3014,8 @@ NSData *nvmtl_translate_variant_uncached(NVMTLFunction *fn, NSDictionary *states
 
 NSData *nvmtl_translate_variant(NVMTLFunction *fn, NSDictionary *states, NSDictionary *tgLen, NSString **err) {
     if (!states.count && !tgLen.count) return nvmtl_function_spirv(fn, "a variant without specialization");
+    if (nvmtl_ntx_blocked(NVMTL_NTX_SPIRV, fn->_stage, fn->_fname, states.count ? @"a sampler-state variant" : @"a threadgroup-memory variant", fn->_air)) {
+        if (err) *err = NVMTL_NTX_REFUSAL; return nil; }
     if (!fn->_air || !nvmtl_xlate_ready()) return nvmtl_translate_variant_uncached(fn,states,tgLen,err);
     NSDictionary *config=@{@"stage":fn->_stage ?: @"",@"entry":fn->_fname ?: @"",
         @"constants":fn->_fc ?: @{},@"samplers":states ?: @{},@"threadgroup":tgLen ?: @{}};
@@ -2943,6 +3036,7 @@ NSData *nvmtl_translate_variant(NVMTLFunction *fn, NSDictionary *states, NSDicti
 
 // A tile function's AIR rewritten into a compute kernel over the colour attachments (tile_rewrite in the translator).
 NSString *nvmtl_tile_rewrite(NSString *ll, uint32_t tw, uint32_t th, uint32_t samples, NSString **err) {
+    if (nvmtl_ntx_blocked(NVMTL_NTX_TILE, nil, nil, @"the translator's tile rewrite (the road off)", ll)) { if (err) *err = NVMTL_NTX_REFUSAL; return nil; }
     if (!nvmtl_xlate_ready() || !xlate_tile_rewrite) { if (err) *err = @"this translator cannot rewrite tile functions"; return nil; }
     uint8_t *out = NULL; size_t len = 0; char e[512] = {0};
     if (xlate_tile_rewrite(ll.UTF8String, tw, th, samples, &out, &len, e, sizeof e)) { if (err) *err = @(e); return nil; }
@@ -2959,6 +3053,8 @@ NSData *nvmtl_translate_samplers_amp(NVMTLFunction *fn, NSDictionary *states, ui
     if (amp < 2) amp = 0;
     if (!states.count && !a8 && !amp) return nvmtl_function_spirv(fn, "a sampler variant of another stage");
     if (!fn->_air && !states.count && !amp) return fn->_spirv;   // already a specialised variant (no AIR kept): nothing more to apply
+    if (nvmtl_ntx_blocked(NVMTL_NTX_SPIRV, fn->_stage, fn->_fname, amp ? @"an amplified (multiview) variant" : a8 ? @"an A8 target variant" :
+                          @"a sampler-state variant", fn->_air)) { if (err) *err = NVMTL_NTX_REFUSAL; return nil; }
     if (!fn->_air || !nvmtl_xlate_ready() || !xlate_sampler) { if(err)*err=@"sampler specialization has no AIR or translator";return nil; }
     NSMutableDictionary *jd=[@{@"samplers":states ?: @{},@"constants":fn->_fc ?: @{},@"a8_targets":@(a8)} mutableCopy];
     if (amp) jd[@"vertex_amplification"]=@(amp);   // part of the key text below, so a variant never shares a cache entry with the plain shader
@@ -3103,6 +3199,8 @@ static int nvmtl_air_nir_stage_in_ok(void);   // NVMTLAirNir.m: the NVK reads ve
 // The SPIR-V of fn translated with a stage-input layout (the translator's nvmtl_translate_set_kernel_stage_in), memoized
 static NSData *nvmtl_stage_in_spirv(NVMTLFunction *fn, NSData *words, NSError **err)
 {
+    if (nvmtl_ntx_blocked(NVMTL_NTX_SPIRV, fn->_stage, fn->_fname, @"a stage-in kernel's layout", fn->_air)) {
+        if (err) *err = nvmtl_stagein_err(NVMTL_NTX_REFUSAL); return nil; }
     if (!nvmtl_xlate_ready() || !xlate_stagein) {
         if (err) *err = nvmtl_stagein_err(@"compute stage-in: this translator has no nvmtl_translate_set_kernel_stage_in - rebuild nvmtl_translate");
         return nil;
@@ -3217,6 +3315,8 @@ static NVMTLFunction *nvmtl_link_dylibs(NVMTLFunction *fn, NSArray *dylibs, NSEr
     }];
     [decl minusSet:def];
     if (!decl.count) return fn;
+    if (nvmtl_ntx_blocked(NVMTL_NTX_LINK, fn->_stage, fn->_fname, @"the translator links the function's dynamic-library externs", fn->_air)) {
+        if (err) *err = nvmtl_b41_err(NVMTL_NTX_REFUSAL); return nil; }
     if (!xlate_link_ext) { if (err) *err = nvmtl_b41_err(@"dylib: this translator has no nvmtl_link_externs - rebuild nvmtl_translate-merge with patch_xl_extern.py"); return nil; }
     NSMutableArray<NVMTLLibrary *> *libs = [NSMutableArray new];
     NSMutableString *from = [NSMutableString new];
@@ -3530,6 +3630,10 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
         // links what the port declines (an error of its own among them, which it then reports)
         if (nvmtl_link_tables_text(fn->_air.UTF8String, fn->_stage.UTF8String, rs, rm, nr, cs, cm, tc.count, &ownOut) == NVMTL_LINK_TABLES_OK) {
             rc = 0;
+        } else if (nvmtl_ntx_blocked(NVMTL_NTX_LINK, fn->_stage, fn->_fname, @"the C link declines this visible function table", fn->_air)) {
+            free(rs); free(rm); free(cs); free(cm); free(syms); free(mls);
+            if (err) *err = nvmtl_link_err(NVMTL_NTX_REFUSAL);
+            return nil;
         } else if (!nvmtl_xlate_ready() || !xlate_link_rt) {
             free(rs); free(rm); free(cs); free(cm); free(syms); free(mls);
             if (err) *err = nvmtl_link_err(@"this translator has no nvmtl_link_runtime - rebuild with patch_xl_vft_ffi.py");
@@ -3546,6 +3650,11 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
         const int orc = nvmtl_link_refs_text(fn->_air.UTF8String, fn->_stage.UTF8String, syms, mls, n, &ownOut, e, sizeof e);
         if (orc == NVMTL_LINK_REFS_OK) rc = 0;
         else if (orc == NVMTL_LINK_REFS_ERROR) rc = -1;
+        else if (nvmtl_ntx_blocked(NVMTL_NTX_LINK, fn->_stage, fn->_fname, @"the C link declines these visible-function references", fn->_air)) {
+            free(syms); free(mls);
+            if (err) *err = nvmtl_link_err(NVMTL_NTX_REFUSAL);
+            return nil;
+        }
         else if (!nvmtl_xlate_ready() || !xlate_link) {
             free(syms); free(mls);
             if (err) *err = nvmtl_link_err(@"this translator has no nvmtl_link_visible - rebuild nvmtl_translate-merge with patch_xl_link.py");

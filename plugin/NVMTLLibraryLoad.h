@@ -29,6 +29,15 @@ static char kNVMTLMeshInfo;
 static char kNVMTLMeshBinds;
 // defined in NVMTLLibraryLoad.m
 static int nvmtl_xlate_ready(void);
+// round 29 (nvmtl_no_translator.h): NVMTL_AIR_NIR_NO_TRANSLATOR=1 in a development plugin blocks every entry into the
+// translator a function causes; nvmtl_ntx_blocked says it once per function and entry and answers 1 (the caller fails as
+// the translator's refusal would). stage and name may be nil: then the context's (nvmtl_ntx_context), else the AIR's.
+#include "nvmtl_no_translator.h"
+static int nvmtl_ntx_on(void);
+static int nvmtl_ntx_blocked(const char *entry, NSString *stage, NSString *name, NSString *why, NSString *ll);
+static void nvmtl_ntx_context(NSString *stage, NSString *name, NSString *why, char saved[1024]);
+static void nvmtl_ntx_function(NSString *stage, NSString *name);   /* "NTX-FUNCTION<TAB>stage<TAB>name", once: the measure's count */
+#define NVMTL_NTX_REFUSAL @"NVMTL_AIR_NIR_NO_TRANSLATOR=1: the translator is not asked"
 static id<MTLIntersectionFunctionTable> nvmtl_ift_new(MTLIntersectionFunctionTableDescriptor *d, const char *what);
 static id<MTLVisibleFunctionTable> nvmtl_vft_new(MTLVisibleFunctionTableDescriptor *d, const char *what);
 static NSArray *nvmtl_lowered_stage_arguments(NVMTLComputePipelineState *kp, NVMTLFunction *stageFn);

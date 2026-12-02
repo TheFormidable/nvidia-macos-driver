@@ -564,6 +564,7 @@ struct air_tr {
     * structure's address at its buffer slot of the table), and whether a buffer or structure argument takes slot 31,
     * the instance user-ID table's (reflect RAY_INSTANCE_USER_ID_TABLE_BINDING) */
    struct hash_table *rt_accel;  /* parameter -> its buffer slot + 1 */
+   struct hash_table *rt_queries;   /* round 29: an air.allocate_intersection_query call -> its ray-query variable */
    bool rt_slot31;
    bool tg_unsized;             /* round 24: refused at a void [[threadgroup(n)]] argument with no length */
    uint32_t tg_default[NVMTL_AIR_NIR_MAX_BUFFERS];   /* round 25: a void [[threadgroup(n)]] pointer's default length as
@@ -2198,6 +2199,11 @@ air_sysval(struct air_tr *t, gl_system_value sv, const struct glsl_type *type)
          unsupported(t, "more than %u system values", (unsigned)ARRAY_SIZE(t->sysval));
       var = t->sysval[i] = nir_variable_create(t->nir, nir_var_system_value, type, gl_system_value_name(sv));
       var->data.location = sv;
+      /* round 29: a fragment's primitive id is flat, as the translator decorates its PrimitiveId input (Flat, which
+       * spirv_to_nir keeps on the system value): NVK's nir_lower_sysvals_to_varyings makes it an input at
+       * VARYING_SLOT_PRIMITIVE_ID with the variable's interpolation, and a smooth one read 0 */
+      if (sv == SYSTEM_VALUE_PRIMITIVE_ID && t->stage == NVMTL_AIR_NIR_STAGE_FRAGMENT)
+         var->data.interpolation = INTERP_MODE_FLAT;
    }
    return nir_load_var(&t->top, var);
 }
@@ -2671,6 +2677,9 @@ air_bind_stage_input(struct air_tr *t, const struct air_arg *a, unsigned i)
       { NVMTL_AIR_NIR_STAGE_FRAGMENT, "air.sample_id", SYSTEM_VALUE_SAMPLE_ID, 1 },
       { NVMTL_AIR_NIR_STAGE_FRAGMENT, "air.sample_mask_in", SYSTEM_VALUE_SAMPLE_MASK_IN, 1 },
       { NVMTL_AIR_NIR_STAGE_FRAGMENT, "air.render_target_array_index", SYSTEM_VALUE_LAYER_ID, 1 },
+      /* round 29: [[primitive_id]] of a fragment, the system value spirv_to_nir makes of the translator's PrimitiveId input
+       * (vtn_variables.c: an input PrimitiveId is SYSTEM_VALUE_PRIMITIVE_ID); r_primid took the SPIR-V road for it */
+      { NVMTL_AIR_NIR_STAGE_FRAGMENT, "air.primitive_id", SYSTEM_VALUE_PRIMITIVE_ID, 1 },
    };
    for (unsigned j = 0; j < ARRAY_SIZE(builtins); j++) {
       if (builtins[j].stage != t->stage || strcmp(builtins[j].kind, k))
@@ -6830,9 +6839,11 @@ air_k23_walk(struct air_tr *t, struct k23_member *m, unsigned *n, unsigned i, co
             LLVMTypeRef lt = L.LLVMTypeOf(user);
             if (v == x)
                K23_NO("a load of the parameter itself");
-            if (L.LLVMGetTypeKind(lt) == TY_VECTOR || L.LLVMGetTypeKind(lt) == TY_STRUCT ||
-                L.LLVMGetTypeKind(lt) == TY_ARRAY || !air_k23_type_ok(lt, 0) || air_k23_points_at(v) != lt)
-               K23_NO("a load of another type than a scalar its pointer points at");
+            /* round 29: a vector, structure or array load of the very type its pointer points at reads that member
+             * whole as the block types it (ir/pointer_pointees.rs: the pointee is the GEP's result type), no wider
+             * (cross_member_widening_load_roots makes a buffer raw only for a load wider than its member) */
+            if (!air_k23_type_ok(lt, 0) || air_k23_points_at(v) != lt)
+               K23_NO("a load of another type than the one its pointer points at");
             break;
          }
          case OP_CALL: {
@@ -8088,7 +8099,11 @@ air_dd_before_passes(struct air_tr *t)
     * where the translator keeps it. So each such buffer is decided only where air_k23_no_rta types its block, the
     * translator's own rule; a kernel's (KernMeta's pointees and byte buffers, not ported) is asked. */
    {
-      const uint32_t r12 = t->pre_sure_not;
+      /* round 29: a sized or constant buffer (nunsure: the translator may not type it a runtime array) is judged by
+       * air_k23_no_rta too, which walks its block's typing as the translator does whatever its size or address space
+       * (passes/stage_input/mod.rs buffer typing and ir/pointer_pointees.rs read neither): a `constant T&` the planner
+       * port never reaches (an argument buffer beside it: custom_mesh_vert, debug_color_line_vert) */
+      const uint32_t r12 = t->pre_sure_not | (nbufs & nunsure & ~first_var & ~bad_use & ~sure);
       t->pre_sure_not = 0;
       u_foreach_bit(b, r12) {
          LLVMValueRef q = NULL;
@@ -8590,6 +8605,54 @@ air_rt_intersect_use(LLVMValueRef user, LLVMValueRef v, struct air_rt_family *f,
    return found != ~0u;
 }
 
+/* ---- Round 29: intersection query objects (ray_query.rs lower_ray_queries, every arm but air.intersect.*) ----------
+ * classify(): a name with "_intersection_query." whose stem (after "air.") starts allocate_, deallocate_, reset_, next_,
+ * abort_, commit_triangle_intersection_, commit_bounding_box_intersection_ or get_; anything else (the
+ * is_committed_triangle_front_facing family among them) is no query call, which the translator then refuses as a query
+ * used outside its own calls. */
+enum air_rq_family { AIR_RQF_NONE, AIR_RQF_ALLOCATE, AIR_RQF_DEALLOCATE, AIR_RQF_RESET, AIR_RQF_NEXT, AIR_RQF_ABORT,
+                     AIR_RQF_COMMIT_TRIANGLE, AIR_RQF_COMMIT_BOX, AIR_RQF_GET };
+
+static enum air_rq_family
+air_rq_classify(const char *name)
+{
+   if (!name || !strstr(name, "_intersection_query.") || !air_starts(name, "air."))
+      return AIR_RQF_NONE;
+   const char *stem = name + 4;
+   return air_starts(stem, "allocate_") ? AIR_RQF_ALLOCATE : air_starts(stem, "deallocate_") ? AIR_RQF_DEALLOCATE :
+          air_starts(stem, "reset_") ? AIR_RQF_RESET : air_starts(stem, "next_") ? AIR_RQF_NEXT :
+          air_starts(stem, "abort_") ? AIR_RQF_ABORT :
+          air_starts(stem, "commit_triangle_intersection_") ? AIR_RQF_COMMIT_TRIANGLE :
+          air_starts(stem, "commit_bounding_box_intersection_") ? AIR_RQF_COMMIT_BOX :
+          air_starts(stem, "get_") ? AIR_RQF_GET : AIR_RQF_NONE;
+}
+
+static enum air_rq_family
+air_rq_call_family(LLVMValueRef user, const char **name)
+{
+   if (name)
+      *name = NULL;
+   if (!L.LLVMIsAInstruction(user) || L.LLVMGetInstructionOpcode(user) != OP_CALL)
+      return AIR_RQF_NONE;
+   LLVMValueRef callee = L.LLVMGetCalledValue(user);
+   const char *n = callee && L.LLVMIsAFunction(callee) ? air_name(callee, NULL) : NULL;
+   if (name)
+      *name = n;
+   return air_rq_classify(n);
+}
+
+/* v is argument 5 of an air.reset_intersection_query.* call, the structure, and only that */
+static bool
+air_rq_reset_use(LLVMValueRef user, LLVMValueRef v)
+{
+   if (air_rq_call_family(user, NULL) != AIR_RQF_RESET || L.LLVMGetNumArgOperands(user) < 6 || L.LLVMGetOperand(user, 5) != v)
+      return false;
+   for (unsigned k = 0; k < L.LLVMGetNumArgOperands(user); k++)
+      if (k != 5 && L.LLVMGetOperand(user, k) == v)
+         return false;
+   return true;
+}
+
 /* an intersection function table (an argument or air.get_null_intersection_function_table): only an intersection's
  * table operand may read it, which the lowering never reads, directly or through phis and selects of tables (SROA
  * leaves a helper object's table field a phi of the argument and the null table) */
@@ -8658,7 +8721,8 @@ air_rt_bind_accel(struct air_tr *t, const struct air_arg *a, unsigned i)
    for (LLVMUseRef u = L.LLVMGetFirstUse(a->param); u; u = L.LLVMGetNextUse(u)) {
       struct air_rt_family f;
       unsigned at;
-      if (!air_rt_intersect_use(L.LLVMGetUser(u), a->param, &f, &at) || at != 4)
+      /* round 29: or an intersection query's reset, whose structure is its argument 5 (ray_query.rs Family::Reset) */
+      if ((!air_rt_intersect_use(L.LLVMGetUser(u), a->param, &f, &at) || at != 4) && !air_rq_reset_use(L.LLVMGetUser(u), a->param))
          unsupported(t, "the acceleration structure parameter %u is also used as ordinary memory; this pass carries it "
                      "only as a structure (ray_query.rs)", a->index);
    }
@@ -8872,6 +8936,241 @@ air_rt_intersect(struct air_tr *t, LLVMValueRef call, const char *name)
                     ? air_make(t, v, air_kind_of_space(at.address_space), 16) : air_make(t, v, AIR_VALUE, 0);
    }
    air_set_val(t, call, r);
+}
+
+/* ---- Round 29: intersection query objects on the road, as ray_query.rs lowers them (lower_ray_queries) --------------
+ * - air.allocate_intersection_query.<tags>: a ray-query variable of the function (Lowering::new_query_variable: a
+ *   Function variable of the entry); the query is the call's value itself, and every use of it must be one of the
+ *   query calls below with it as argument 0 (query_of: not through a phi or a select; "used outside its own calls"
+ *   otherwise). A name the lowering does not carry (motion, curves, intersection functions: tags_are_carried) refuses.
+ * - reset: the query, the ray's origin, direction, minimum and maximum distance, the structure (structure_for_operand,
+ *   a shadow argument as for air.intersect), the mask only with instancing (255 otherwise), an i32 0, the triangle,
+ *   geometry and opacity cull modes and the forced opacity after it, accept-any last (reset_layout, round 28); its
+ *   ray flags as ray_flags makes them; OpRayQueryInitializeKHR. The structure's side table (side_table_for): binding 31,
+ *   the instance user-ID table, refused when a buffer or structure argument is there already.
+ * - next: OpRayQueryProceedKHR; abort: OpRayQueryTerminateKHR; commit_triangle_intersection:
+ *   OpRayQueryConfirmIntersectionKHR; commit_bounding_box_intersection(distance): OpRayQueryGenerateIntersectionKHR;
+ *   deallocate: nothing.
+ * - get_<committed|candidate>_<property> (getter, lower_get): intersection_type (a candidate's plus 1: SPIR-V's
+ *   candidate types are 0 and 1, Metal's 1 and 2), distance, triangle_distance and bounding_box_distance, triangle
+ *   barycentric_coord, primitive_id, geometry_id, instance_id, user_instance_id (the side table's word at the instance
+ *   id), nvmtl_sbt_offset, triangle_front_facing, ray_origin and ray_direction (object space), object_to_world_transform
+ *   and world_to_object_transform (four columns); world_space_ray_origin, world_space_ray_direction, ray_min_distance.
+ * NIR's rq_* intrinsics are spirv_to_nir's of those instructions (ray_query_load_intrinsic_create). */
+static nir_variable *
+air_rq_of(struct air_tr *t, LLVMValueRef call, const char *name)
+{
+   LLVMValueRef q = L.LLVMGetNumArgOperands(call) ? L.LLVMGetOperand(call, 0) : NULL;
+   struct hash_entry *e = q && t->rt_queries ? _mesa_hash_table_search(t->rt_queries, q) : NULL;
+   if (!e)
+      unsupported(t, "ray query: %s's query is not an allocated intersection query (flows through a phi or a select?)", name);
+   return e->data;
+}
+
+static nir_def *
+air_rq_scalar(struct air_tr *t, LLVMValueRef call, unsigned k, unsigned bits, unsigned comps, const char *name)
+{
+   nir_def *v = air_vdef(t, air_get(t, L.LLVMGetOperand(call, k)));
+   if (v->bit_size != bits || v->num_components != comps)
+      unsupported(t, "ray query: %s's argument %u is a %ux%u-bit value", name, k, v->num_components, v->bit_size);
+   return v;
+}
+
+static void
+air_rt_query(struct air_tr *t, LLVMValueRef call, const char *name, enum air_rq_family fam)
+{
+   nir_builder *b = &t->b;
+   if (!air_rt_tags_carried(name))
+      unsupported(t, "ray query: %s - motion, curve and intersection-function shapes are not carried yet", name);
+   const unsigned nargs = L.LLVMGetNumArgOperands(call);
+   switch (fam) {
+   case AIR_RQF_ALLOCATE: {
+      if (nargs || L.LLVMGetTypeKind(L.LLVMTypeOf(call)) != TY_POINTER)
+         unsupported(t, "ray query: %s expects no operands and a pointer result", name);
+      for (LLVMUseRef u = L.LLVMGetFirstUse(call); u; u = L.LLVMGetNextUse(u)) {
+         LLVMValueRef user = L.LLVMGetUser(u);
+         const enum air_rq_family f = air_rq_call_family(user, NULL);
+         bool only0 = f != AIR_RQF_NONE && f != AIR_RQF_ALLOCATE && L.LLVMGetNumArgOperands(user) &&
+                      L.LLVMGetOperand(user, 0) == call;
+         for (unsigned k = 1; only0 && k < L.LLVMGetNumArgOperands(user); k++)
+            only0 = L.LLVMGetOperand(user, k) != call;
+         if (!only0)
+            unsupported(t, "ray query: an intersection query is used outside its own calls");
+      }
+      nir_variable *rq = nir_local_variable_create(t->impl, glsl_uint64_t_type(), "air_ray_query");
+      rq->data.ray_query = true;
+      if (!t->rt_queries)
+         t->rt_queries = _mesa_pointer_hash_table_create(t->mem);
+      _mesa_hash_table_insert(t->rt_queries, call, rq);
+      air_set(t, call, NULL, AIR_VALUE, 0);   /* no value: a use other than the calls is refused (air_vdef) */
+      return;
+   }
+   case AIR_RQF_DEALLOCATE:
+      (void)air_rq_of(t, call, name);
+      return;
+   case AIR_RQF_RESET: {
+      nir_variable *rq = air_rq_of(t, call, name);
+      struct air_rt_family fam2;
+      const char *tags = name + strlen("air.reset_intersection_query");
+      bool inst = false;
+      if (*tags) {
+         if (*tags != '.')
+            unsupported(t, "ray query: %s has an unexpected name", name);
+         char *in = ralloc_asprintf(t->mem, "air.intersect.%s", tags + 1);
+         const char *bad = air_rt_family(in, &fam2);
+         if (bad)
+            unsupported(t, "ray query: %s has an invalid family (%s)", name, bad);
+         if (fam2.instancing == 2)
+            unsupported(t, "ray query: multi-level instancing requires hierarchy path metadata; unsupported");
+         inst = fam2.instancing == 1;
+      }
+      /* reset_layout: the mask at argument 6 with instancing; the i32 0 at 6, or 7; params_only: n >= first + 8 */
+      const unsigned zero_at = inst ? 7 : 6;
+      if (nargs + 1 < zero_at + 1 + 8)
+         unsupported(t, "ray query: reset/intersect call has %u operands, fewer than the %u expected", nargs + 1, zero_at + 1 + 8);
+      LLVMValueRef root = L.LLVMGetOperand(call, 5);
+      for (unsigned d = 0; d < 16 && L.LLVMIsAInstruction(root); d++) {
+         const int op = L.LLVMGetInstructionOpcode(root);
+         if (op != OP_GEP && op != OP_BITCAST && op != OP_ADDRSPACECAST)
+            break;
+         root = L.LLVMGetOperand(root, 0);
+      }
+      struct hash_entry *he = t->rt_accel ? _mesa_hash_table_search(t->rt_accel, root) : NULL;
+      if (!he)
+         unsupported(t, "ray query: the acceleration structure operand is not an acceleration structure argument "
+                        "(a structure loaded from memory is not ported)");
+      const unsigned slot = (unsigned)(uintptr_t)he->data - 1;
+      /* side_table_for: a structure argument gets the instance user-ID table at binding 31 */
+      if (t->rt_slot31 || slot == 31)
+         unsupported(t, "ray instance user-ID table reserved binding 31 collides with an existing descriptor in set 0");
+      nir_def *origin = air_rq_scalar(t, call, 1, 32, 3, name), *dir = air_rq_scalar(t, call, 2, 32, 3, name);
+      nir_def *tmin = air_rq_scalar(t, call, 3, 32, 1, name), *tmax = air_rq_scalar(t, call, 4, 32, 1, name);
+      nir_def *accel = air_vdef(t, air_get(t, root));
+      nir_def *mask = inst ? air_rq_scalar(t, call, 6, 32, 1, name) : nir_imm_int(b, 255);
+      nir_def *tri_cull = air_rq_scalar(t, call, zero_at + 1, 32, 1, name), *geo_cull = air_rq_scalar(t, call, zero_at + 2, 32, 1, name);
+      nir_def *opa_cull = air_rq_scalar(t, call, zero_at + 3, 32, 1, name), *forced = air_rq_scalar(t, call, zero_at + 4, 32, 1, name);
+      nir_def *any = air_rq_scalar(t, call, nargs - 1, 1, 1, name);
+      nir_def *zero = nir_imm_int(b, 0), *flags = zero;
+#define OR_FLAG(cond, bit) flags = nir_ior(b, flags, nir_bcsel(b, (cond), nir_imm_int(b, (bit)), zero))
+      OR_FLAG(nir_ieq_imm(b, forced, 1), AIR_RQ_OPAQUE);
+      OR_FLAG(nir_ieq_imm(b, forced, 2), AIR_RQ_NO_OPAQUE);
+      OR_FLAG(any, AIR_RQ_TERMINATE_ON_FIRST_HIT);
+      OR_FLAG(nir_ieq_imm(b, tri_cull, 1), AIR_RQ_CULL_FRONT);
+      OR_FLAG(nir_ieq_imm(b, tri_cull, 2), AIR_RQ_CULL_BACK);
+      OR_FLAG(nir_ieq_imm(b, opa_cull, 1), AIR_RQ_CULL_OPAQUE);
+      OR_FLAG(nir_ieq_imm(b, opa_cull, 2), AIR_RQ_CULL_NO_OPAQUE);
+      OR_FLAG(nir_ine_imm(b, nir_iand_imm(b, geo_cull, 1), 0), AIR_RQ_SKIP_TRIANGLES);
+      OR_FLAG(nir_ine_imm(b, nir_iand_imm(b, geo_cull, 2), 0), AIR_RQ_SKIP_AABBS);
+#undef OR_FLAG
+      nir_rq_initialize(b, air_rq(b, rq), accel, flags, mask, origin, tmin, dir, tmax);
+      return;
+   }
+   case AIR_RQF_NEXT: {
+      nir_variable *rq = air_rq_of(t, call, name);
+      LLVMTypeRef rt = L.LLVMTypeOf(call);
+      if (L.LLVMGetTypeKind(rt) != TY_INTEGER || L.LLVMGetIntTypeWidth(rt) != 1)
+         unsupported(t, "ray query: %s without a bool result", name);
+      air_set(t, call, nir_rq_proceed(b, 1, air_rq(b, rq)), AIR_VALUE, 0);
+      return;
+   }
+   case AIR_RQF_ABORT:
+      nir_rq_terminate(b, air_rq(b, air_rq_of(t, call, name)));
+      return;
+   case AIR_RQF_COMMIT_TRIANGLE:
+      nir_rq_confirm_intersection(b, air_rq(b, air_rq_of(t, call, name)));
+      return;
+   case AIR_RQF_COMMIT_BOX: {
+      nir_variable *rq = air_rq_of(t, call, name);
+      if (nargs < 2)
+         unsupported(t, "ray query: %s without its distance", name);
+      nir_rq_generate_intersection(b, air_rq(b, rq), air_rq_scalar(t, call, 1, 32, 1, name));
+      return;
+   }
+   case AIR_RQF_GET: {
+      /* getter() */
+      const char *stem = name + strlen("air.get_");
+      bool committed = false, world = false;
+      const char *prop = NULL;
+      nir_ray_query_value v = nir_ray_query_value_tmin;
+      if (air_starts(stem, "committed_"))
+         committed = true, prop = stem + strlen("committed_");
+      else if (air_starts(stem, "candidate_"))
+         prop = stem + strlen("candidate_");
+      else if (air_starts(stem, "world_space_ray_origin"))
+         v = nir_ray_query_value_world_ray_origin, world = true;
+      else if (air_starts(stem, "world_space_ray_direction"))
+         v = nir_ray_query_value_world_ray_direction, world = true;
+      else if (air_starts(stem, "ray_min_distance"))
+         v = nir_ray_query_value_tmin, world = true;
+      else
+         unsupported(t, "ray query: getter %s is not carried yet (object-space rays and transforms are v2)", name);
+      nir_variable *rq = air_rq_of(t, call, name);
+      LLVMTypeRef rty = L.LLVMTypeOf(call);
+      if (world) {
+         const struct air_type at = air_type_of(t, rty);
+         air_set(t, call, nir_rq_load(b, at.components, 32, air_rq(b, rq), .ray_query_value = v, .committed = false),
+                 AIR_VALUE, 0);
+         return;
+      }
+      const size_t plen = strstr(prop, "_intersection_query.") ? (size_t)(strstr(prop, "_intersection_query.") - prop) : strlen(prop);
+#define PROP(s) (plen == strlen(s) && !strncmp(prop, s, plen))
+      bool is_type = false, user = false, matrix = false;
+      if (PROP("intersection_type")) v = nir_ray_query_value_intersection_type, is_type = true;
+      else if (PROP("distance") || PROP("triangle_distance") || PROP("bounding_box_distance")) v = nir_ray_query_value_intersection_t;
+      else if (PROP("triangle_barycentric_coord")) v = nir_ray_query_value_intersection_barycentrics;
+      else if (PROP("primitive_id")) v = nir_ray_query_value_intersection_primitive_index;
+      else if (PROP("geometry_id")) v = nir_ray_query_value_intersection_geometry_index;
+      else if (PROP("instance_id")) v = nir_ray_query_value_intersection_instance_id;
+      else if (PROP("user_instance_id")) v = nir_ray_query_value_intersection_instance_id, user = true;
+      else if (PROP("nvmtl_sbt_offset")) v = nir_ray_query_value_intersection_instance_sbt_index;
+      else if (PROP("triangle_front_facing")) v = nir_ray_query_value_intersection_front_face;
+      else if (PROP("ray_origin")) v = nir_ray_query_value_intersection_object_ray_origin;
+      else if (PROP("ray_direction")) v = nir_ray_query_value_intersection_object_ray_direction;
+      else if (PROP("object_to_world_transform")) v = nir_ray_query_value_intersection_object_to_world, matrix = true;
+      else if (PROP("world_to_object_transform")) v = nir_ray_query_value_intersection_world_to_object, matrix = true;
+      else
+         unsupported(t, "ray query: getter %s (%.*s) is not carried yet (transforms and object-space rays are v2)", name,
+                     (int)plen, prop);
+#undef PROP
+      if (matrix) {
+         /* lower_get: AIR's four-column struct from the matrix's columns */
+         if (L.LLVMGetTypeKind(rty) != TY_STRUCT || L.LLVMCountStructElementTypes(rty) != 4)
+            unsupported(t, "ray query: %s result is not AIR's four-column struct", name);
+         struct air_val *r = air_aggregate(t, 4);
+         for (unsigned k = 0; k < 4; k++) {
+            const struct air_type ct = air_type_of(t, L.LLVMStructGetTypeAtIndex(rty, k));
+            if (!ct.is_float || ct.bits != 32 || ct.components != 3)
+               unsupported(t, "ray query: %s result is not AIR's four-column struct", name);
+            r->elems[k] = air_make(t, nir_rq_load(b, 3, 32, air_rq(b, rq), .ray_query_value = v, .committed = committed,
+                                                  .column = k), AIR_VALUE, 0);
+         }
+         air_set_val(t, call, r);
+         return;
+      }
+      if (user) {
+         /* user_id with the side table: its word at the instance id */
+         nir_def *iid = nir_rq_load(b, 1, 32, air_rq(b, rq), .ray_query_value = v, .committed = committed);
+         nir_def *addr = nir_iadd(b, air_table_entry(t, 31), nir_u2u64(b, nir_imul_imm(b, iid, 4)));
+         nir_def *w = nir_load_global(b, 1, 32, addr, .align_mul = 4, .access = ACCESS_NON_WRITEABLE);
+         const struct air_type ut = air_type_of(t, rty);
+         if (ut.bits != 32 || ut.components != 1)
+            unsupported(t, "ray query: %s with a result of another type", name);
+         air_set(t, call, w, AIR_VALUE, 0);
+         return;
+      }
+      const struct air_type at = air_type_of(t, rty);
+      const unsigned bits = v == nir_ray_query_value_intersection_front_face ? 1 : 32;
+      if (at.bits != bits)
+         unsupported(t, "ray query: %s with a result of another type", name);
+      nir_def *r = nir_rq_load(b, at.components, bits, air_rq(b, rq), .ray_query_value = v, .committed = committed);
+      if (is_type && !committed)
+         r = nir_iadd_imm(b, r, 1);
+      air_set(t, call, r, AIR_VALUE, 0);
+      return;
+   }
+   default:
+      unsupported(t, "ray query: %s is not a query call", name);
+   }
 }
 
 /* Buffers read their address from the table, builtins from the system values; threadgroup arguments take the
@@ -13325,8 +13624,13 @@ air_call(struct air_tr *t, LLVMValueRef call)
       air_set(t, call, nir_imm_int64(b, 0), AIR_GLOBAL, 16);
       return;
    }
+   /* round 29: an intersection query object's calls (air_rt_query, ray_query.rs) */
+   if (air_rq_classify(name) != AIR_RQF_NONE) {
+      air_rt_query(t, call, name, air_rq_classify(name));
+      return;
+   }
    if (strstr(name, "_intersection_query.") && air_starts(name, "air."))
-      unsupported(t, "ray query: %s (an intersection query object) is not ported", name);
+      unsupported(t, "ray query: %s (an intersection query object's call the lowering does not classify) is not ported", name);
 
    /* round 20: a kernel's explicit imageblock (air_ib_data, air_ib_slice_write); its extent as the translator gives it
     * (dispatch_texture.rs lower_get_imageblock_extent: the local size's specialization constant, at the result's width) */
@@ -13665,6 +13969,20 @@ air_instruction(struct air_tr *t, LLVMValueRef inst)
    }
    case OP_ICMP: {
       struct air_val *x = air_get(t, L.LLVMGetOperand(inst, 0)), *y = air_get(t, L.LLVMGetOperand(inst, 1));
+      /* Round 29: a pointer into a buffer read through its storage-buffer descriptor tested against null (custom_mesh_vert:
+       * "if (colors)" of an optional [[buffer(5)]]): its address, the table's entry plus its offset, tested as a pointer
+       * the table gives is (the translator's emitter folds an entry parameter's test to false, functions.rs: every
+       * pointer parameter of an entry is not null, so its kept-buffer decision, kept_roots, never sees the test). The
+       * test reads no element of the buffer: the element form the descriptor retry asks for decides nothing here. */
+      if ((x->kind == AIR_SSBO) != (y->kind == AIR_SSBO)) {
+         const int pp = L.LLVMGetICmpPredicate(inst);
+         struct air_val *p = x->kind == AIR_SSBO ? x : y;
+         if ((pp == ICMP_EQ || pp == ICMP_NE) && L.LLVMIsAConstantPointerNull(L.LLVMGetOperand(inst, x->kind == AIR_SSBO ? 1 : 0))) {
+            nir_def *addr = nir_iadd(b, air_table_entry(t, p->desc - 1u), p->off64 ? p->off64 : nir_u2u64(b, p->def));
+            air_set(t, inst, pp == ICMP_EQ ? nir_ieq_imm(b, addr, 0) : nir_ine_imm(b, addr, 0), AIR_VALUE, 0);
+            return;
+         }
+      }
       if (air_vdef(t, x)->bit_size != air_vdef(t, y)->bit_size)
          unsupported(t, "a comparison of pointers of two kinds");
       int pred = L.LLVMGetICmpPredicate(inst);
@@ -19023,7 +19341,14 @@ air_k18_gate(struct air_tr *t, LLVMValueRef node)
             return -2;
       if (!len || (name[0] >= '0' && name[0] <= '9'))
          return -2;
-      return air_tx_gate(t, ralloc_asprintf(t->mem, "@%.*s", (int)len, name));
+      char *key = ralloc_asprintf(t->mem, "@%.*s", (int)len, name);
+      const int tr = air_tx_gate(t, key);
+      /* round 29: a function made without constants: the translator's meta parse reads the gate unspecialized
+       * (static_init_int_global_values of the text as it is), as its reflection does (round 28, air_rf_gate_value);
+       * custom_mesh_vert's [[buffer(14)]] waited on it (use_api_v1, from !is_function_constant_defined(_use_api_v2)) */
+      if (tr == -2 && t->tx && t->tx_run && !t->tx->nreq)
+         return air_tx_gate_unspecialized(t, key);
+      return tr;
    }
    return -2;
 }

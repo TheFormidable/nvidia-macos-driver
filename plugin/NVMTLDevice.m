@@ -2652,16 +2652,9 @@ void nvmtl_air_nir_render_note(NVMTLFunction *vf, NVMTLFunction *ff, BOOL road, 
             (unsigned long)vf->_spirv.length, (unsigned long)ff->_spirv.length]);
     NVMTLFunction *ffx = ff;   // the fragment stage as built: an A8-target variant when a colour attachment is A8Unorm
     ps->_a8mask = a8mask;
-    if (a8mask && !noFrag) {
-        NSString *why = nil; NSData *fa = nvmtl_translate_samplers(ff, nil, a8mask, &why);
-        if (!fa) return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: A8 target variant of %@ REFUSED: %@", ff->_fname, why ?: @"?"]);
-        if (fa != ff->_spirv) {
-            ffx = [NVMTLFunction new]; ffx->_spirv = fa; ffx->_fname = ff->_fname; ffx->_stage = ff->_stage; ffx->_fc = ff->_fc;
-            ffx->_refl = ff->_refl; ffx->_airNames = ff->_airNames; ffx->_arguments = ff->_arguments; ffx->_embedded = ff->_embedded;
-            static _Atomic unsigned na8; if (atomic_fetch_add(&na8, 1) < 8)
-                nvlog("pipeline: %s writes alpha into A8 target(s) mask %#x (%lu B variant)", ff->_fname.UTF8String, a8mask, (unsigned long)fa.length);
-        }
-    }
+    // Round 29: the translator's A8-target variant is made below, for the SPIR-V road only: the road writes A8 targets
+    // itself (NVMTL_AIR_NIR_A8_TARGETS, round 13), and making the variant here first asked the translator for every A8
+    // pipeline the road then took (the measure, NVMTL_AIR_NIR_NO_TRANSLATOR=1, found it: r_a8)
     // Vertex amplification (NVMTL_VERTEX_AMPLIFICATION=1): the descriptor's maxVertexAmplificationCount is the number of
     // views the pipeline's render pass runs. Both stages are re-translated for that count so the view index reads the
     // Vulkan view index; a stage with no AIR left is already a variant and is used as it is. Round 19: with an NVK of
@@ -2712,6 +2705,17 @@ void nvmtl_air_nir_render_note(NVMTLFunction *vf, NVMTLFunction *ff, BOOL road, 
           return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: the AIR-to-NIR road does not make this sampler variant: %@", nirWhy ?: @"?"]);
       // round 19: an amplified pipeline the road did not make: the translator's variants now, as before
       if (ampWant) { NSString *aw = nvmtl_amp_spirv_variants(&vf, &ffx, ff, noFrag, a8mask, ampWant); if (aw) return nvmtl_fail(err, aw); } }
+    // the SPIR-V road's A8-target variant of the fragment stage (an amplified pipeline's variants carry the mask already)
+    if (a8mask && !noFrag && ffx == ff) {
+        NSString *why = nil; NSData *fa = nvmtl_translate_samplers(ff, nil, a8mask, &why);
+        if (!fa) return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: A8 target variant of %@ REFUSED: %@", ff->_fname, why ?: @"?"]);
+        if (fa != ff->_spirv) {
+            ffx = [NVMTLFunction new]; ffx->_spirv = fa; ffx->_fname = ff->_fname; ffx->_stage = ff->_stage; ffx->_fc = ff->_fc;
+            ffx->_refl = ff->_refl; ffx->_airNames = ff->_airNames; ffx->_arguments = ff->_arguments; ffx->_embedded = ff->_embedded;
+            static _Atomic unsigned na8; if (atomic_fetch_add(&na8, 1) < 8)
+                nvlog("pipeline: %s writes alpha into A8 target(s) mask %#x (%lu B variant)", ff->_fname.UTF8String, a8mask, (unsigned long)fa.length);
+        }
+    }
     // The SPIR-V road: a stage newFunctionWithName: made without the translator (phase 4) is translated now; behind the
     // pipeline's crash marker (round 13, NVMTLAirNir.m nvmtl_compile_mark), until the pipeline is made or refused
     char spvMark[PATH_MAX];
@@ -3639,6 +3643,11 @@ static NVMTLFunction *nvmtl_mesh_stage_function(NSString *ll, NSString *stage, N
         }
         free(o); free(k); free(v);
         if (!own) nvlog("mesh pipeline: \"%s\" mode %u: the plugin's lowering declines it - the translator lowers it", mf->_fname.UTF8String, mode);
+    }
+    if (!own && nvmtl_ntx_blocked(NVMTL_NTX_MESH, @"mesh", mf->_fname, nvmtl_air_nir_on() ? @"the plugin's lowering declines it" :
+                                  @"the translator's lowering (the road off)", mf->_air)) {
+        *why = [NSString stringWithFormat:@"\"%@\": %@", mf->_fname, NVMTL_NTX_REFUSAL];
+        return nil;
     }
     if (!own) {
         if (!nvmtl_xlate_ready() || !xlate_lower_mesh2) {

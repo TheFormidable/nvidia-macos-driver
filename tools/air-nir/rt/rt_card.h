@@ -273,6 +273,7 @@ struct rt_case {
    const char *name, *kernel;
    int use_table;           /* -1: no function constant */
    uint32_t mask, cull, opacity, any, ocull, gcull;
+   int must_road;           /* round 29: with the road on, its pipeline must be the road's (not dispatched otherwise) */
 };
 
 static const struct rt_case rt_cases[] = {
@@ -325,6 +326,14 @@ static const struct rt_case rt_cases[] = {
    { "qinst-cullfront", "rq_inst", -1, 0xff, 1, 0, 0, 0, 0 },
    { "qinst-opaque-cullopaque", "rq_inst", -1, 0xff, 0, 1, 0, 1, 0 },
    { "qinst-nonopaque-cullnonopaque", "rq_inst", -1, 0xff, 0, 2, 0, 2, 0 },
+   /* round 29: intersection queries on the road (air_rt_query): the two kernels above and rq_more (abort, the candidate's
+    * distance, the world-space ray, the transforms and the object-space ray), which must take the road there; an NVK
+    * before round 29 refuses a query object (the SPIR-V road: these fail with the road on) */
+   { "r_k29-qprim-cullback", "rq_prim", -1, 0xff, 2, 0, 0, 0, 0, 1 },
+   { "r_k29-qinst-mask5", "rq_inst", -1, 0x05, 0, 0, 0, 0, 0, 1 },
+   { "r_k29-qmore-all", "rq_more", -1, 0xff, 0, 0, 0, 0, 0, 1 },
+   { "r_k29-qmore-any", "rq_more", -1, 0xff, 0, 0, 1, 0, 0, 1 },
+   { "r_k29-qmore-cullback-mask5", "rq_more", -1, 0x05, 2, 0, 0, 0, 0, 1 },
 };
 
 /* rt_ptr3's inputs: a float3 (16 bytes apart) and a half3 (8 bytes apart) per ray, behind two device pointers */
@@ -404,6 +413,13 @@ card(const char *path, const int64_t *c0)
          printf("%-28s FAIL  pipeline not made: %s\n", k->name, e.localizedDescription.UTF8String ?: "(no function)");
          failed++;
          continue;   /* never dispatched with an object that was not made */
+      }
+      if (k->must_road && !(getenv("NVMTL_AIR_NIR") && !strcmp(getenv("NVMTL_AIR_NIR"), "0")) && strcmp(road_of(ps), "nir")) {
+         printf("%-28s FAIL  took the %s road, which it must not with the road on (not dispatched)\n", k->name, road_of(ps));
+         failed++;
+         [ps release];
+         [fn release];
+         continue;
       }
       id<MTLIntersectionFunctionTable> ift = nil;
       if (k->use_table == 1) {
@@ -496,6 +512,13 @@ card(const char *path, const int64_t *c0)
          bad = rt_check(k->name, &p, out.contents, &ident, 1, geoms, ngeoms, &hits, !query);
       } else
          bad = rt_check(k->name, &p, out.contents, in, 3, geoms, ngeoms, &hits, !query);
+      if (!strcmp(k->kernel, "rq_more")) {   /* round 29: the kernel's own checks of the world-space ray and the transforms */
+         const struct rt_out_h *w = out.contents;
+         for (unsigned i = 0; i < RT_W * RT_H; i++)
+            if ((w[i].pad[1] != 0xa5a5a5a5u || w[i].pad[2] != 0xa5a5a5a5u) && bad++ < 4)
+               printf("  %s: ray %u: %s\n", k->name, i, w[i].pad[1] != 0xa5a5a5a5u ? "the world-space ray's getters" :
+                      "the committed instance's transforms or object-space ray");
+      }
       printf("%-28s %s  road %s, %u of %u rays hit%s\n", k->name, bad ? "FAIL" : "PASS", road_of(ps), hits, RT_W * RT_H,
              bad ? "" : "");
       if (bad)

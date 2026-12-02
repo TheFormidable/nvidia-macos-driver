@@ -2118,6 +2118,72 @@ rk24_check(struct rrun *r)
    return true;
 }
 
+/* ---- r_k29_null, r_k29_null_ab (round 29): a pointer into a kept buffer tested against null -------
+ * r_k29.metal: two device float4 arrays read at an index from data (buffers 4 and 5, kept on both roads), the second
+ * one tested against null first, and a constant buffer under a gate the static initializer computes from whether a
+ * function constant is defined (made without constants: present). The null test reads the buffer's address in the
+ * table, as a pointer the table gives is tested; the plugin gives an unbound slot the sink buffer's address (never 0),
+ * so an unbound buffer is not null on either road. _ab: the same through an argument buffer's scale and bias (an
+ * argument kind the kept-buffer port does not cover). */
+static uint32_t rk29_w[4];
+static float rk29_tab[16][4], rk29_col[16][4], rk29_gate[4], rk29_ab[2];
+static void
+rk29_common(struct rrun *r, bool colors)
+{
+   setup_quad(r);
+   rk29_w[0] = rnd() % 16;
+   rk29_w[1] = rnd() % 16;
+   rk29_w[2] = rk29_w[3] = 0;
+   for (unsigned i = 0; i < 16; i++)
+      for (unsigned c = 0; c < 4; c++) {
+         rk29_tab[i][c] = (float)(1 + rnd() % 15) * 0.125f;
+         rk29_col[i][c] = (float)(1 + rnd() % 7) * 0.25f;
+      }
+   for (unsigned c = 0; c < 4; c++)
+      rk29_gate[c] = (float)(rnd() % 8) * 0.0625f;
+   r->vbuf[1] = rbuf(rk29_w, sizeof rk29_w);
+   r->vbuf[2] = rbuf(rk29_gate, sizeof rk29_gate);
+   r->vbuf[4] = rbuf(rk29_tab, sizeof rk29_tab);
+   if (colors)
+      r->vbuf[5] = rbuf(rk29_col, sizeof rk29_col);
+}
+static void rk29_setup(struct rrun *r) { rk29_common(r, true); }
+static void
+rk29ab_setup(struct rrun *r)
+{
+   rk29_common(r, true);
+   rk29_ab[0] = (float)(1 + rnd() % 4) * 0.5f;
+   rk29_ab[1] = (float)(rnd() % 4) * 0.125f;
+   r->vbuf[3] = rbuf(rk29_ab, sizeof rk29_ab);
+}
+static bool
+rk29_want(struct rrun *r, const float *v)
+{
+   for (unsigned py = 0; py < RH; py++)
+      for (unsigned px = 0; px < RW; px++)
+         if (!rwant(r, 0, px, py, v, 4, 1e-6f))
+            return false;
+   return true;
+}
+static bool
+rk29_check(struct rrun *r)
+{
+   const unsigned ix = rk29_w[0] & 15u, jx = (ix + rk29_w[1]) & 15u;
+   float v[4];
+   for (unsigned c = 0; c < 4; c++)
+      v[c] = rk29_tab[ix][c] * rk29_col[jx][c] + rk29_gate[c];
+   return rk29_want(r, v);
+}
+static bool
+rk29ab_check(struct rrun *r)
+{
+   const unsigned ix = rk29_w[0] & 15u, jx = (ix + rk29_w[1]) & 15u;
+   float v[4];
+   for (unsigned c = 0; c < 4; c++)
+      v[c] = rk29_tab[ix][c] * rk29_ab[0] * rk29_col[jx][c] + rk29_ab[1];
+   return rk29_want(r, v);
+}
+
 /* ---- r_k26, r_k26_release (round 26): a function without an oracle, made in the experimental mode ------------------
  * r_k26.metal: a grid of cells in a device int buffer (width, height, each cell's offset of its list in the same buffer),
  * each list a count and indices into a buffer of segments; the pointer to the pixel's list is null outside the grid (a
@@ -3797,7 +3863,15 @@ static const struct rtest rtests[] = {
    { "r_clip", "r_clip", "rc_vs", "rc_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      NULL, setup_quad, rc_check, "1e-4" },
    { "r_primid", "r_primid", "rq_vs", "rq_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
-     NULL, setup_quad, rq_check, "exact; must take the SPIR-V road", true },
+     NULL, setup_quad, rq_check, "exact; until round 28 the frontend refused it and it took the SPIR-V road" },
+   { "r_k29_primid", "r_primid", "rq_vs", "rq_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
+     NULL, setup_quad, rq_check, "exact; round 29: [[primitive_id]] of a fragment on the road, the system value "
+     "spirv_to_nir makes of the translator's PrimitiveId (an NVK before round 29 refuses it: the SPIR-V road)", .road = true },
+   { "r_k29_a8", "r_a8", "ra8_vs", "ra8_fs", { MTLPixelFormatA8Unorm, F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0,
+     NULL, NULL, setup_quad, ra8_check, "1/255; round 29: r_a8 with the translator never asked (NVMTL_AIR_NIR_NO_TRANSLATOR=1): the road writes the "
+     "A8 target itself, and the translator's A8-target variant is made for the SPIR-V road only (before round 29 the "
+     "plugin made it first for every A8 pipeline, so this pipeline was refused)", .road = true,
+     .needs_env = "NVMTL_AIR_NIR_NO_TRANSLATOR" },
    { "r_argpixel", "r_argpixel", "rap_vs", "rap_fs", { F32, F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL,
      NULL, rap_setup, rt_check, "nearest 1e-6, linear 1/128" },
    { "r_fcout", "r_fcout", "rfo_vs", "rfo_fs", { F32, F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, &fc_fcout,
@@ -3975,6 +4049,15 @@ static const struct rtest rtests[] = {
      rk23a_setup, rk24_check, "1e-6 (halves); round 24: the same with a plain half pointer (a runtime array) indexed from "
      "data, which both the translator and the frontend keep; an NVK before round 24 asks the translator's module "
      "(PLUGIN_RUN_NO_SPIRV=1 fails there)", .road = true },
+   { "r_k29_null", "r_k29", "rk29_vs", "rk29_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL,
+     rk29_setup, rk29_check, "1e-6 (exact products); round 29, custom_mesh_vert's shape: a vertex function made without "
+     "constants testing a pointer into a buffer it reads through a storage-buffer descriptor against null, with a "
+     "constant buffer gated by whether a function constant is defined; on the road, no SPIR-V made (an NVK before round "
+     "29 asks the translator's module and refuses it: PLUGIN_RUN_NO_SPIRV=1 fails there)", .road = true },
+   { "r_k29_null_ab", "r_k29", "rk29ab_vs", "rk29_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL,
+     rk29ab_setup, rk29ab_check, "1e-6 (exact products); round 29: the null test beside an argument buffer (an argument "
+     "kind the kept-buffer port does not cover: its buffers decided by the frontend's own analysis); on the road, no "
+     "SPIR-V made (an NVK before round 29 asks the translator's module and refuses it)", .road = true },
    { "r_k26", "r_k26", "rk26_vs", "rk26_fs", { F32 }, NOC, MTLPrimitiveTypeTriangle, 0, 6, 1, 0, NULL, NULL, rk26_setup,
      rk26_check, "1e-6 (exact sums and products); round 26, a function without an oracle: a pointer into a device grid that "
      "is null outside it (a phi with null, tested in the entry and in a helper), the lists it names read through it and the "

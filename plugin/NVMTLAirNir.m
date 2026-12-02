@@ -713,6 +713,12 @@ static int nvmtl_air_nir_shader(NVMTLFunction *f, NSDictionary *tgLen, uint32_t 
         !res->descriptor_wanted)
         return rc;
     const uint32_t wanted = res->descriptor_wanted;
+    // round 29: the measure (NVMTL_AIR_NIR_NO_TRANSLATOR=1, development plugins): the retry asks the translator's module
+    if (nvmtl_ntx_blocked(NVMTL_NTX_DESCRIPTORS, f->_stage, f->_fname,
+                          [NSString stringWithFormat:@"buffers %#x indexed with data, not decided by the frontend: %@", wanted, *why ?: @"?"], f->_air)) {
+        *why = [NSString stringWithFormat:@"%@; %@", *why ?: @"", NVMTL_NTX_REFUSAL];
+        return -1;
+    }
     extern int nvmtl_vk_descriptor_forms(const void *spv, size_t n, int render, uint32_t *mask, uint8_t bits[32], uint32_t *guarded);
     const int quiet = g_fcwarm_quiet; g_fcwarm_quiet = 1;   // round 13: the road takes f; its siblings' SPIR-V is not warmed for this
     NSData *spv = nvmtl_function_spirv(f, "the AIR-to-NIR road reads the buffers the translator's module keeps as descriptors");
@@ -1791,13 +1797,24 @@ void nvmtl_air_nir_refl_check(NVMTLFunction *f)
 
 // Whether newFunctionWithName: leaves the translator out of f (see above). YES: f has the frontend's reflection and its
 // SPIR-V is made when something needs it.
+// round 29: the measure's reason for a function newFunctionWithName: makes with the translator before the frontend is asked
+static BOOL nvmtl_air_nir_lazy_no(NVMTLFunction *f, NSString *why)
+{
+    if (nvmtl_ntx_on() && f) { char saved[1024]; nvmtl_ntx_context(f->_stage, f->_fname, [@"made with the translator at newFunctionWithName: " stringByAppendingString:why], saved); }
+    return NO;
+}
 BOOL nvmtl_air_nir_lazy(NVMTLFunction *f)
 {
-    if (!f || !f->_air.length || nvmtl_air_nir_refl_check_on() || g_app_profile || getenv("NVMTL_BDA_PROBE_FILE")) return NO;
-    if (![f->_stage isEqualToString:@"kernel"] && ![f->_stage isEqualToString:@"vertex"] && ![f->_stage isEqualToString:@"fragment"]) return NO;
+    if (!f || !f->_air.length) return NO;
+    if (nvmtl_ntx_on()) nvmtl_ntx_function(f->_stage, f->_fname);   // round 29: the measure's count
+    if (nvmtl_air_nir_refl_check_on() || g_app_profile || getenv("NVMTL_BDA_PROBE_FILE"))
+        return nvmtl_air_nir_lazy_no(f, @"(a reflection check, an application profile or the address probe reads its SPIR-V)");
+    if (![f->_stage isEqualToString:@"kernel"] && ![f->_stage isEqualToString:@"vertex"] && ![f->_stage isEqualToString:@"fragment"])
+        return nvmtl_air_nir_lazy_no(f, [NSString stringWithFormat:@"(a %@ function is not asked of the frontend there)", f->_stage ?: @"?"]);
     // OpenCL's (AMOGL): a by-value constant argument or an __entry_ wrapper, deferred to newFunctionWithPluginData as before
-    if ([f->_fname hasPrefix:@"__entry_"] || [f->_air rangeOfString:@"!\"air.constant\"" options:NSLiteralSearch].location != NSNotFound) return NO;
-    if (!nvmtl_air_nir_on() || !g_air_nir_v5) return NO;
+    if ([f->_fname hasPrefix:@"__entry_"] || [f->_air rangeOfString:@"!\"air.constant\"" options:NSLiteralSearch].location != NSNotFound)
+        return nvmtl_air_nir_lazy_no(f, @"(OpenCL: a by-value constant argument or an __entry_ wrapper)");
+    if (!nvmtl_air_nir_on() || !g_air_nir_v5) return nvmtl_air_nir_lazy_no(f, @"(the road is off)");
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     NSString *why = nil;
     NSDictionary *d = nil;
@@ -1808,7 +1825,7 @@ BOOL nvmtl_air_nir_lazy(NVMTLFunction *f)
     NSString *what = [NSString stringWithFormat:@"function %@", f->_fname ?: @"?"];
     if (nvmtl_compile_left(id, "nir", who, sizeof who)) {
         nvmtl_compile_said(id, "nir", what.UTF8String, who, "it is made with the translator and its pipelines take the SPIR-V road");
-        return NO;
+        return nvmtl_air_nir_lazy_no(f, @"(its crash marker was left)");
     }
     nvmtl_compile_mark(id, "nir", what.UTF8String, mark);
     @autoreleasepool { d = nvmtl_air_nir_function_reflection(f, &why); }
@@ -1817,6 +1834,9 @@ BOOL nvmtl_air_nir_lazy(NVMTLFunction *f)
     if (!d) {
         nvmtl_air_nir_line("air-nir: %s %s is made with the translator: %s", f->_stage.UTF8String ?: "?", f->_fname.UTF8String ?: "?",
                            why.UTF8String ?: "?");
+        // round 29: the measure's reason for the translation newFunctionWithName: asks next (a context for this function only)
+        if (nvmtl_ntx_on()) { char saved[1024]; nvmtl_ntx_context(f->_stage, f->_fname, [NSString stringWithFormat:@"made with the translator at "
+                                                  "newFunctionWithName: (the frontend does not reflect it): %@", why ?: @"?"], saved); }
         // round 15: a linked function (nvmtl_link_stage's text) is made with the translator at the link, not at newFunctionWithName:
         nvmtl_air_nir_spirv_notice(f->_stage.UTF8String, f->_fname, [(f->_linkedAir ? @"made with the translator at the link: " : @"made with the translator at newFunctionWithName: ") stringByAppendingString:why ?: @"?"]);
         return NO;
@@ -1839,6 +1859,9 @@ NSData *nvmtl_function_spirv(NVMTLFunction *f, const char *why)
     if (!f) return nil;
     @synchronized (f) {
         if (!f->_spirvLazy) return f->_spirv;
+        // round 29: the measure (NVMTL_AIR_NIR_NO_TRANSLATOR=1, development plugins): its SPIR-V is not made
+        if (nvmtl_ntx_blocked(NVMTL_NTX_SPIRV, f->_stage, f->_fname, [NSString stringWithFormat:@"its SPIR-V after the road took it: %s", why ?: "?"], f->_air))
+            return nil;
         const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         NSData *spv = nil; NSString *e = nil;
         if (f->_tileText) {              // round 19: a tile function's rewrite, as its tile pipeline translated it before
