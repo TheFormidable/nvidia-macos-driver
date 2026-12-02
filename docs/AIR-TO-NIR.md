@@ -3823,10 +3823,145 @@ and "not one ret, or the plan budget", 9, instead of the switch bypass merge), c
 (`debug_color_line_vert`), unbound 2 -> 2: 34 -> 33 buffers, 32 -> 31 functions; WindowServer's plugin form 3 as in
 round 29.
 
+## The 3.0.53 crash, every call into the translator guarded, and the linked functions without it (round 31)
+
+Isaac installed 3.0.53 and booted (2026-12-02): the boot was clean, but SecurityAgent (at the login window) and an XPC
+service of a game crashed with SIGSEGV at 0x0 on one stack: `nvmtl_link_stage` -> `nvmtl_air_nir_lazy` ->
+`nvmtl_translator_reflection` -> `nvmtl_reflect_air_cached` -> 0x0. Round 30 opens the translator's library lazily, and
+the translator's reflection of a function whose result said its buffer's access was the translator's
+(`NVMTL_AIR_NIR_RES_REFLECT_ACCESS`) called `nvmtl_reflect` through a pointer nothing had set yet. The function was a
+RenderBox custom fragment linked with an app's effect (SwiftUI's stitchable shaders): a buffer the fragment hands only to
+the effect, which does not read it, in a text the translator's text inliner runs on (the effect keeps its layers in a
+local object: an `alloca` and a pointer store) but does not splice (the effect is not internal). Round 30's measure missed
+it twice: its switch (`NVMTL_AIR_NIR_NO_TRANSLATOR`) refused before that call, and the functions deferred to a link were
+not counted. 72c02f0 (from the cloud) opened the library before that reflection. This round reproduces the crash, guards
+every call, measures the production path with the linked functions counted, and makes the linked functions independent.
+
+**Reproduced** as a normal process on 3.0.53's tree: the card `r_k31_link` (a fragment handing a byte buffer to a
+linked effect that does not read it and keeps its texture in a local array of layers) on a cold cache, the library
+present and not yet opened, no switch: SIGSEGV at 0x0, the same stack. RenderBox's own four custom fragments
+(`custom_effect_fragment`, `primitive_custom_fragment`, `filter_custom_fragment`, `accumulator_custom_fragment` of the
+system's RenderBox library), linked by the plugin's `nvmtl_link_stage` with such an effect (plugin_run's
+`PLUGIN_RUN_LINKM`, `tools/air-nir/metal-linkm/lm_rb_layer.metal`): 8 of 8 crash (with and without constants). With
+72c02f0, none.
+
+**Every call into the translator guarded.** Each call through one of the translator's function pointers (48 sites, 20
+entry points: `xlate`, `_fc`, `_spec`, `_spec_apply`, `_refl`, `_refl_fc`, `_sampler`, `_tglen`, `_stagein`,
+`_tile_rewrite`, `_link`, `_link_rt`, `_link_ext`, `_lower`, `_lower_ex`, `_to_uniform`, `_promote_uniform`,
+`_lower_mesh2`, `_lower_mesh3`, `_free`; `_vrefs` and `_lower_mesh` are read but never called) goes through a wrapper
+(`xl_*`, `NVMTLLibraryLoad.m`) that opens the library, tests the entry point and refuses plainly without them ("the
+translator's library is not available in this process (<entry point>)"), the caller's error path as the translator's own
+refusal; `nvmtl_xlate_ready` also requires `nvmtl_translate_free`. `tools/check_xlate_guards.py` holds that no other code
+calls a pointer and that each wrapper gates its call (it fails on a raw call or a wrapper without its gate; host test).
+Three more places were wrong in a cold process: the link of dynamic-library externs tested `xlate_link_ext` before
+anything opened the library (a cold process refused every such link), a function's reflection opened the library before
+it checked for AIR (iconservicesagent's "(no fragment function)" mapped the translator for nothing), and the
+translator's reflection cache key was made before the library was opened ("untagged": the entry was never stored).
+Run cold, each test in a process of its own (w41/cold-set.sh), four ways: the road on with the library present (242 pass, 10 skipped; the library opened in the 4 processes of the
+shapes refused by design and in no other), the road off with it (241 pass: every SPIR-V path cold, the first call opening
+the library: `nvmtl_translate`, `_fc`, `nvmtl_reflect`, `_fc`, `nvmtl_lower_buffer_addresses_ex`, `nvmtl_lower_mesh3`
+reached), and both with a bundle copy without the library (the road: 242 pass, the library never loaded; the road off:
+237 refused plainly, "the AIR->SPIR-V translator is not loaded"); 0 crashes in 1,008 processes. Of the other 14 entry
+points `nvmtl_translate_free` frees every reached call's result; the other 13 are reached by no test of the set (sampler
+and threadgroup variants, stage-in, tiles, links, uniform promotion: the road or the C ports take them; specialization
+constants: off by default) and are held by the check above.
+
+**The measure, honest.** A development plugin with no switch now says each entry into the translator it actually calls,
+once per function and entry ("TRANSLATOR-CALL", attributed by the gate before it), and names the function the library
+was first opened for; `independence.py log` counts them. A function counts as independent only if the production path
+never opens or calls the translator for it. The linked functions are counted: RenderBox's custom fragments and
+`uber_fragment` and MPSImage's `reduce_statistics_intermediate` linked by the plugin with effects of the measure's own
+(`metal-linkm`: one that reads nothing, one that keeps its layers in a local object, one that reads everything; with
+RenderBox's `_shader_state` constant all ones and without constants), and the AIR cache's 13 functions deferred to a link
+linked as the plugin links them (`tools/air-nir/linkset.c`: the plugin's C link and its hint drop, with effects of the
+entry's own signature that read nothing, one of them keeping a local pointer) and swept. The table is below.
+
+**What covers.**
+- *The reflection of a linked function* is the frontend's: where the translator's text inliner runs and a helper on the
+  way is not internal (a linked effect, a visible function table's functions), `try_inline` leaves the call and the
+  parameter's name stays in the entry, so the translator reads the attributes' or the metadata's access, as for a used
+  parameter; the frontend reads the same. Against the translator's reflection: every linked function compared equal
+  (the plugin's check, `NVMTL_AIR_NIR_REFL_CHECK=1`, on the system's libraries: 28 of 28; the cache's linked texts: 26
+  of 26). `NVMTL_AIR_NIR_RES_REFLECT_ACCESS` is no longer set: no reflection reads the translator.
+- *A texture kept in a local object and read back at a run-time index* (the effects' arrays of layers) was read as an
+  argument buffer's handle word: round 15 stores an argument's handle there as a placeholder (0), and a load LLVM's SROA
+  did not forward took it for a heap slot (slot 0: a wrong texture, no refusal; `r_k31_link` drew 0 where the SPIR-V road
+  drew the texel, before the crash was even reached). The frontend now forwards the handle where one is stored at every
+  place the load can read, chooses among textures by the index where they differ (as the translator selects them:
+  the lowest index's when the index names no store), and refuses what it cannot place.
+- *A linked text's optimization hints*: the link appends each linked module's body with its instruction attachments
+  (`!tbaa`, `!noalias`, `!alias.scope`, `!tbaa.struct`, `!range`, `!llvm.loop`, and `llvm.experimental.noalias.scope.decl`
+  calls) numbered in its own module; in the linked text they named nodes it does not define (LLVM's parser refused the
+  text: the SPIR-V road; an effect built as Metal builds it has them) or other nodes of the entry's. The translator's
+  text reader reads no attachment; the plugin now drops them from a linked text before the frontend reads it
+  (`nvmtl_link_hints.h`, `tools/test_link_hints.c`).
+- *The links themselves* were already the plugin's own, in C (round 20: references and visible function tables, byte for
+  byte the translator's text): every link of this round's sets was made by it (none declined). Left to the translator:
+  the link of dynamic-library externs (`nvmtl_link_externs`, not ported, met in no set) and a table read by an entry that
+  also runs an intersection test (`ift_runtime.rs`, declined by the port); intersection functions themselves are refused
+  by the frontend (as by the translator for most of them).
+- *What needs information AIR does not carry*: none met. What stays refused by design: an effect that reads a texture
+  its entry's constants leave out (made without constants only: RenderBox gives its `_shader_state`; Metal gives no
+  binding to such an argument, and the frontend refuses as it refuses any use of an argument a constant removes).
+
+The independence on the production path (no switch, the translator's library present and opened only when something
+asks), before this round (3.0.53's behaviour with the measure's hooks: w41/plugin-before, NVK w40/nvk-5) and after:
+
+| set | functions | no translator call, before | after | what still needs it after |
+|---|---|---|---|---|
+| the plugin set (plugin_run, road on) | 288 | 280 (the 4 refused by design and this round's 4 cards) | 284 (98.61 %; 284 of 284 without the 4 by design) | the 4 shapes both roads refuse by design |
+| the rt cards / the tg cards | 8 / 4 | 8 / 4 | 8 / 4 | - |
+| MetalAbyss (tests, micro, compile, scene light) | 85 | 85 | 85 (the library never opened) | - (64 pass, 2 features not advertised) |
+| the system's libraries linked (RenderBox's 4 custom fragments and `uber_fragment`, MPSImage's `reduce_statistics_intermediate`; 3 and 2 effects, with and without constants) | 32 links | 21 (8 the translator's reflection: 3.0.53 crashes on these 8; 3 the SPIR-V road; the handle-word reads wrong and unseen) | 28 | 4: made without constants, an effect reads a texture its entry's constants leave out (refused by design) |
+| ... with RenderBox's constants given | 15 | 11 | 15 (100 %) | - |
+| the AIR cache's 13 functions deferred to a link, linked as the plugin links them (2 effects each) | 26 | 17 (9 `REFLECT_ACCESS`) | 26 (100 %) | - |
+| the sets of round 30 swept (the cache in the plugin's form 10,799, WindowServer's 211, its constant variants 26, CoreAnimation's 192, the desktop's 456; made without constants 4,742, inside the cache) | 11,684 | 11,684 (round 30's end) | 11,684 (100 %) | - |
+| **every set, the linked functions included** | 12,123 (the 4 refused by design apart) | 12,099 (99.80 %) | 12,119 (99.97 %) | the 4 constants-off links above; with RenderBox's constant given, 100 % |
+
+The kept buffers of the linked texts against the translator's module (the cache's 26, RenderBox's constant given):
+reflection equal 26 of 26, bugs 0; the frontend keeps more in 8 functions (10 buffers: debt, a new set). Made without
+constants two buffers differ in the bug's direction, each the argument of a buffer the constants leave out: the
+frontend binds nothing (every read of it is folded away), the translator's constant-less module keeps it once its text
+inliner has spliced the helper that reads it; with the constant given both keep the same buffers.
+
+### Tested (round 31)
+
+| test | what | tolerance |
+|---|---|---|
+| plugin_run `r_k31_link` | a byte buffer handed only to a linked effect that does not read it, the effect's texture in a local array of layers indexed at run time | exact; both roads, the same bytes; 3.0.53's plugin crashes (SIGSEGV at 0x0), round 30's behaviour reads a wrong texture and asks the translator's reflection |
+| plugin_run `r_k31_linkmd` | the same effect built as Metal builds it (`!tbaa` in its text) | exact; both roads, the same bytes; before: "use of undefined metadata", the SPIR-V road |
+| plugin_run `r_k31_choice` | two textures in a linked effect's local layers, the one at a run-time index sampled | exact; both roads, the same bytes; before: the SPIR-V road (and, with the hints dropped, heap slot 0) |
+| plugin_run `k31_vft` | a visible function table whose functions ignore a byte buffer they are handed, one keeping its texture in a local object | exact; both roads; before: a wrong value and the translator's reflection |
+| plugin_run `PLUGIN_RUN_LINKM` | the system's RenderBox and MPSImage functions linked by the plugin's `nvmtl_link_stage` (w41/linkm-3.txt), each in its own process | the table above; 3.0.53: 8 crashes |
+| w41/cold-set.sh | every plugin test cold, in its own process: the road on and off, with the translator's library and with a bundle without it | 0 crashes in 1,008 processes; the library opened, with the road on, only by the 4 refused by design; without it every SPIR-V function refused plainly |
+| `tools/check_xlate_guards.py`, `tools/test_link_hints.c` | no call into the translator without the library opened; a linked text's hints dropped | in test_air_nir_plugin: 94 ok |
+| the sweeps | every list, the debt by group against round 30's | bugs 0, reflections different 0, the debt by group as round 30 (33 buffers: the cache 22, WindowServer's constant variants 3, CoreAnimation's 2, the desktop's 1, made without constants 5 and WindowServer's plugin form 3, inside those); the linked texts: reflections equal, bugs 0 with constants |
+
+The full set at the round's code (w41/cp2, logs/r31/cp-end2.log; NVK w41/nvk-6 = 77e12317's frontend, development plugin
+w41/plugin-dev-3, the installed 3.0.53 bundle's translator for the SPIR-V road): the plugin set 242 on the road (10
+skipped) and 241 on the SPIR-V road (11 skipped), the experimental switch 240, robust compute 123 of 123 on both, 99
+render dumps the same on both roads (the r_k31 cards among them), the fetch tests in each mode with the same bytes, the
+WindowServer marker trio, fetch-direct, shared events, the debug layer (9 of 9, the visible-function tests under it with
+0 incorrect-binding messages), with no SPIR-V made 35 of 35 (the r_k31 cards and `k31_vft` among them), mipmaps,
+`r_k29_a8` and `r_a8` with the translator never asked, the plugin set on the road with a bundle without the translator's
+library 242 (library not loaded) and the safe start with it (237 refused plainly, one notice, no crash), MetalAbyss
+without the library (64 PASS lines) and on the production path (85 of 85 functions with no translator call, the library
+never opened), the rt cards 46 of 46 and the tg cards 9 of 9 on both roads with the same bytes, the reflection card (0
+the translator's), the system's linked functions (32 processes, 28 with no translator call) and the cold set (1,008
+processes, 0 crashes). Host tests: test_air_nir_plugin 94 ok, the refusal reasons 5 arms, the switch registry's selftest
+and check (0 problems), test_no_translator and test_link_hints ok. The four fault counters stayed 0 throughout;
+WindowServer logged no GPU line. The first end sweep (at 16adef35) refused 30 of MPS's LSTM kernels made without
+constants: the handle check counted a buffer pointer stored later in the layout as a possible handle; fixed in 77e12317
+(a store not yet made is a placeholder only if it is an argument's or a global's handle), the 30 equal again, and the
+end runs above were made again at that code. A kernel that intersects through an intersection function table with a
+linked intersection function (`metal-linkm/lm_ift`) still needs the translator: the C link declines it, and the frontend
+refuses the linked text (before and after the same).
+The debt (item 4 of the brief) was not worked on this round.
+
 ## Phases
 
 The sections above are the record, round by round, and each keeps the numbers of its day. This is where the phases
-stand now (2026-12-02, the end of round 30).
+stand now (2026-12-02, the end of round 31).
 
 1. **The frontend and its tests** (rounds 1 and 2): done. `nvk/air/air_to_nir.c` reads compute kernels, vertex,
    fragment and tile functions, with their function constants, and gives their reflection; mesh and object stages
@@ -3856,13 +3991,20 @@ stand now (2026-12-02, the end of round 30).
    with no call into the translator at round 29's end (12,042, 99.85 %, at round 28's end). Since round 30 (3.0.53) no
    function on the road asks it (the frontend decides every doubt itself, NVK's ABI 16) and a process on the road does
    not open its library (the road's cache tag and the library index are the plugin's own): 12,061 of 12,061 functions
-   (100 %) over every set, the 4 shapes both roads refuse by design apart; the table is in the round 30 section. What
-   is left of this phase is the translator's role as the oracle (below) and the safe start.
+   (100 %) over every set, the 4 shapes both roads refuse by design apart; the table is in the round 30 section.
+   Round 31 (3.0.54) corrected that measure: it counted neither the functions made at a pipeline's link nor what the
+   production path (no switch) calls, and 3.0.53 crashed on a linked RenderBox fragment whose reflection it asked the
+   translator for. Every call into the translator is now guarded, the production path is measured (TRANSLATOR-CALL), and
+   the linked functions are counted and made without it (the table is in the round 31 section). What is left of this
+   phase is the translator's role as the oracle (below) and the safe start.
 
 What still reads the translator, and what neither road takes:
 
-- **What the measure finds** (round 30, the plugin's own log with every entry blocked and the library kept closed, and
-  the sweeps): nothing on the road. The translator's library is opened only for the SPIR-V road: the safe start
+- **What the measure finds** (round 31: the production path with no switch, each call the plugin actually makes said
+  once per function, the linked functions counted; round 30: the plugin's own log with every entry blocked and the
+  library kept closed, and the sweeps): nothing on the road, linked functions included, but an effect that reads a
+  texture its entry's constants leave out when made without constants (refused by design: Metal binds no such
+  argument). The translator's library is opened only for the SPIR-V road: the safe start
   (`nvairnir=0`, `NVMTL_AIR_NIR=0`), the GPU-fault fallback and the markers, a function both roads refuse by design
   (`ib_refuse`, `mad_sat_v`, `tex_pixborder`, `tex_depth_asize` in the plugin set; none in the cache, WindowServer's,
   CoreAnimation's or the desktop's sets), and the oracle tools (the sweeps, the cards' SPIR-V road). Until round 29 the
@@ -3903,8 +4045,14 @@ What still reads the translator, and what neither road takes:
   frontend as the translator does, `Unused` where the translator's text inliner runs (a texture or sampler argument,
   `alloca ` and `store ptr` in the text) and splices the internal helpers on the way, its attributes' access anywhere
   else. The 284 functions that took the translator's reflection in round 24 (the cache's 191 and 12 more, WindowServer's
-  4, 77 made without constants) take the frontend's, equal key by key; no reflection differs on any list. Only a text
-  the inliner runs on where a helper on the way is not internal would still take the translator's (met nowhere).
+  4, 77 made without constants) take the frontend's, equal key by key; no reflection differs on any list. A text the
+  inliner runs on where a helper on the way is not internal (a linked effect, a table's functions: met in round 31,
+  RenderBox's custom fragments, where 3.0.53 asked the translator and crashed) is the frontend's too since round 31:
+  the name stays in the entry, the attributes' or the metadata's access, equal on every linked function measured.
+- **Linked functions** (round 31): linked by the plugin in C (round 20), their text's optimization hints dropped (each
+  module numbers its own), made and reflected by the frontend. Left to the translator: dynamic-library externs (not
+  ported; met in no set), a table read by an entry that also runs an intersection test (declined by the C port), and
+  intersection functions (refused by the frontend).
 - **MPS's 16 `cnnConvWinograd_*` kernels:** on the road without threadgroup lengths too since round 28, the `void`
   pointer typed as the translator's text types it (unfolded without constants; its vector/scalar pointer merge): 16 of
   16 the translator's length. Neither default holds what the kernels access; their length is the dispatch's.

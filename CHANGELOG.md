@@ -1,5 +1,32 @@
 # Changelog
 
+## 3.0.54
+
+**AIR to NIR, round 31: the 3.0.53 crash fixed** (packaged in round 31 and signed for the owner's RTX 5050, not
+installed). On top of 3.0.53. NVK's ABI stays 16.
+
+### What changed
+
+- **The crash at 0x0 is fixed.** With 3.0.53, SecurityAgent (at the login window) and a game's XPC service crashed
+  making a RenderBox custom fragment linked with an app's effect: its buffer's reflection was asked of the translator,
+  whose library 3.0.53 opens lazily and had not opened yet. The translator's library is now opened before every call
+  into it, and every call refuses plainly without it (a check in the tree holds that no call bypasses it). A process
+  that crashed this way left its crash marker, so that one pipeline took the SPIR-V road after a restart; with 3.0.54
+  such fragments are made on the road without the translator.
+- **Linked functions without the translator.** The reflection of a buffer handed only to a linked effect that does not
+  read it is the frontend's (equal to the translator's on every linked function measured); a linked text's optimization
+  hints, numbered in each module, are dropped before the frontend reads it (an effect built as Metal builds them took
+  the SPIR-V road); a texture an effect keeps in a local array of layers and reads at a run-time index is read right (it
+  read a wrong texture on the road, with no error). The dynamic-library link no longer refuses in a process that has not
+  opened the translator, and a function without AIR no longer opens it.
+- **Measured on the production path** (no switch; the functions made at a pipeline's link counted): every set, the linked functions included (RenderBox's custom fragments
+  and MPSImage's linked with effects of the measure's own, the AIR cache's functions made at a link): 12,119 of 12,123
+  functions (99.97 %) made with no call into the translator, the 4 shapes both roads refuse by design apart (3.0.53's
+  code: 12,099, 99.80 %, and 8 crashes); the 4 left are RenderBox fragments made without their constant whose effect reads
+  a texture that constant leaves out (Metal binds no such argument); with the constant given, 100 %. The translator's
+  library is opened on the road only by the 4 shapes refused by design. Still the translator's: a table of linked
+  intersection functions and dynamic-library externs. Bugs 0, reflections equal, the debt 33 buffers as in 3.0.53.
+
 ## 3.0.53
 
 **AIR to NIR, rounds 28 to 30** (packaged in round 30 and signed for the owner's RTX 5050, not installed: rounds 28 to 30
