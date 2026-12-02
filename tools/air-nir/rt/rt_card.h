@@ -164,7 +164,7 @@ rt_near(double a, double b, double tol)
 
 static int
 rt_check(const char *name, const struct rt_params_h *p, const struct rt_out_h *out, const struct rt_inst *in, unsigned ninst,
-         const struct rt_geom (*geoms)[2], const unsigned *ngeoms, unsigned *hits)
+         const struct rt_geom (*geoms)[2], const unsigned *ngeoms, unsigned *hits, bool front_too)
 {
    unsigned bad = 0;
    *hits = 0;
@@ -200,7 +200,7 @@ rt_check(const char *name, const struct rt_params_h *p, const struct rt_out_h *o
                why = "user instance ID";
             else if (!rt_near(g->distance, h->t, 1e-4) || !rt_near(g->bu, h->u, 2e-4) || !rt_near(g->bv, h->v, 2e-4))
                why = "distance or barycentrics";
-            else if (g->front != h->front)
+            else if (front_too && g->front != h->front)
                why = "front facing";
          }
          if (why && bad++ < 4)
@@ -290,12 +290,41 @@ static const struct rt_case rt_cases[] = {
    { "gated-table", "rt_gated", 1, 0xff, 0, 0, 0, 0, 0 },
    { "unused", "rt_unused", -1, 0x33, 0, 0, 0, 0, 0 },
    { "ptr3", "rt_ptr3", -1, 0, 0, 0, 0, 0, 0 },
-   /* round 27: structure B bound itself, the intersector's defaults and accept-any. Not a cull mode or forced opacity
-    * yet: for a family without instancing both roads read those four parameters one operand early (ray_query.rs and its
-    * frontend copy take them at nargs - 10 .. nargs - 7, single-level instancing's places), so "prim-cullback"
-    * (cull 2) hits back faces on both roads; see docs/notes/air2nir-round27-progress.md */
+   /* round 27: structure B bound itself, the intersector's defaults and accept-any */
    { "prim-all", "rt_prim", -1, 0xff, 0, 0, 0, 0, 0 },
    { "prim-any", "rt_prim", -1, 0xff, 0, 0, 1, 0, 0 },
+   /* round 28: the cull modes and forced opacity of a family without instancing, at its own places (until round 27
+    * both roads read them one argument early, single-level instancing's places: these fail there, except
+    * prim-opaque, prim-nonopaque-cullopaque and prim-skiptri, which that reading happens to give right) */
+   { "prim-cullback", "rt_prim", -1, 0xff, 2, 0, 0, 0, 0 },
+   { "prim-cullfront", "rt_prim", -1, 0xff, 1, 0, 0, 0, 0 },
+   { "prim-opaque", "rt_prim", -1, 0xff, 0, 1, 0, 0, 0 },
+   { "prim-cullopaque", "rt_prim", -1, 0xff, 0, 0, 0, 1, 0 },
+   { "prim-opaque-cullopaque", "rt_prim", -1, 0xff, 0, 1, 0, 1, 0 },
+   { "prim-nonopaque-cullopaque", "rt_prim", -1, 0xff, 0, 2, 0, 1, 0 },
+   { "prim-nonopaque-cullnonopaque", "rt_prim", -1, 0xff, 0, 2, 0, 2, 0 },
+   { "prim-skiptri", "rt_prim", -1, 0xff, 0, 0, 0, 0, 1 },
+   /* round 28: the instanced intersector's remaining forced-opacity cases */
+   { "trace-opaque", "rt_trace", -1, 0xff, 0, 1, 0, 0, 0 },
+   { "trace-opaque-cullopaque", "rt_trace", -1, 0xff, 0, 1, 0, 1, 0 },
+   { "trace-nonopaque-cullnonopaque", "rt_trace", -1, 0xff, 0, 2, 0, 2, 0 },
+   /* round 28: intersection queries (air.reset_intersection_query) over B itself and over the instances. Until round 27
+    * the translator read a primitive query's mask from the i32 0 that follows the structure (no instance passed) and the
+    * four parameters one argument late; the road refuses a query object (it takes the SPIR-V road) */
+   { "qprim-all", "rq_prim", -1, 0xff, 0, 0, 0, 0, 0 },
+   { "qprim-any", "rq_prim", -1, 0xff, 0, 0, 1, 0, 0 },
+   { "qprim-cullback", "rq_prim", -1, 0xff, 2, 0, 0, 0, 0 },
+   { "qprim-cullfront", "rq_prim", -1, 0xff, 1, 0, 0, 0, 0 },
+   { "qprim-cullopaque", "rq_prim", -1, 0xff, 0, 0, 0, 1, 0 },
+   { "qprim-opaque-cullopaque", "rq_prim", -1, 0xff, 0, 1, 0, 1, 0 },
+   { "qprim-nonopaque-cullnonopaque", "rq_prim", -1, 0xff, 0, 2, 0, 2, 0 },
+   { "qprim-skiptri", "rq_prim", -1, 0xff, 0, 0, 0, 0, 1 },
+   { "qinst-all", "rq_inst", -1, 0xff, 0, 0, 0, 0, 0 },
+   { "qinst-mask5", "rq_inst", -1, 0x05, 0, 0, 0, 0, 0 },
+   { "qinst-cullback", "rq_inst", -1, 0xff, 2, 0, 0, 0, 0 },
+   { "qinst-cullfront", "rq_inst", -1, 0xff, 1, 0, 0, 0, 0 },
+   { "qinst-opaque-cullopaque", "rq_inst", -1, 0xff, 0, 1, 0, 1, 0 },
+   { "qinst-nonopaque-cullnonopaque", "rq_inst", -1, 0xff, 0, 2, 0, 2, 0 },
 };
 
 /* rt_ptr3's inputs: a float3 (16 bytes apart) and a half3 (8 bytes apart) per ray, behind two device pointers */
@@ -403,7 +432,8 @@ card(const char *path, const int64_t *c0)
          continue;
       }
       [ce setComputePipelineState:ps];
-      const bool prim = !strcmp(k->kernel, "rt_prim");   /* round 27: the primitive structure B itself */
+      const bool prim = !strcmp(k->kernel, "rt_prim") || !strcmp(k->kernel, "rq_prim");   /* round 27: structure B itself */
+      const bool query = !strncmp(k->kernel, "rq_", 3);   /* round 28: a query's front facing is not read (0) */
       [ce setAccelerationStructure:prim ? blas[1] : tlas atBufferIndex:0];
       [ce setBuffer:out offset:0 atIndex:1];
       [ce setBytes:&p length:sizeof p atIndex:2];
@@ -463,9 +493,9 @@ card(const char *path, const int64_t *c0)
       } else if (prim) {
          /* B under one identity instance: what the plugin's one-instance top level over B makes of it */
          const struct rt_inst ident = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 0, 0, 0 } }, 0xff, 0, 1, 0 };
-         bad = rt_check(k->name, &p, out.contents, &ident, 1, geoms, ngeoms, &hits);
+         bad = rt_check(k->name, &p, out.contents, &ident, 1, geoms, ngeoms, &hits, !query);
       } else
-         bad = rt_check(k->name, &p, out.contents, in, 3, geoms, ngeoms, &hits);
+         bad = rt_check(k->name, &p, out.contents, in, 3, geoms, ngeoms, &hits, !query);
       printf("%-28s %s  road %s, %u of %u rays hit%s\n", k->name, bad ? "FAIL" : "PASS", road_of(ps), hits, RT_W * RT_H,
              bad ? "" : "");
       if (bad)

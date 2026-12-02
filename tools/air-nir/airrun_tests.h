@@ -1687,6 +1687,73 @@ fc_vec_check(struct run *r)
    return ok;
 }
 
+/* --- fc_pair (round 28) ---------------------------------------------------------------------------------------- */
+
+/* a uint constant at index 7 the static initializer turns into a uchar2 pair (MPSPermute3's shape): 4 -> (1, 2),
+ * 3 -> (0, 1), none (reads 0) -> (0, 2) */
+static const struct fcset fc_pair_a = { 1, { { 7, 4, { 4, 0, 0, 0 } } } };
+static const struct fcset fc_pair_b = { 1, { { 7, 4, { 3, 0, 0, 0 } } } };
+
+static bool
+fc_pair_check(struct run *r)
+{
+   const uint8_t *p = fc_get(r->t->fc, 7);
+   uint32_t user = 0;
+   if (p)
+      memcpy(&user, p, 4);
+   const uint32_t fwd = user & 1, shift = (user >> 1) & 15;
+   uint32_t px, py;
+   if (fwd == 0 && shift == 2)
+      px = 1, py = 2;
+   else
+      px = 0, py = fwd ? shift : (uint8_t)(2 - shift);
+   unsigned n = r->threads;
+   uint32_t *want = calloc(n, 4);
+   for (unsigned i = 0; i < n; i++)
+      want[i] = px * 1000u + py * 10u + shift * 100000u + i * (px + py + 1u);
+   bool ok = check_u32(r, "out", S(r, 0), want, n, 1);
+   free(want);
+   return ok;
+}
+
+/* --- fc_gate28 (round 28) ------------------------------------------------------------------------------------- */
+
+/* VideoToolbox's shape: buffer 1 and texture 0 gated by a value the static initializer computes from constant 9
+ * (defined or not) or, by a switch, from constant 11; a mode from constant 10. Made without constants: the gate false,
+ * mode 3 (the frontend's own reflection at newFunctionWithName:, no SPIR-V) */
+static void
+fc_gate28_setup(struct run *r)
+{
+   unsigned n = r->threads;
+   uint32_t *o = slot(r, 0, n * 4);
+   uint32_t *extra = slot(r, 1, n * 4);
+   for (unsigned i = 0; i < n; i++) {
+      o[i] = 0xdeadbeefu;
+      extra[i] = rnd() & 0xffffu;
+   }
+}
+
+static bool
+fc_gate28_check(struct run *r)
+{
+   const uint8_t *hp = fc_get(r->t->fc, 9), *m = fc_get(r->t->fc, 10);
+   const bool on = hp && hp[0];
+   uint32_t mode = 3;
+   if (m) {
+      uint32_t v;
+      memcpy(&v, m, 4);
+      mode = v > 4 ? v - 4 : v + 7;
+   }
+   unsigned n = r->threads;
+   const uint32_t *extra = S(r, 1);
+   uint32_t *want = calloc(n, 4);
+   for (unsigned i = 0; i < n; i++)
+      want[i] = i * 3u + mode + (on ? extra[i] : 0);
+   bool ok = check_u32(r, "out", S(r, 0), want, n, 1);
+   free(want);
+   return ok;
+}
+
 /* --- stage_in_k (round 13) ------------------------------------------------------------------------------------- */
 
 /* the attributes' buffers (the layout plugin_run.m gives the pipeline): buffer 1, 8 elements of 20 bytes, float3 p at 0,
@@ -4615,6 +4682,14 @@ static const struct test tests[] = {
      fc_vec_check },
    { "fc_vec_none", "fc_vec", "fc_vec", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL, fc_vec_setup,
      fc_vec_check },
+   { "r_k28_pair_a", "fc_pair", "fc_pair", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, MUST_ROAD, &fc_pair_a, fc_vec_setup,
+     fc_pair_check },
+   { "r_k28_pair_b", "fc_pair", "fc_pair", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, MUST_ROAD, &fc_pair_b, fc_vec_setup,
+     fc_pair_check },
+   { "r_k28_pair_none", "fc_pair", "fc_pair", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, MUST_ROAD, NULL, fc_vec_setup,
+     fc_pair_check },
+   { "r_k28_gate_none", "fc_gate28", "fc_gate28", { 64, 1, 1 }, { 2, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, NULL,
+     fc_gate28_setup, fc_gate28_check },
    { "fc_gate_on", "fc_gate", "fc_gate", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, &fc_gate_on, fc_gate_setup,
      fc_gate_check },
    { "fc_gate_off", "fc_gate", "fc_gate", { 64, 1, 1 }, { 4, 1, 1 }, { 0 }, MUST_ROAD | NO_SPIRV, &fc_gate_off, fc_gate_setup,

@@ -3011,6 +3011,8 @@ struct air_pre {
    struct hash_table *held;      /* an alloca -> the buffers of the pointers stored in it */
    LLVMValueRef leaf;            /* round 25 (debug): the value air_pre_data last called data, NULL for its budget */
    struct hash_table *param_fn;  /* round 25: a helper's parameter -> its function */
+   struct set *phis;             /* round 28: the phis one GEP's walk has met (data_dependent's seen set) */
+   struct hash_table *planned;   /* round 28: a function -> (void *)1 planned (its phis OpPhi), 2 not known */
 };
 
 static uint32_t
@@ -3109,6 +3111,33 @@ air_pre_param_data(struct air_pre *p, LLVMValueRef v, unsigned *budget)
    return false;
 }
 
+static unsigned air_k16_cfg(struct air_tr *t, LLVMValueRef fn);
+
+/* Round 28: the phis of fn are OpPhi in the translator's module: its plan is one the port proves the planner admits
+ * (air_k16_cfg, without side effects on the port's own state). Where the planner rejects a plan its relooper demotes
+ * every phi of the function to a Function variable, whose load data_dependent calls data (docs/AIR-TO-NIR.md, round 25,
+ * "phis"), so a phi of a function the port does not decide stays data */
+static bool
+air_pre_planned(struct air_pre *p, LLVMValueRef fn)
+{
+   struct air_tr *t = p->t;
+   if (!p->planned)
+      p->planned = _mesa_pointer_hash_table_create(t->mem);
+   struct hash_entry *e = _mesa_hash_table_search(p->planned, fn);
+   if (e)
+      return (uintptr_t)e->data == 1;
+   struct k16_graph *graph = t->k16_graph;
+   const char *why = t->k16_why;
+   const bool planned = air_k16_cfg(t, fn) != 0;
+   if (getenv("NVMTL_AIR_NIR_DEBUG"))
+      fprintf(stderr, "air-nir: k28 plan of %s: %s\n", air_name(fn, NULL),
+              planned ? "admitted (its phis OpPhi)" : t->k16_why ? t->k16_why : "not decided");
+   t->k16_graph = graph;
+   t->k16_why = why;
+   _mesa_hash_table_insert(p->planned, fn, (void *)(uintptr_t)(planned ? 1 : 2));
+   return planned;
+}
+
 static bool
 air_pre_data(struct air_pre *p, LLVMValueRef v, unsigned *budget)
 {
@@ -3126,8 +3155,26 @@ air_pre_data(struct air_pre *p, LLVMValueRef v, unsigned *budget)
    if (!_mesa_set_search(p->insts, v))
       return false;   /* a constant, or an entry argument */
    switch (L.LLVMGetInstructionOpcode(v)) {
-   case OP_LOAD: case OP_PHI:
+   case OP_LOAD:
       return p->leaf = v, true;
+   case OP_PHI: {
+      /* round 28: data_dependent's Op::Phi (wrapper/src/buffer_addresses.rs:43): data where one of its values is; a
+       * phi met again on the same access chain's walk is not (its seen set, line 36, fresh per access chain, line 73).
+       * The emitter keeps an AIR phi an OpPhi of the same values (native/emitter/functions.rs) in a function whose plan
+       * the planner admits (air_pre_planned). A phi of constants (a GL program's array index chosen by a switch) is no
+       * data there */
+      if (!air_pre_planned(p, L.LLVMGetBasicBlockParent(L.LLVMGetInstructionParent(v))))
+         return p->leaf = v, true;   /* the planner's verdict not known: the relooper may demote it */
+      if (!p->phis)
+         p->phis = _mesa_pointer_set_create(p->t->mem);
+      if (_mesa_set_search(p->phis, v))
+         return false;
+      _mesa_set_add(p->phis, v);
+      for (unsigned i = 0; i < L.LLVMCountIncoming(v); i++)
+         if (air_pre_data(p, L.LLVMGetIncomingValue(v, i), budget))
+            return true;
+      return false;
+   }
    case OP_CALL: {
       LLVMValueRef callee = L.LLVMGetCalledValue(v);
       if (!callee || !L.LLVMIsAFunction(callee) ||
@@ -6823,8 +6870,12 @@ static bool
 air_k23_no_rta(struct air_tr *t, LLVMValueRef entry, LLVMValueRef q, LLVMTypeRef *block, const char **whyp)
 {
    *block = NULL;
-   if (L.LLVMGetTypeKind(L.LLVMTypeOf(q)) != TY_POINTER || L.LLVMGetPointerAddressSpace(L.LLVMTypeOf(q)) != 1)
-      K23_NO("not a device buffer");
+   /* round 28: a constant buffer too (a `constant T&`): stage_input's buffer typing (passes/stage_input/mod.rs:1079-1190,
+    * role "buffer") and the emitter's pointee (ir/pointer_pointees.rs) read no address space; only a threadgroup
+    * buffer is typed apart (:638) */
+   if (L.LLVMGetTypeKind(L.LLVMTypeOf(q)) != TY_POINTER ||
+       (L.LLVMGetPointerAddressSpace(L.LLVMTypeOf(q)) != 1 && L.LLVMGetPointerAddressSpace(L.LLVMTypeOf(q)) != 2))
+      K23_NO("not a device or constant buffer");
    struct k23_member m[K23_MAX];
    unsigned n = 0;
    air_k23_member(m, &n, entry, q);
@@ -7911,6 +7962,8 @@ air_dd_before_passes(struct air_tr *t)
       const uint32_t m = air_pre_mask(p.ptr, L.LLVMGetOperand(gep, 0));
       if (!m || ((t->pre_wanted & m) == m && !want_dbg))
          continue;
+      if (p.phis)
+         _mesa_set_clear(p.phis, NULL);   /* round 28: one seen set per access chain */
       for (int k = 1; k < L.LLVMGetNumOperands(gep); k++) {
          unsigned budget = 24;
          if (air_pre_data(&p, L.LLVMGetOperand(gep, k), &budget)) {
@@ -8446,6 +8499,23 @@ air_rt_table_index(const struct air_rt_family *f)
    return 5 + (f->instancing != 0) + (f->pmotion || f->imotion);
 }
 
+/* round 28: cull_mode_argument_index, accept_any_argument_index (meta/intersections.rs): the first of the four
+ * intersection parameters (triangle, geometry and opacity cull modes, forced opacity) after the table, the payload's
+ * pointer and size and an i32 0 (a function buffer: its size and stride after its address, its user data before the
+ * payload); accept_any last (a function buffer: two i32s follow it). Before, nargs - 10 .. nargs - 7: single-level
+ * instancing's places, one argument early for a primitive structure. */
+static unsigned
+air_rt_cull_index(const struct air_rt_family *f)
+{
+   return air_rt_table_index(f) + 4 + (f->ifb ? 2 : 0) + f->user;
+}
+
+static unsigned
+air_rt_any_index(const struct air_rt_family *f)
+{
+   return air_rt_argument_count(f) - 1 - (f->ifb ? 2 : 0);
+}
+
 /* ray_query.rs tags_are_carried */
 static bool
 air_rt_tags_carried(const char *name)
@@ -8695,11 +8765,12 @@ air_rt_intersect(struct air_tr *t, LLVMValueRef call, const char *name)
    if (origin->num_components != 3 || dir->num_components != 3 || origin->bit_size != 32 || dir->bit_size != 32 ||
        tmin->bit_size != 32 || tmax->bit_size != 32 || mask->bit_size != 32)
       unsupported(t, "ray query: %s with a ray of another shape", name);
-   nir_def *tri_cull = air_vdef(t, air_get(t, L.LLVMGetOperand(call, nargs - 10)));
-   nir_def *geo_cull = air_vdef(t, air_get(t, L.LLVMGetOperand(call, nargs - 9)));
-   nir_def *opa_cull = air_vdef(t, air_get(t, L.LLVMGetOperand(call, nargs - 8)));
-   nir_def *forced = air_vdef(t, air_get(t, L.LLVMGetOperand(call, nargs - 7)));
-   nir_def *any = air_vdef(t, air_get(t, L.LLVMGetOperand(call, nargs - 1)));
+   const unsigned cull = air_rt_cull_index(&fam);
+   nir_def *tri_cull = air_vdef(t, air_get(t, L.LLVMGetOperand(call, cull)));
+   nir_def *geo_cull = air_vdef(t, air_get(t, L.LLVMGetOperand(call, cull + 1)));
+   nir_def *opa_cull = air_vdef(t, air_get(t, L.LLVMGetOperand(call, cull + 2)));
+   nir_def *forced = air_vdef(t, air_get(t, L.LLVMGetOperand(call, cull + 3)));
+   nir_def *any = air_vdef(t, air_get(t, L.LLVMGetOperand(call, air_rt_any_index(&fam))));
    if (tri_cull->bit_size != 32 || geo_cull->bit_size != 32 || opa_cull->bit_size != 32 || forced->bit_size != 32 ||
        any->bit_size != 1)
       unsupported(t, "ray query: %s with intersection parameters of another type", name);
@@ -14664,8 +14735,29 @@ air_eval_instruction(struct air_eval *e, LLVMValueRef inst, LLVMBasicBlockRef pr
          struct air_ev x = air_eval_value(e, L.LLVMGetOperand(inst, 1));
          r = v;
          r.size = air_eval_size(t, vty);
+         /* round 28: a constant vector whose other lanes are known and whose lane k is poison or undef (MPSPermute3's
+          * static initializer: insertelement <2 x i8> <i8 0, i8 poison>, %v, 1) is known once lane k is: its other
+          * lanes' bytes, the inserted lane's */
+         LLVMValueRef base = L.LLVMGetOperand(inst, 0);
+         bool others = !v.known && !L.LLVMIsAUndefValue(base) && (L.LLVMIsAConstantVector(base) || L.LLVMIsAConstantDataVector(base));
+         const unsigned lanes = L.LLVMGetVectorSize(vty);
+         for (unsigned j = 0; others && j < lanes; j++) {
+            if (j == k)
+               continue;
+            LLVMValueRef el = L.LLVMGetAggregateElement(base, j);
+            if (!el || L.LLVMIsAUndefValue(el) || !L.LLVMIsAConstantInt(el) || (j + 1) * es > sizeof r.b) {
+               others = false;
+               break;
+            }
+            struct air_ev ej = air_eval_value(e, el);
+            if (!ej.known || ej.mem) {
+               others = false;
+               break;
+            }
+            memcpy(r.b + j * es, ej.b, es);
+         }
          memcpy(r.b + k * es, x.b, es);
-         r.known = (v.known || L.LLVMIsAUndefValue(L.LLVMGetOperand(inst, 0))) && x.known;
+         r.known = (v.known || others || L.LLVMIsAUndefValue(L.LLVMGetOperand(inst, 0))) && x.known;
       }
       break;
    }
@@ -15278,6 +15370,31 @@ air_tx_split_once(struct air_tx_s s, const char *sep, struct air_tx_s *a, struct
    return true;
 }
 
+/* round 28: the k-th piece of s split at the commas outside <>, [], {} and () (meta/globals.rs
+ * split_top_level_operands, a select's vector literal arm), false when there are fewer */
+static bool
+air_tx_piece_top(struct air_tx_s s, unsigned k, struct air_tx_s *out)
+{
+   int depth = 0;
+   size_t start = 0;
+   for (size_t i = 0; i <= s.n; i++) {
+      const char c = i < s.n ? s.p[i] : ',';
+      if (c == '<' || c == '[' || c == '{' || c == '(')
+         depth++;
+      else if (c == '>' || c == ']' || c == '}' || c == ')')
+         depth--;
+      else if (c == ',' && (depth == 0 || i == s.n)) {
+         if (!k) {
+            *out = air_tx_mk(s.p + start, i - start);
+            return true;
+         }
+         k--;
+         start = i + 1;
+      }
+   }
+   return false;
+}
+
 /* the k-th piece of s split at c (str::split(c).nth(k)), false when there are fewer */
 static bool
 air_tx_piece(struct air_tx_s s, char c, unsigned k, struct air_tx_s *out)
@@ -15725,12 +15842,12 @@ air_tx_rhs(struct air_tx *x, struct air_tx_s rhs)
    rest = rhs;
    if (air_tx_strip(&rest, "select ")) {
       struct air_tx_s p0, pc;
-      if (!air_tx_piece(rest, ',', 0, &p0))
+      if (!air_tx_piece_top(rest, 0, &p0))
          return NULL;
       const struct air_tx_val *c = air_tx_token(x, air_tx_value_token(p0));
       if (!c || c->k == AIR_TX_VEC)
          return NULL;
-      if (!air_tx_piece(rest, ',', c->v ? 1 : 2, &pc))
+      if (!air_tx_piece_top(rest, c->v ? 1 : 2, &pc))
          return NULL;
       return air_tx_token(x, air_tx_value_token(pc));
    }
@@ -18938,7 +19055,12 @@ air_rf_gate_value(struct air_tr *t, LLVMValueRef gate)
          plain = (name[k] >= 'a' && name[k] <= 'z') || (name[k] >= 'A' && name[k] <= 'Z') ||
                  (name[k] >= '0' && name[k] <= '9') || name[k] == '-' || name[k] == '$' || name[k] == '.' || name[k] == '_';
       char *key = plain ? ralloc_asprintf(t->mem, "@%.*s", (int)len, name) : NULL;
-      const int tr = key ? air_tx_gate(t, key) : -2;
+      int tr = key ? air_tx_gate(t, key) : -2;
+      /* round 28: a function made without constants: the translator's reflection reads the AIR unspecialized (its
+       * meta parse, static_init_int_global_values of the text as it is), as the gated buffers' roles read it
+       * (air_tx_gate_unspecialized); VideoToolbox's VTMTS* functions waited on it */
+      if (tr == -2 && key && t->tx && t->tx_run && !t->tx->nreq)
+         tr = air_tx_gate_unspecialized(t, key);
       if (tr >= 0 && tr == own)
          return tr;
       if (tr == -1)
@@ -19702,6 +19824,235 @@ air_tg_decide(struct air_tr *t, LLVMTypeRef *src, unsigned n, LLVMTypeRef *vec, 
    return (uint32_t)(MAX2(MIN2(512ull, 32768ull / size), 1ull) * size);
 }
 
+/* Round 28: the translator's vector/scalar pointer merge (native/vec_scalar_merge.rs lower_vector_scalar_pointer_merge,
+ * emit_tiers.rs: run on the entry's text once lower_air_text has inlined its helpers, before raw-buffer inference) as
+ * it reaches a threadgroup pointer. classify:213-302: a GEP's pointee is its source vector (one index) or scalar (a simple
+ * type: an integer, half, float, double, bfloat or ptr), a pointer bitcast's its source's, a phi's or a pointer select's
+ * the merge of its local arms (one element type, else unknown; scalar and vector arms of one element: a mismatch,
+ * scalar). unify_mismatch_elem:666-681: where every mismatch of the body has one element E, the component of the
+ * mismatches (GEP bases, bitcasts, phi and select arms) is rewritten (rewrite_line:683-725): its GEPs of a vector of E
+ * become GEPs of E, its loads and stores of a vector of E are split into E's. widen_targets:422-466 never reaches a
+ * threadgroup pointer (is_word_addressable_ptr: addrspace(1) and (2) only). The body is the entry and every helper it
+ * calls, a helper's parameter standing for its call's argument (one call; several calls whose arguments disagree make
+ * it inexact). With no function-constant values the translator's text is the AIR unfolded (fc_air_specialize.rs:21-23),
+ * so every block counts; with values, the blocks and functions the folding keeps (air_k18). */
+#define VSM_UNKNOWN 0
+#define VSM_SCALAR 1
+#define VSM_VEC 2
+
+struct air_vsm_pt {
+   unsigned kind, lanes;
+   LLVMTypeRef elem;
+};
+
+struct air_vsm {
+   struct air_tr *t;
+   bool folded, inexact;
+   struct hash_table *pt;      /* instruction -> struct air_vsm_pt */
+   struct hash_table *args;    /* a helper's parameter -> util_dynarray of its calls' arguments */
+   struct set *mism, *round_mism;
+   LLVMTypeRef unified;        /* the one element of every mismatch, or NULL */
+};
+
+static bool
+air_vsm_simple(LLVMTypeRef ty)
+{
+   const int k = L.LLVMGetTypeKind(ty);
+   return k == TY_INTEGER || k == TY_HALF || k == TY_FLOAT || k == TY_DOUBLE || k == 18 /* bfloat */ ||
+          (k == TY_POINTER && L.LLVMGetPointerAddressSpace(ty) == 0);
+}
+
+static struct air_vsm_pt
+air_vsm_get(struct air_vsm *v, LLVMValueRef x, unsigned depth)
+{
+   struct air_vsm_pt u = { VSM_UNKNOWN, 0, NULL };
+   if (!x || depth > 64)
+      return u;
+   struct hash_entry *e = _mesa_hash_table_search(v->pt, x);
+   if (e)
+      return *(struct air_vsm_pt *)e->data;
+   if (!L.LLVMIsAArgument(x))
+      return u;
+   /* inlined: the parameter is its call's argument */
+   e = _mesa_hash_table_search(v->args, x);
+   if (!e)
+      return u;
+   struct util_dynarray *a = e->data;
+   bool first = true;
+   util_dynarray_foreach(a, LLVMValueRef, arg) {
+      struct air_vsm_pt p = air_vsm_get(v, *arg, depth + 1);
+      if (first)
+         u = p, first = false;
+      else if (p.kind != u.kind || p.lanes != u.lanes || p.elem != u.elem) {
+         v->inexact = true;
+         return (struct air_vsm_pt){ VSM_UNKNOWN, 0, NULL };
+      }
+   }
+   return u;
+}
+
+static void
+air_vsm_merge_arm(struct air_vsm *v, LLVMValueRef arm, LLVMTypeRef *elems, unsigned *ne, bool *scalar,
+                  unsigned *lanes, bool *consistent)
+{
+   if (!L.LLVMIsAInstruction(arm) && !L.LLVMIsAArgument(arm))
+      return;   /* phi_arm_values, select_arm_values: locals only */
+   struct air_vsm_pt p = air_vsm_get(v, arm, 0);
+   if (p.kind == VSM_UNKNOWN)
+      return;
+   bool seen = false;
+   for (unsigned i = 0; i < *ne; i++)
+      seen |= elems[i] == p.elem;
+   if (!seen && *ne < 2)
+      elems[(*ne)++] = p.elem;
+   else if (!seen)
+      *ne = 3;
+   if (p.kind == VSM_SCALAR)
+      *scalar = true;
+   else if (*lanes && *lanes != p.lanes)
+      *consistent = false;
+   else
+      *lanes = p.lanes;
+}
+
+static struct air_vsm_pt
+air_vsm_compute(struct air_vsm *v, LLVMValueRef ins)
+{
+   struct air_vsm_pt u = { VSM_UNKNOWN, 0, NULL };
+   const int op = L.LLVMGetInstructionOpcode(ins);
+   if (op == OP_GEP) {
+      LLVMTypeRef src = L.LLVMGetGEPSourceElementType(ins);
+      if (L.LLVMGetTypeKind(src) == TY_VECTOR && air_vsm_simple(L.LLVMGetElementType(src)))
+         return (struct air_vsm_pt){ L.LLVMGetNumOperands(ins) == 2 ? VSM_VEC : VSM_SCALAR, L.LLVMGetVectorSize(src),
+                                     L.LLVMGetElementType(src) };
+      if (air_vsm_simple(src))
+         return (struct air_vsm_pt){ VSM_SCALAR, 0, src };
+      return u;
+   }
+   if (op == OP_BITCAST) {
+      if (L.LLVMGetTypeKind(L.LLVMTypeOf(ins)) != TY_POINTER ||
+          L.LLVMGetTypeKind(L.LLVMTypeOf(L.LLVMGetOperand(ins, 0))) != TY_POINTER)
+         return u;
+      return air_vsm_get(v, L.LLVMGetOperand(ins, 0), 0);
+   }
+   if (op != OP_PHI && !(op == OP_SELECT && L.LLVMGetTypeKind(L.LLVMTypeOf(ins)) == TY_POINTER))
+      return u;
+   LLVMTypeRef elems[2];
+   unsigned ne = 0, lanes = 0;
+   bool scalar = false, consistent = true;
+   if (op == OP_PHI) {
+      for (unsigned i = 0; i < L.LLVMCountIncoming(ins); i++)
+         air_vsm_merge_arm(v, L.LLVMGetIncomingValue(ins, i), elems, &ne, &scalar, &lanes, &consistent);
+   } else {
+      air_vsm_merge_arm(v, L.LLVMGetOperand(ins, 1), elems, &ne, &scalar, &lanes, &consistent);
+      air_vsm_merge_arm(v, L.LLVMGetOperand(ins, 2), elems, &ne, &scalar, &lanes, &consistent);
+   }
+   if (ne != 1 || !consistent)
+      return u;
+   if (scalar && lanes) {
+      _mesa_set_add(v->round_mism, ins);
+      return (struct air_vsm_pt){ VSM_SCALAR, 0, elems[0] };
+   }
+   if (scalar)
+      return (struct air_vsm_pt){ VSM_SCALAR, 0, elems[0] };
+   if (lanes)
+      return (struct air_vsm_pt){ VSM_VEC, lanes, elems[0] };
+   return u;
+}
+
+static bool
+air_vsm_block_counts(const struct air_vsm *v, LLVMBasicBlockRef bb)
+{
+   return !v->folded || (air_k18_live_block(v->t, bb) && air_k18_live_fn(v->t, L.LLVMGetBasicBlockParent(bb)));
+}
+
+static void
+air_vsm_build(struct air_tr *t, LLVMValueRef entry, bool folded, struct air_vsm *v)
+{
+   memset(v, 0, sizeof *v);
+   v->t = t;
+   v->folded = folded;
+   v->pt = _mesa_pointer_hash_table_create(t->mem);
+   v->args = _mesa_pointer_hash_table_create(t->mem);
+   v->mism = _mesa_pointer_set_create(t->mem);
+   /* the body: the entry and the helpers it calls, transitively */
+   struct util_dynarray fns, ins;
+   util_dynarray_init(&fns, t->mem);
+   util_dynarray_init(&ins, t->mem);
+   struct set *seen = _mesa_pointer_set_create(t->mem);
+   _mesa_set_add(seen, entry);
+   util_dynarray_append_typed(&fns, LLVMValueRef, entry);
+   for (unsigned k = 0; k < util_dynarray_num_elements(&fns, LLVMValueRef); k++) {
+      LLVMValueRef f = *util_dynarray_element(&fns, LLVMValueRef, k);
+      for (LLVMBasicBlockRef bb = L.LLVMGetFirstBasicBlock(f); bb; bb = L.LLVMGetNextBasicBlock(bb)) {
+         if (!air_vsm_block_counts(v, bb))
+            continue;
+         for (LLVMValueRef i = L.LLVMGetFirstInstruction(bb); i; i = L.LLVMGetNextInstruction(i)) {
+            const int op = L.LLVMGetInstructionOpcode(i);
+            if (op == OP_GEP || op == OP_BITCAST || op == OP_PHI || op == OP_SELECT)
+               util_dynarray_append_typed(&ins, LLVMValueRef, i);
+            if (op != OP_CALL)
+               continue;
+            LLVMValueRef callee = L.LLVMGetCalledValue(i);
+            if (!callee || !L.LLVMIsAFunction(callee) || L.LLVMIsDeclaration(callee))
+               continue;
+            const unsigned n = MIN2(L.LLVMGetNumArgOperands(i), L.LLVMCountParams(callee));
+            for (unsigned a = 0; a < n; a++) {
+               LLVMValueRef p = L.LLVMGetParam(callee, a);
+               struct hash_entry *e = _mesa_hash_table_search(v->args, p);
+               struct util_dynarray *d = e ? e->data : NULL;
+               if (!d) {
+                  d = rzalloc(t->mem, struct util_dynarray);
+                  util_dynarray_init(d, t->mem);
+                  _mesa_hash_table_insert(v->args, p, d);
+               }
+               util_dynarray_append_typed(d, LLVMValueRef, L.LLVMGetOperand(i, a));
+            }
+            if (!_mesa_set_search(seen, callee)) {
+               _mesa_set_add(seen, callee);
+               util_dynarray_append_typed(&fns, LLVMValueRef, callee);
+            }
+         }
+      }
+   }
+   /* classify: to a fixpoint; the mismatches of the last round */
+   const unsigned n = util_dynarray_num_elements(&ins, LLVMValueRef);
+   for (unsigned round = 0; round <= n + 1; round++) {
+      bool changed = false;
+      v->round_mism = _mesa_pointer_set_create(t->mem);
+      v->inexact = false;
+      util_dynarray_foreach(&ins, LLVMValueRef, ip) {
+         struct air_vsm_pt p = air_vsm_compute(v, *ip);
+         struct hash_entry *e = _mesa_hash_table_search(v->pt, *ip);
+         struct air_vsm_pt *old = e ? e->data : NULL;
+         if (old && old->kind == p.kind && old->lanes == p.lanes && old->elem == p.elem)
+            continue;
+         if (!old && p.kind == VSM_UNKNOWN)
+            continue;
+         if (!old) {
+            old = ralloc(t->mem, struct air_vsm_pt);
+            _mesa_hash_table_insert(v->pt, *ip, old);
+         }
+         *old = p;
+         changed = true;
+      }
+      v->mism = v->round_mism;
+      if (!changed)
+         break;
+   }
+   /* unify_mismatch_elem */
+   set_foreach(v->mism, me) {
+      struct air_vsm_pt p = air_vsm_get(v, (LLVMValueRef)me->key, 0);
+      if (p.kind != VSM_SCALAR)
+         continue;
+      if (v->unified && v->unified != p.elem) {
+         v->unified = NULL;
+         break;
+      }
+      v->unified = p.elem;
+   }
+}
+
 static void
 air_tg_before_passes(struct air_tr *t)
 {
@@ -19728,6 +20079,8 @@ air_tg_before_passes(struct air_tr *t)
       return;
    LLVMValueRef *an;
    const unsigned na = air_md_operands(args, &an, t->mem);
+   struct air_vsm vsm;
+   bool vsm_built = false;
    for (unsigned i = 0; i < na; i++) {
       LLVMValueRef *ops;
       unsigned c = air_md_operands(an[i], &ops, t->mem);
@@ -19752,6 +20105,16 @@ air_tg_before_passes(struct air_tr *t)
          continue;
       if (sized || loc >= NVMTL_AIR_NIR_MAX_BUFFERS)
          continue;
+      /* round 28: with no function-constant values the translator types the AIR unfolded (every block); the vector/
+       * scalar pointer merge's rewrite of the pointer's component, where a mismatch of it unifies (air_vsm_build) */
+      const bool folded = air_has_fc_values(t) && t->req->fc_count;
+      if (!vsm_built) {
+         air_vsm_build(t, f, folded, &vsm);
+         vsm_built = true;
+      }
+      LLVMTypeRef rw = NULL;
+      bool saw_mism = false, saw_phi = false;
+   walk_again:;
       struct air_tg_walk w = { 0 };
       struct hash_table *root = _mesa_pointer_hash_table_create(t->mem);
       LLVMValueRef param = L.LLVMGetParam(f, (unsigned)index);
@@ -19774,7 +20137,7 @@ air_tg_before_passes(struct air_tr *t)
                break;
             }
             LLVMBasicBlockRef ub = L.LLVMGetInstructionParent(user);
-            if (!air_k18_live_block(t, ub) || !air_k18_live_fn(t, L.LLVMGetBasicBlockParent(ub)))
+            if (folded && (!air_k18_live_block(t, ub) || !air_k18_live_fn(t, L.LLVMGetBasicBlockParent(ub))))
                continue;   /* a block or function the translator's function-constant folding drops */
             const int op = L.LLVMGetInstructionOpcode(user);
             uintptr_t nf = 0;
@@ -19783,18 +20146,29 @@ air_tg_before_passes(struct air_tr *t)
             case OP_BITCAST: case OP_ADDRSPACECAST:
                next = user, nf = fl;
                break;
-            case OP_GEP:
+            case OP_GEP: {
                if (L.LLVMGetOperand(user, 0) != v) {
                   w.why = "the pointer as a GEP index";
                   break;
                }
-               air_tg_add(w.src_all, &w.n_all, L.LLVMGetGEPSourceElementType(user), &w);
+               LLVMTypeRef st = L.LLVMGetGEPSourceElementType(user);
+               if (rw && L.LLVMGetTypeKind(st) == TY_VECTOR && L.LLVMGetElementType(st) == rw)
+                  st = rw;   /* rewrite_gep: a GEP of a vector of E becomes a GEP of E */
+               air_tg_add(w.src_all, &w.n_all, st, &w);
                if (!(fl & TG_PHI))
-                  air_tg_add(w.src_direct, &w.n_direct, L.LLVMGetGEPSourceElementType(user), &w);
+                  air_tg_add(w.src_direct, &w.n_direct, st, &w);
                next = user, nf = TG_ROOT | (fl & TG_PHI);
                break;
+            }
             case OP_LOAD: {
                LLVMTypeRef lt = L.LLVMTypeOf(user);
+               if (rw && L.LLVMGetTypeKind(lt) == TY_VECTOR && L.LLVMGetElementType(lt) == rw) {
+                  /* split_load: a GEP of E through the pointer per lane, loads of E through those (not direct) */
+                  air_tg_add(w.src_all, &w.n_all, rw, &w);
+                  if (!(fl & TG_PHI))
+                     air_tg_add(w.src_direct, &w.n_direct, rw, &w);
+                  break;
+               }
                if ((fl & TG_DIRECT)) {
                   air_tg_add(w.src_all, &w.n_all, lt, &w);
                   if (!(fl & TG_PHI))
@@ -19814,6 +20188,8 @@ air_tg_before_passes(struct air_tr *t)
                   w.why = "a pointer stored through the pointer";
                break;
             case OP_PHI:
+               saw_phi = true;
+               saw_mism |= _mesa_set_search(vsm.mism, user) != NULL;
                next = user, nf = TG_ROOT | TG_PHI;
                break;
             case OP_CALL: {
@@ -19852,6 +20228,12 @@ air_tg_before_passes(struct air_tr *t)
             }
          }
       }
+      if (!w.why && !rw && saw_mism && vsm.unified) {
+         rw = vsm.unified;   /* the merge rewrites this pointer's component: its types as the rewrite leaves them */
+         goto walk_again;
+      }
+      if (!w.why && saw_phi && vsm.inexact)
+         w.why = "the translator's vector/scalar pointer merge runs on copies of a helper whose pointer arguments differ";
       const char *why_all = NULL, *why_direct = NULL;
       uint32_t all = 0, direct = 0;
       if (!w.why) {
@@ -19868,8 +20250,10 @@ air_tg_before_passes(struct air_tr *t)
                                   "normalizations of loop pointer phis decide it)";
       if (getenv("NVMTL_AIR_NIR_DEBUG"))
          fprintf(stderr, "air-nir: k25 threadgroup %llu: %u bytes (through phis %u, without %u; %u/%u types, %u/%u vector "
-                 "loads)%s%s\n", (unsigned long long)loc, t->tg_default[loc], all, direct, w.n_all, w.n_direct, w.nv_all,
-                 w.nv_direct, t->tg_default_why[loc] ? ": " : "", t->tg_default_why[loc] ? t->tg_default_why[loc] : "");
+                 "loads; k28 %s, merge %s%s)%s%s\n", (unsigned long long)loc, t->tg_default[loc], all, direct, w.n_all,
+                 w.n_direct, w.nv_all, w.nv_direct, folded ? "folded" : "unfolded", rw ? "rewrites" : "none",
+                 vsm.inexact ? ", inexact" : "", t->tg_default_why[loc] ? ": " : "",
+                 t->tg_default_why[loc] ? t->tg_default_why[loc] : "");
    }
 }
 

@@ -964,6 +964,10 @@ impl Lowering {
     }
 
     fn params_from(&self, call: &Instruction, first: usize) -> Result<IntersectionParams, String> {
+        Self::params_only(call, first)
+    }
+
+    fn params_only(call: &Instruction, first: usize) -> Result<IntersectionParams, String> {
         let n = call.operands.len();
         if n < first + 8 {
             return Err(format!(
@@ -979,6 +983,52 @@ impl Lowering {
             accept_any_intersection: id_operand(call, n - 1)?,
         })
     }
+}
+
+/// Round 28: an `air.intersect.*` call's intersection parameters at its family's places (meta/intersections.rs
+/// cull_mode_argument_index, accept_any_argument_index; the call's operand 0 is the callee, so argument k is operand
+/// k + 1). Before, the four were read at n - 10 .. n - 7, single-level instancing's places, so a family without
+/// instancing (a primitive structure) took them one argument early.
+fn intersect_params(
+    call: &Instruction,
+    family: &crate::meta::AirIntersectionFamily,
+) -> Result<IntersectionParams, String> {
+    let cull = family.cull_mode_argument_index() + 1;
+    Ok(IntersectionParams {
+        triangle_cull_mode: id_operand(call, cull)?,
+        geometry_cull_mode: id_operand(call, cull + 1)?,
+        opacity_cull_mode: id_operand(call, cull + 2)?,
+        forced_opacity: id_operand(call, cull + 3)?,
+        accept_any_intersection: id_operand(call, family.accept_any_argument_index() + 1)?,
+    })
+}
+
+/// Round 28: an `air.reset_intersection_query.<tags>` call's layout, measured from the Metal compiler: the query, the
+/// ray's four values, the structure, the mask only with instancing (a primitive structure has none: every instance of
+/// the one-instance top level is taken, 255), an `i32 0`, then the four intersection parameters; accept_any is last.
+/// Returns (the mask's operand, or None for 255; the operand of the `i32 0` that precedes the four).
+fn reset_layout(name: &str) -> Result<(Option<usize>, usize), String> {
+    let tags = name
+        .strip_prefix("air.reset_intersection_query")
+        .ok_or_else(|| format!("ray query: {name} is not a reset"))?;
+    let instancing = match tags.strip_prefix('.') {
+        None if tags.is_empty() => crate::meta::AirIntersectionInstancing::None,
+        None => return Err(format!("ray query: {name} has an unexpected name")),
+        Some(t) => {
+            crate::meta::AirIntersectionFamily::parse(&format!("air.intersect.{t}"))?
+                .ok_or_else(|| format!("ray query: {name} has an invalid family"))?
+                .instancing
+        }
+    };
+    Ok(match instancing {
+        crate::meta::AirIntersectionInstancing::None => (None, 7),
+        crate::meta::AirIntersectionInstancing::SingleLevel => (Some(7), 8),
+        crate::meta::AirIntersectionInstancing::MultiLevel => {
+            return Err(
+                "ray query: multi-level instancing requires hierarchy path metadata; unsupported".into(),
+            )
+        }
+    })
 }
 
 /// Whether an instruction produces a 64-bit integer.
@@ -1199,8 +1249,12 @@ pub(in crate::passes) fn lower_ray_queries(
                     if let Some(side) = lw.side_table_for(ctx, structure_var)? {
                         lw.query_sides.insert(query, side);
                     }
-                    let mask = id_operand(&inst, 7)?;
-                    let params = lw.params_from(&inst, 8)?;
+                    let (mask_at, first) = reset_layout(&name)?;
+                    let mask = match mask_at {
+                        Some(k) => id_operand(&inst, k)?,
+                        None => ctx.const_uint(255),
+                    };
+                    let params = lw.params_from(&inst, first)?;
                     let mut out = Vec::new();
                     let structure = lw.load_structure(&mut out, ctx, structure_var);
                     lw.initialize(
@@ -1349,13 +1403,7 @@ pub(in crate::passes) fn lower_ray_queries(
         } else {
             id_operand(&call, 6)?
         };
-        let params = IntersectionParams {
-            triangle_cull_mode: id_operand(&call, n - 10)?,
-            geometry_cull_mode: id_operand(&call, n - 9)?,
-            opacity_cull_mode: id_operand(&call, n - 8)?,
-            forced_opacity: id_operand(&call, n - 7)?,
-            accept_any_intersection: id_operand(&call, n - 1)?,
-        };
+        let params = intersect_params(&call, &family)?;
         let mut split = CallSiteSplit::open(ctx, entry_idx, b, i, "air.intersect")?;
         let continuation = split.continuation(ctx);
         let query = lw.new_query_variable(ctx, entry_idx);
@@ -1633,4 +1681,69 @@ pub(in crate::passes) fn lower_ray_queries(
     }
 
     Ok(true)
+}
+
+#[cfg(test)]
+mod round28_cull_tests {
+    use super::*;
+
+    /// A call whose argument k is the id 100 + k (operand 0, the callee, is id 1).
+    fn call_with(args: usize) -> Instruction {
+        let mut operands = vec![Operand::IdRef(1)];
+        operands.extend((0..args).map(|k| Operand::IdRef(100 + k as Word)));
+        Instruction::new(Op::FunctionCall, Some(2), Some(3), operands)
+    }
+
+    /// Per family, the arguments the Metal compiler puts the triangle cull mode, the geometry and opacity cull modes, the
+    /// forced opacity and accept_any at (measured from intersectors that read each option from a buffer).
+    #[test]
+    fn intersect_reads_the_four_parameters_and_accept_any_at_each_familys_places() {
+        let cases: &[(&str, [usize; 5])] = &[
+            ("air.intersect.triangle_data", [9, 10, 11, 12, 17]),
+            ("air.intersect.curve_data", [9, 10, 11, 12, 17]),
+            ("air.intersect.extended_limits", [9, 10, 11, 12, 17]),
+            ("air.intersect.instancing", [10, 11, 12, 13, 19]),
+            ("air.intersect.instancing.triangle_data", [10, 11, 12, 13, 19]),
+            ("air.intersect.instancing.curve_data", [10, 11, 12, 13, 19]),
+            ("air.intersect.instancing.world_space_data", [10, 11, 12, 13, 19]),
+            ("air.intersect.instancing.triangle_data.extended_limits", [10, 11, 12, 13, 19]),
+        ];
+        for (name, want) in cases {
+            let family = crate::meta::AirIntersectionFamily::parse(name).unwrap().unwrap();
+            let call = call_with(family.argument_count());
+            let p = intersect_params(&call, &family).unwrap();
+            let got = [
+                p.triangle_cull_mode,
+                p.geometry_cull_mode,
+                p.opacity_cull_mode,
+                p.forced_opacity,
+                p.accept_any_intersection,
+            ];
+            let want: Vec<Word> = want.iter().map(|k| 100 + *k as Word).collect();
+            assert_eq!(got.to_vec(), want, "{name}");
+        }
+    }
+
+    /// The query's reset: the mask only with instancing; the four parameters after it and an `i32 0`.
+    #[test]
+    fn reset_reads_the_mask_and_the_four_parameters_at_each_familys_places() {
+        // (name, the mask's argument or None, the triangle cull mode's argument, the argument count)
+        let cases: &[(&str, Option<usize>, usize, usize)] = &[
+            ("air.reset_intersection_query.triangle_data", None, 7, 16),
+            ("air.reset_intersection_query.curve_data", None, 7, 16),
+            ("air.reset_intersection_query.instancing.triangle_data", Some(6), 8, 18),
+            ("air.reset_intersection_query.instancing", Some(6), 8, 18),
+        ];
+        for &(name, mask, cull, count) in cases {
+            let (mask_at, first) = reset_layout(name).unwrap();
+            assert_eq!(mask_at, mask.map(|k| k + 1), "{name}");
+            assert_eq!(first + 1, cull + 1, "{name}");
+            let call = call_with(count);
+            let p = Lowering::params_only(&call, first).unwrap();
+            assert_eq!(p.triangle_cull_mode, 100 + cull as Word, "{name}");
+            assert_eq!(p.forced_opacity, 100 + cull as Word + 3, "{name}");
+            assert_eq!(p.accept_any_intersection, 100 + count as Word - 1, "{name}");
+        }
+        assert!(reset_layout("air.reset_intersection_query.multi_level_instancing").is_err());
+    }
 }

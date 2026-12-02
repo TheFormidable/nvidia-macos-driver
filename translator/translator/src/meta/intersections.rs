@@ -171,6 +171,23 @@ impl AirIntersectionFamily {
             + usize::from(self.primitive_motion || self.instance_motion)
     }
 
+    /// The first of the four intersection parameters (triangle cull mode, geometry cull mode, opacity cull mode, forced
+    /// opacity, in that order). Measured from the Metal compiler for every family it accepts with a single level or
+    /// none (round 28): after the table come the payload's pointer, its size and an `i32 0`; a function buffer puts its
+    /// size and stride after its address, and its user data before the payload. Multi-level instancing is not measured
+    /// (the ray-query lowering refuses it).
+    pub fn cull_mode_argument_index(&self) -> usize {
+        self.intersection_table_argument_index()
+            + 4
+            + usize::from(self.intersection_function_buffer) * 2
+            + usize::from(self.user_data)
+    }
+
+    /// accept_any_intersection: the last argument, or the third from the end with a function buffer (two `i32`s follow).
+    pub fn accept_any_argument_index(&self) -> usize {
+        self.argument_count() - 1 - usize::from(self.intersection_function_buffer) * 2
+    }
+
     pub fn opaque_triangle_removed_argument_indices(&self) -> Option<Vec<usize>> {
         self.intersection_function_buffer.then(|| {
             let table = self.intersection_table_argument_index();
@@ -240,6 +257,34 @@ mod tests {
         assert_eq!(base.intersection_table_argument_index(), 6);
         assert_eq!(base.result_fields(), extended.result_fields());
         assert_eq!(extended.argument_count(), 20);
+    }
+
+    /// Round 28: where the four intersection parameters and accept_any are, per family, as the Metal compiler lays the
+    /// call out (an intersector with every option read from a buffer, compiled from our own source; argument indices).
+    #[test]
+    fn cull_parameters_follow_each_familys_layout() {
+        let cases: &[(&str, usize, usize, usize)] = &[
+            // (family, argument count, triangle cull mode, accept_any)
+            ("air.intersect.triangle_data", 18, 9, 17),
+            ("air.intersect.curve_data", 18, 9, 17),
+            ("air.intersect.extended_limits", 18, 9, 17),
+            ("air.intersect.instancing", 20, 10, 19),
+            ("air.intersect.instancing.triangle_data", 20, 10, 19),
+            ("air.intersect.instancing.curve_data", 20, 10, 19),
+            ("air.intersect.instancing.world_space_data", 20, 10, 19),
+            ("air.intersect.instancing.triangle_data.extended_limits", 20, 10, 19),
+            ("air.intersect.primitive_motion", 19, 10, 18),
+            ("air.intersect.instancing.instance_motion", 21, 11, 20),
+            ("air.intersect.intersection_function_buffer.triangle_data", 22, 11, 19),
+            ("air.intersect.intersection_function_buffer.instancing.triangle_data", 24, 12, 21),
+            ("air.intersect.intersection_function_buffer.triangle_data.user_data", 23, 12, 20),
+        ];
+        for &(name, count, cull, any) in cases {
+            let family = AirIntersectionFamily::parse(name).unwrap().unwrap();
+            assert_eq!(family.argument_count(), count, "{name}");
+            assert_eq!(family.cull_mode_argument_index(), cull, "{name}");
+            assert_eq!(family.accept_any_argument_index(), any, "{name}");
+        }
     }
 
     #[test]
