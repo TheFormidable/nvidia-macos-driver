@@ -1,8 +1,43 @@
 # Changelog
 
-## After 3.0.52, not packaged
+## 3.0.53
 
-**AIR to NIR, round 29** (in the tree, no package).
+**AIR to NIR, rounds 28 to 30** (packaged in round 30 and signed for the owner's RTX 5050, not installed: rounds 28 to 30
+change release behaviour and are to be tested installed). On top of 3.0.52. NVK's ABI goes to 16.
+
+**AIR to NIR, round 30.**
+
+### What changed
+
+- **No function on the road asks the translator any more.** Where the frontend's own kept-buffer analysis was in doubt,
+  the plugin asked the translator's module (the descriptor retry); the frontend now decides it from the AIR and Metal's
+  resource contract (a buffer is its address and its length; Metal has no element form): a kept buffer read as 64-bit
+  values or stored to takes the frontend's own element form (each access as itself, bounds-checked whole; a store past
+  4 GiB dropped; a buffer read with 64-bit accesses bound at offsets that are multiples of 8); a pointer into a kept
+  buffer used as a value is an address, and the function is made with every buffer at its address (`textFragment`'s
+  class, which no longer asks the translator first; its reflection is now the frontend's, equal to the translator's); a
+  pointer chosen between two kept buffers keeps both, as the translator does; an array of argument buffers indexed with
+  data is kept (the frontend read it at its address where the translator keeps it). The only difference from the
+  translator is what an access straddling a buffer's end does, where Metal defines nothing.
+- **A process on the road does not open the translator's library.** Its shader-cache entries are named by the road's
+  own build (the plugin's, NVK's, LLVM's, the frontend's ABI), the library index by the plugin's and the AIR decoders',
+  and the address table's form and the GL uniform-buffer promotion no longer ask the translator; pretranslation (a
+  game's default) is off on the road. The translator's library is opened only when the SPIR-V road is really taken (the
+  safe start `nvairnir=0` or `NVMTL_AIR_NIR=0`, a function both roads refuse, the GPU-fault fallback) and the log says
+  what asked. A bundle without it says once, plainly, that the SPIR-V road is unavailable. **The first start after the
+  install is cold**: the new names find no older entry; the older driver's entries are swept (also in a process that
+  never opens the translator).
+- **Measured** (the development switch `NVMTL_AIR_NIR_NO_TRANSLATOR=1`, which now also keeps the library closed): every
+  set (the plugin set, the rt and tg cards, MetalAbyss, the AIR cache in the plugin's form, WindowServer's,
+  CoreAnimation's and the desktop's functions): 12,061 of 12,061 functions (100 %) made with no call into the translator,
+  the 4 shapes both roads refuse by design apart (round 29: 99.91 %), and the library never opened on the road; the
+  plugin set on the road with a bundle that has no translator library: every test passes and the library is never
+  loaded.
+- **Kept buffers**: the constant `T&` block typing takes packed structures (`debug_color_line_vert` decided as the
+  translator decides it); the planner port follows `normalize_switch_bypass_merges` where it rewrites nothing. The debt:
+  34 -> 33 buffers (phis 22, `constant T&` typing 9, unbound 2). Bugs 0, reflections equal.
+
+**AIR to NIR, round 29** (in 3.0.53).
 
 ### What changed
 
@@ -32,7 +67,8 @@
   three more functions decided exactly as the translator decides them. The debt: 36 -> 34 buffers (phis 22, `constant T&` typing 12 -> 10, unbound 2);
   `custom_mesh_vert` adds one (it asked before), with its reason in docs/AIR-TO-NIR.md. Bugs 0, reflections equal.
 
-**AIR to NIR, round 28** (in the tree, no package: Isaac's "only a new version when one has to be worked on").
+**AIR to NIR, round 28** (in 3.0.53; it was in the tree with no package: Isaac's "only a new version when one has to be
+worked on").
 
 ### What changed
 

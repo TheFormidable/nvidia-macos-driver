@@ -3699,10 +3699,138 @@ The full set at the round's code (w39/cp, logs/r29/cp-end.log; NVK w39/nvk-6, de
 translator of w38/inst): the plugin set 234 on the road (10 skipped) and 233 on the SPIR-V road (11 skipped; round 28's 229 and 228 with this round's cards), the experimental switch 232, robust compute 122 of 122 on both, 92 render dumps the same on both roads, the fetch tests in each mode with the same bytes, the WindowServer marker trio, fetch-direct, shared events, the debug layer (9 of 9, the visible-function tests under it with 0 incorrect-binding messages), with no SPIR-V made 20 pass and `r_kept`, `r_kept_mixed`, `r_kept_guarded` ask the translator's module as before, mipmaps, `r_k29_a8` and `r_a8` with the translator never asked, the rt cards 46 of 46 and the tg cards 9 of 9 on both roads with the same bytes, the reflection card as round 28's (0 the translator's). The no-oracle calibration (validate mode): 259 made of 260, every check passed (the one tile function refused as in production). Host tests: test_air_nir_plugin 88 ok, the refusal reasons 5 arms, the switch registry's selftest and check (0 problems), test_no_translator 14 ok. The four fault counters stayed 0 throughout; WindowServer logged no GPU line.
 The sweeps (logs/r29/*-end.*): the cache 10,814 as round 28 (equal 5,959, refused 4,853 in the sweep's form without constants; the same two MPS modules past the 60 s alarm); WindowServer's 211: 195 equal in that form, 211 in the plugin's; its constant variants 26, CoreAnimation's 193 and the desktop's 456 equal; the plugin form 4,742: equal 4,741 (`custom_mesh_vert` among them), refused 1 (`textFragment`, the "no oracle" class: made without an oracle, every check passed). Bugs 0 and reflections different 0 on every list. The debt by group: phis 22 -> 22, constant `T&` typing 12 -> 10 (`variable_blur_frag_lph`, `variable_blur_frag_lpf` and `vfx_post_process` closed; `custom_mesh_vert`'s buffer 1 added, with its reason: a function that asked the translator's module and was refused is now decided by the frontend's own analysis, and that buffer is a packed `constant T&` beside an argument buffer the port does not cover), unbound 2 -> 2: 36 -> 34 buffers, 34 -> 32 functions; WindowServer's plugin form 3 as in round 28.
 
+## No doubt left to ask, a road without the translator's library, and what cleans (round 30)
+
+Isaac's words (2026-12-02): AIR to NIR ships complete when its independence from the AIR-to-SPIR-V translator reaches
+100 %. Round 29 measured 99.91 %; what still needed the translator was the road's descriptor retry (where the
+frontend's own kept-buffer analysis was in doubt it asked the translator's module) and, in every process, the
+translator's library (it named the cache tag of the road's entries and of the library index). His principle (2026-12-01):
+an ambiguous resource is not a descriptor by default; the decision rests on the AIR's semantics and Metal's resource
+contract. This round decides every doubt in the frontend, opens the translator's library only for the SPIR-V road, and
+packages rounds 28 to 30 as 3.0.53.
+
+**No doubt left to ask (NVK's ABI 16).** With `NVMTL_AIR_NIR2_OWN_DOUBTS` (a second flags word, `request.flags2`) the
+frontend decides what the descriptor retry asked the translator's module. A buffer it keeps by its own analysis (round
+24: indexed with data, kept bounds-checked unless a ported rule proves the translator does not keep it) is in doubt only
+in what an access at its end does: the translator's element form (64-bit elements, a word array that reads a 64-bit value
+as two words, members of mixed widths, a raw form that guards its stores) is its own typing of the AIR, and Metal has
+none (a buffer is its address and its length in bytes; an access outside it is undefined). So:
+- *A kept buffer read as 64-bit values or stored to*: kept, in the frontend's own element form, chosen from the accesses
+  themselves: each read and written as itself at its own width, bounds-checked whole (a 64-bit value one access; a vector
+  of 32-bit components checked component by component, as every access aligned to 4 is); a store at an offset that an
+  index wider than 32 bits makes is guarded against offsets past 4 GiB as the raw form guards it (the descriptor's 32-bit
+  offset would land it inside the buffer); such a buffer read with 64-bit accesses is bound only at offsets that are
+  multiples of 8 (`result.descriptor_kept8`, the pipeline's `kept8`). `result.descriptor_own` names them; the plugin's
+  log gives the form and its reason. In range, every form reads and writes the same bytes; at a straddling element they
+  may differ (the sweeps' class `FORM`, never debt or a bug). `r_kept`, `r_kept_mixed` and `r_kept_guarded` (the
+  translator's three forms at the buffer's end) pass on the road this way, the translator never asked.
+- *A pointer into a kept buffer used as a value* (a phi with null, a compare, a store or a call of it): an address, which
+  a storage-buffer descriptor does not have. The frontend refuses with `NVMTL_AIR_NIR_RES_ADDRESSES` and the plugin asks
+  again with every buffer read at its address by Metal's contract (round 26's decisions, with production's run-time
+  checks): `textFragment`'s class goes straight there, at `newFunctionWithName:` (its reflection) and at its pipeline,
+  without the translator asked first. Its reflection is now the frontend's: equal to the translator's.
+- *A pointer chosen between two kept buffers* (a select of two buffers' pointers, an if and an else each indexing its own
+  buffer): the translator keeps both and joins its storage buffers' pointers; the frontend now does the same (the
+  descriptor chosen with the offset, `air_val.ddesc`), where the first cut of this round read them at their addresses and
+  the oracle said so (the bug's direction on the card below).
+- *An array of argument buffers indexed with data*: the frontend's candidates missed it (it read the argument buffer at
+  its address where the translator keeps it: the sweep's `UNASKED`, met on no real set); it is now counted and kept by
+  the same analysis, its pointers 64-bit values in the frontend's own form.
+With a version-16 NVK the plugin never runs the descriptor retry: no function on the road asks the translator.
+
+**A process on the road without the translator's library.** The road's entries (the frontend's NIR, `nir1`; its
+reflection, `nrf1`) are named by the road's own tag, `road-<sha256>`: this plugin's build (its image UUID), NVK's, LLVM's
+(the air-runtime the frontend reads AIR with) and the frontend's ABI version, with the modes a tag carries
+(`nvmtl_road_tag_set`, `nvmtl_cache_tag_modes`); the library index's records by `idx-<sha256>` (the plugin's build and
+the AIR decoders', the air-runtime's LLVM and `nvmtl-air-dis`), and `nvmtl_index_metallib` no longer requires the
+translator. Two gates opened it as a side effect: the address table's form (`nvmtl_table_ubo` asked whether the
+translator exports `nvmtl_lower_buffer_addresses_ex`, which every translator this plugin ships with does; a module that
+still declares a storage-buffer table is moved or refused, as before) and the GL uniform-buffer promotion's gate (it
+required the translator's `nvmtl_promote_gl_uniform` at the set layout's creation; the SPIR-V road's promotion now opens
+the translator when it is made, the road's is the frontend's). Pretranslation (a game's default) is off on the road: a
+function the road makes needs no SPIR-V. The translator's library is opened lazily, the first time the SPIR-V road (or
+the translator's reflection, link or lowering) is really asked for, and the log names the place that asked; only the
+library beside the plugin is opened (the shared folder's only for the installed bundle), and a bundle without it says
+once, plainly, that the SPIR-V road is unavailable in the process (every function the road does not make, and every
+function with the road off, is refused). The stale-entry sweep runs per kind: the road's entries of another road build,
+the translator's of another translator build (named by the translator's file, read in the background, in a process that
+never opens it). **The first start after the install is cold** (the new tags name no older entry).
+
+**What cleans.** The `constant T&` block typing takes packed structures (their members at their packed offsets):
+`debug_color_line_vert` is decided as the translator decides it. `normalize_switch_bypass_merges`
+(`native/cfg/blocks.rs:1822-2060`) is ported as far as it decides whether it rewrites anything (an intermediate and a
+merge of a switch, the bypass predecessors, the merge's phis taking the intermediate's phis): until round 29 the port
+refused every function with such an intermediate and merge; where the translator rewrites nothing the planner's graph is
+the same, and the 13 functions that stopped there now stop at the next construct not ported (a loop with two latches);
+an actual rewrite (each bypass predecessor's edge through a block of its own in layout, which the port's layout
+numbering would have to make room for) stays refused, and none is met. The other 9 phi buffers stop at "not one ret, or
+the plan budget". The two unbound buffers (`particle_mesh_vert` b3/b13) are not closed.
+
+The independence, before this round (round 29's end) and after (`NVMTL_AIR_NIR_NO_TRANSLATOR=1`, which since this round
+also keeps the translator's library closed: each place that asks for it is logged; logs/r30/ntx-*, w40/ntx-after2,
+w40/abyss-runs/ntx-after):
+
+| set | functions | no translator call, before (round 29's end) | after | what still needs it after |
+|---|---|---|---|---|
+| the plugin set (plugin_run's tests, road on) | 279, then 284 | 270 (96.77 %; 270 of 275, 98.18 %, without the 4 refused by design) | 280 of 280 (100 %) and the 4 refused by both roads by design | - (round 29: the descriptor retry of `rk26_fs` and `textFragment_watchPreview`, asked to find no oracle, and of `rk_fs`, `rkm_fs`, `rkg_fs`, a kept buffer in doubt) |
+| the rt cards | 8 | 8 (100 %) | 8 (100 %) | - |
+| the tg cards | 4 | 4 (100 %) | 4 (100 %) | - |
+| MetalAbyss: tests, micro, compile, scene light | 85 | 85 (100 %) | 85 (100 %) | - (63 pass, 0 fail, 2 features not advertised) |
+| the AIR cache, the plugin's form (made without constants) | 10,799 | 10,797 (99.98 %) | 10,799 (100 %) | - (round 29: `textFragment`, `textFragment_watchPreview`); 13 deferred to a link and the 60 s alarm's two MPS modules not counted, as in round 29 |
+| WindowServer, the plugin's form | 211 | 211 | 211 | - |
+| WindowServer's constant variants | 26 | 26 | 26 | - |
+| CoreAnimation's records | 192 | 192 | 192 | - |
+| the desktop's records | 456 | 456 | 456 | - |
+| made without constants (the plugin-form list, inside the cache) | 4,742 | 4,741 | 4,742 (100 %) | - (round 29: `textFragment`) |
+| every set (the last inside the cache) | 12,060, then 12,065 | 12,049 (99.91 %; 12,049 of 12,056, 99.94 %, without the 4 refused by design) | 12,061 of 12,061 (100 %) without the 4 refused by design (12,061 of 12,065, 99.97 %, with them) | |
+| process-wide: the translator's library opened | every process | yes (its build named the cache tag of the SPIR-V, NIR and library-index entries; the index required it) | no: never on the road (plugin_run: "translator library: not loaded"; MetalAbyss: no open; the sweeps never open it); only the 4 refused by design ask for it, for the SPIR-V road | |
+
+Shapes both roads refuse by design (`ib_refuse`, `mad_sat_v`, `tex_pixborder`, `tex_depth_asize`: the SPIR-V road
+refuses them too) are listed apart and not counted.
+
+### Tested (round 30)
+
+| test | what | tolerance |
+|---|---|---|
+| plugin_run `r_k30_wide`, `r_k30_store` | a ulong table read, and a float and a ulong buffer written, at an index from data (in range and wholly past the end): kept buffers in the frontend's own element form | exact; the same attachment bytes on both roads; round 29's tree asks the translator's module (with `NVMTL_AIR_NIR_NO_TRANSLATOR=1`: no function) |
+| plugin_run `r_k30_choice` | a pointer into one of two buffers indexed with data, chosen by an if and an else: both kept, the descriptor chosen | 1e-6; the same bytes on both roads; round 29's tree asks the translator's module |
+| plugin_run `r_k30_argbuf` | an array of argument buffers (a pointer and a scale each) indexed with data: kept, its pointer read in the frontend's own form | 1e-6; the same bytes on both roads; round 29's tree read it at its address where the translator keeps it (the sweep's `UNASKED`) |
+| plugin_run `r_kept`, `r_kept_mixed`, `r_kept_guarded`; `r_k26_release`, `r_k26_text_release`, `r_k29_noracle`, `r_k29_text` | the translator's three element forms at a buffer's end, and the functions without an oracle, with the translator never asked | exact / 1e-6 as before; on the road, no SPIR-V made, no translator call |
+| plugin_run with `PLUGIN_RUN_NO_TRANSLATOR_LIB=1` | the plugin set on the road with a bundle without the translator's library; the same with the road off | on the road every test passes and "translator library: not loaded"; with the road off every function is refused with "the AIR->SPIR-V translator is not loaded" and one plain notice, no crash, the counters unchanged |
+| MetalAbyss (w40/abyss-run.sh, `ABYSS_NO_TRANSLATOR_LIB=1`) | its suites with a bundle without the translator's library | 63 pass, 0 fail, 2 features not advertised, as with it; no open attempted |
+| the measure (`independence.py`) | the table above on every set; the library's process-wide line | the counts |
+| host `test_air_nir_plugin` | a process on the road names its entries and its library index, and picks the table's form, without the translator (with its negative control); the cache key by the road's tag | 90 ok |
+| the sweeps | every list, the debt by group against round 29's, the `FORM` and address classes | bugs 0, reflections different 0 |
+
+The full set at the round's code (w40/cp, logs/r30/cp-end.log; NVK w40/nvk-5, development plugin w40/plugin-dev-6, the
+translator of w38/inst): the plugin set 238 on the road (10 skipped) and 237 on the SPIR-V road (11 skipped; round 29's
+234 and 233 with this round's four cards), the experimental switch 236, robust compute 122 of 122 on both, 96 render
+dumps the same on both roads, the fetch tests in each mode with the same bytes, the WindowServer marker trio,
+fetch-direct, shared events, the debug layer (9 of 9, the visible-function tests under it with 0 incorrect-binding
+messages), with no SPIR-V made 31 of 31 (`r_kept`, `r_kept_mixed`, `r_kept_guarded` and the r_k30 cards among them:
+round 29's three asked the translator's module), mipmaps, `r_k29_a8` and `r_a8` with the translator never asked, the
+plugin set on the road with a bundle without the translator's library 238 (library not loaded) and the safe start with it
+(233 refused plainly, one notice, no crash), MetalAbyss without the library (64 PASS lines, rc 0), the rt cards 46 of 46
+and the tg cards 9 of 9 on both roads with the same bytes, the reflection card as round 29's (0 the translator's). The
+stale-entry sweep in a road process (w40/stale-test, plugin w40/plugin-dev-7): an entry of another road build and two of
+another translator build dropped, the library not loaded. Host tests: test_air_nir_plugin 90 ok, the refusal reasons 5
+arms, the switch registry's selftest and check (0 problems), test_no_translator ok. The four fault counters stayed 0
+throughout; WindowServer logged no GPU line.
+The sweeps (logs/r30/*-end.*, NVK w40/nvk-5): the cache 10,814 as round 29 (equal 5,960, refused 4,852 in the sweep's
+form without constants: `textFragment_watchPreview` now made, the address class, its reflection equal to the
+translator's; the same two MPS modules past the 60 s alarm; no descriptor retry left, 1 in round 29); WindowServer's
+211: 195 equal in that form, 211 in the plugin's; its constant variants 26, CoreAnimation's 193 and the desktop's 456
+equal; the plugin form 4,742: equal 4,742 (`textFragment`, the address class, made with every check passed). Bugs 0 and
+reflections different 0 on every list; no function of these sets has a buffer in the frontend's own element form (the
+`FORM` class is met on the cards only). The debt by group: phis 22 -> 22 (they now stop at a loop with two latches, 13,
+and "not one ret, or the plan budget", 9, instead of the switch bypass merge), constant `T&` typing 10 -> 9
+(`debug_color_line_vert`), unbound 2 -> 2: 34 -> 33 buffers, 32 -> 31 functions; WindowServer's plugin form 3 as in
+round 29.
+
 ## Phases
 
 The sections above are the record, round by round, and each keeps the numbers of its day. This is where the phases
-stand now (2026-12-02, the end of round 29).
+stand now (2026-12-02, the end of round 30).
 
 1. **The frontend and its tests** (rounds 1 and 2): done. `nvk/air/air_to_nir.c` reads compute kernels, vertex,
    fragment and tile functions, with their function constants, and gives their reflection; mesh and object stages
@@ -3728,42 +3856,53 @@ stand now (2026-12-02, the end of round 29).
    the visible-function link and its tables (`nvmtl_link_refs.h`, `nvmtl_link_tables.h`) and the mesh lowering
    (`nvmtl_mesh_lower.h`), round 20. Since round 24 kept buffers are the frontend's own answer (below), so the
    descriptor retry is gone where it decides. Since round 29 the independence is measured
-   (`NVMTL_AIR_NIR_NO_TRANSLATOR`, development plugins): of 12,060 functions over every set, 12,049 (99.91 %) are made
-   with no call into the translator (12,042, 99.85 %, at round 28's end); the table is in the round 29 section.
+   (`NVMTL_AIR_NIR_NO_TRANSLATOR`, development plugins): of 12,060 functions over every set, 12,049 (99.91 %) were made
+   with no call into the translator at round 29's end (12,042, 99.85 %, at round 28's end). Since round 30 (3.0.53) no
+   function on the road asks it (the frontend decides every doubt itself, NVK's ABI 16) and a process on the road does
+   not open its library (the road's cache tag and the library index are the plugin's own): 12,061 of 12,061 functions
+   (100 %) over every set, the 4 shapes both roads refuse by design apart; the table is in the round 30 section. What
+   is left of this phase is the translator's role as the oracle (below) and the safe start.
 
 What still reads the translator, and what neither road takes:
 
-- **What the measure finds** (round 29, the plugin's own log with every entry blocked): the descriptor retry of a
-  function without an oracle (the translator is asked only to find it keeps no lowered module of it), a kept buffer in
-  doubt read as 64-bit values or stored to (the translator's element form decides what an access at the buffer's end
-  does: information AIR does not carry; `r_kept`, `r_kept_mixed`, `r_kept_guarded`), and the shapes both roads refuse
-  (they ask the translator, which refuses them too). Every process still opens the translator's library: its build names
-  the cache tag of the SPIR-V, NIR and library-index entries, and the library index requires it.
+- **What the measure finds** (round 30, the plugin's own log with every entry blocked and the library kept closed, and
+  the sweeps): nothing on the road. The translator's library is opened only for the SPIR-V road: the safe start
+  (`nvairnir=0`, `NVMTL_AIR_NIR=0`), the GPU-fault fallback and the markers, a function both roads refuse by design
+  (`ib_refuse`, `mad_sat_v`, `tex_pixborder`, `tex_depth_asize` in the plugin set; none in the cache, WindowServer's,
+  CoreAnimation's or the desktop's sets), and the oracle tools (the sweeps, the cards' SPIR-V road). Until round 29 the
+  descriptor retry asked it for a kept buffer in doubt and for a function without an oracle, and every process opened
+  its library for the cache tag and the library index.
 
-- **Functions without an oracle** (round 26): where the translator's address lowering refuses its module (or no module
-  is made), nothing says which buffers it keeps; since round 29 production makes such a function on the road with the
-  experimental mode's decisions and its run-time checks (the access checker, the bindings held to the ABI), and refuses
-  it to the SPIR-V road only when a check fails; until round 28 production refused it and the SPIR-V road made it from
-  the module as emitted (`textFragment` and `textFragment_watchPreview`, the only two in the cache and the
-  plugin form). A development plugin with `NVMTL_AIR_NIR_NO_ORACLE=1` makes them on the road by Metal's contract alone,
-  validated without an oracle (above); every check passes on both.
+- **Functions without an oracle** (round 26): a pointer into a buffer the frontend keeps, used as a value (joined with
+  null), which the translator cannot lower (its module is not made, so nothing says which buffers it keeps): since round
+  29 production makes such a function on the road with the experimental mode's decisions and its run-time checks (the
+  access checker, the bindings held to the ABI), and refuses it to the SPIR-V road only when a check fails; since round
+  30 it goes there straight (`NVMTL_AIR_NIR_RES_ADDRESSES`: an address, which a descriptor does not have), at
+  `newFunctionWithName:` too, and its reflection is the frontend's (equal to the translator's). `textFragment` and
+  `textFragment_watchPreview` are the only two in the cache and the plugin form. A development plugin with
+  `NVMTL_AIR_NIR_NO_ORACLE=1` makes them by Metal's contract alone, validated without an oracle; every check passes.
 
 - **Kept buffers.** Since round 24 the frontend decides which buffers it keeps as storage-buffer descriptors by its own
-  reading of the AIR (Isaac's choice of 2026-12-01): every buffer a render stage indexes with data is kept, bounds-checked,
-  unless the rules ported in rounds 16 to 23 prove the translator does not keep it; where those rules decide every
-  buffer, the answer is the translator's exactly. Over the AIR cache, WindowServer's functions, CoreAnimation's and the
-  desktop's records, no function keeps less than the translator (bugs 0); the frontend keeps more (debt) in 22 of the
-  cache's functions, 3 of WindowServer's constant variants, 2 of CoreAnimation's, 1 of the desktop's and 4 made without
-  constants (32 at round 29's end; 34 in round 28, 54 in round 27, 113 in round 24). By cause: a phi whose incoming values are not data, which the
-  translator keeps an `OpPhi` in a planned function and demotes to a Function variable where its relooper runs: since
-  round 28 followed where the planner port proves the plan admitted, 22 buffers left where the port stops (a switch
-  bypass merge, past one ret or the plan budget); the block typing of a `constant T&` (no runtime array) 10 (round 29:
-  whole vector and structure loads read; a packed structure not); two unbound buffers the translator's constant
-  folding drops (34 buffers; 36 in round 28, 56 in round 27). The translator's module is still asked (the descriptor retry) where a buffer so kept is stored to, read as
-  64-bit values or has a pointer into it used as a value (its element form decides what an access at the buffer's end
-  does: plugin_run's `r_kept`, `r_kept_mixed`, `r_kept_guarded`) and for argument buffers indexed with data: 1 function
-  of the cache (`textFragment_watchPreview`; 164 in round 24), 1 made without constants (`textFragment`; 37 in round 24),
-  none of WindowServer's, CoreAnimation's or the desktop's.
+  reading of the AIR (Isaac's choice of 2026-12-01): every buffer a render stage indexes with data is kept,
+  bounds-checked, unless the rules ported in rounds 16 to 23 prove the translator does not keep it; where those rules
+  decide every buffer, the answer is the translator's exactly. Over the AIR cache, WindowServer's functions,
+  CoreAnimation's and the desktop's records, no function keeps less than the translator (bugs 0); the frontend keeps
+  more (debt) in 22 of the cache's functions, 3 of WindowServer's constant variants, 2 of CoreAnimation's, 1 of the
+  desktop's and 4 made without constants (32 at round 29's end; 34 in round 28, 54 in round 27, 113 in round 24). By
+  cause: a phi whose incoming values are not data, which the translator keeps an `OpPhi` in a planned function and
+  demotes to a Function variable where its relooper runs: since round 28 followed where the planner port proves the plan
+  admitted, 22 buffers left where the port stops (a switch bypass merge, past one ret or the plan budget); the block
+  typing of a `constant T&` (no runtime array) 10 (round 29: whole vector and structure loads read; a packed structure
+  not); two unbound buffers the translator's constant folding drops (34 buffers; 36 in round 28, 56 in round 27). Round
+  30: the packed structure of `debug_color_line_vert` typed as the translator types it (33 buffers: phis 22, `constant
+  T&` typing 9, unbound 2); the phis stop now at a loop with two latches (13) or past one ret or the plan budget (9).
+  Since round 30 the translator's module is never asked (the descriptor retry is gone with a version-16 NVK): a buffer
+  so kept that is stored to or read as 64-bit values takes the frontend's own element form (each access as itself,
+  bounds-checked whole; the sweeps' `FORM` class where the translator's module types it otherwise: an access straddling
+  the buffer's end may differ, nothing else); a pointer chosen between two kept buffers keeps both; an array of argument
+  buffers indexed with data is kept; a pointer into a kept buffer used as a value is an address (above). Until round 29
+  the retry asked for 1 function of the cache (`textFragment_watchPreview`; 164 in round 24) and 1 made without
+  constants (`textFragment`; 37 in round 24).
 - **Reflections.** None any more (round 25): a buffer passed only to helpers that do not read it is reflected by the
   frontend as the translator does, `Unused` where the translator's text inliner runs (a texture or sampler argument,
   `alloca ` and `store ptr` in the text) and splices the internal helpers on the way, its attributes' access anywhere
@@ -3794,7 +3933,7 @@ What still reads the translator, and what neither road takes:
   (the extent needs a range analysis of the index the frontend does not have yet). Next.
 - **The translator** stays in the tree, as the test oracle (the sweeps, the cards' SPIR-V road) and the safe start
   (`nvairnir=0`), until the diff is clean on the whole cache and on the functions refused today once they take the
-  direct path (Isaac's condition): the debt above (by group: phis 22, constant `T&` typing 10, unbound 2 at round 29's
-  end) and the functions still asking are what is left of it; no reflection reads it any more.
+  direct path (Isaac's condition): the debt above (by group: phis 22, constant `T&` typing 9, unbound 2 at round 30's end) is what is left of it; no function on the road asks
+  it and no reflection reads it any more. A process on the road does not open its library (round 30).
 - **Refused on both roads:** none of the 13 acceleration-structure functions any more. (`unpack_unorm565_to_float`, refused
   on both until round 21, is on both: Apple's own AIR runtimes give its layout.)
