@@ -1,5 +1,32 @@
 # Changelog
 
+## After 3.0.51, not packaged
+
+**AIR to NIR, round 26** (not packaged: no release behaviour changes). On top of 3.0.51. An experimental mode for the
+functions the translator cannot judge, development plugins only, and the validation without an oracle. NVK's ABI goes to
+15; a release plugin and NVK behave as in 3.0.51.
+
+### What changed
+
+- **The experimental mode** (Isaac: production keeps the translator as its oracle; a development plugin may make what
+  the translator cannot judge, validated without it). With `NVMTL_AIR_NIR_NO_ORACLE=1`, a development plugin makes on the
+  road a function whose translator module is not made or whose address lowering the translator refuses (no module says
+  which buffers it keeps): every buffer read at its address by Metal's contract (no descriptor kept for want of the
+  translator's answer), each decision written with its reason, the result validated without an oracle, a failed check
+  refusing it. `textFragment_watchPreview` (SetupAssistant's text animation, a pointer into a grid that is null outside
+  it) and `textFragment` are the two such functions of the cache and the plugin form. A release plugin ignores the switch
+  and makes them on the SPIR-V road as 3.0.51 does (round 24's note that neither road made them was wrong).
+- **The validation without an oracle** (`tools/air-nir/no-oracle`, NVK's `NVMTL_AIR_NIR_VALIDATE`): `nir_validate` after
+  each of the frontend's stages (compiled in for the check: NVK's build has none), every memory access of the final NIR
+  held to the AIR instruction that made it (address space, type, alignment, the pointer it goes through), the
+  reflection and bindings against the AIR's metadata and the ABI, NAK's compile on the card and its assembly read through
+  `VK_KHR_pipeline_executable_properties`. Calibrated on 259 functions that have an oracle: every check passes on every
+  one (the failures it first found were the checker's own, fixed). The sweeps count the "no oracle" class apart from
+  agreement, debt and bugs.
+- **Tests**: plugin_run `r_k26` (our shader of the shape, drawn in the experimental mode and compared with the CPU),
+  `r_k26_text` (the system's function itself through `PLUGIN_RUN_EXTRA_AIR`, its null and empty paths), and their release
+  twins.
+
 ## 3.0.51
 
 **AIR to NIR, round 25** (not released; packaged and signed for the owner's RTX 5050, not installed). On top of 3.0.50.

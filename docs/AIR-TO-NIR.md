@@ -3144,8 +3144,8 @@ Two functions of the cache's that kept the same buffers kept them in another ele
 `_16`: the translator's 8- and 16-bit elements, the frontend's words, read only, the same bytes: NVK checks each
 component against the range rounded up to 4 bytes). The three still asking: `textFragment` (and its cache entry
 `textFragment_watchPreview`), a pointer into an own-kept buffer used as a value, for which the translator's module is
-not made (it errs, as in 3.0.49, and neither road makes the pipeline; its reflection is now the translator's, as the
-frontend refuses its reflection too), and `custom_mesh_vert`, refused by the road after the retry as in 3.0.49. The
+not made (it errs, as in 3.0.49; round 26 found the SPIR-V road makes the pipeline from the module as emitted, where this
+said neither road did; its reflection is now the translator's, as the frontend refuses its reflection too), and `custom_mesh_vert`, refused by the road after the retry as in 3.0.49. The
 desktop's records need no SPIR-V any more (the one asking was `fixed_frag_lpf_cpf`).
 
 **Raster order groups (design).** `tools/vk-interlock/win` and docs/notes/rog-design-windows.md: the fragment-ordering
@@ -3327,10 +3327,11 @@ The cache's refusals are round 24's (4,853), its two crashes the same two files;
   that rewrite found and copied exactly, before the frontend's own kept decision.
 - `textFragment` (and its cache entry `textFragment_watchPreview`): a pointer into a buffer the frontend keeps by its
   own analysis is used as a value; the translator's module is not made ("logical null buffer pointer requires
-  explicit lowering"), so there is no oracle, and neither road makes the pipeline (as in 3.0.49). What it needs: the
-  translator's answer for a root whose pointer is a value (kept_roots: bad, so not kept) applied by the frontend
-  itself, which reads the buffer through its address there; that is a "not kept" the frontend decides without the
-  oracle, so it waits for Isaac.
+  explicit lowering"), so there is no oracle; the SPIR-V road makes the pipeline from the module as emitted (round 26
+  measured it; "neither road" was wrong). What it needs: the translator's answer for a root whose pointer is a value
+  (kept_roots: bad, so not kept) applied by the frontend itself, which reads the buffer through its address there; that
+  is a "not kept" the frontend decides without the oracle, so it waited for Isaac (round 26: his answer is the
+  experimental mode, development plugins only).
 - Own-kept buffers stored to or read as 64-bit values go back to the descriptor retry: the translator's element form
   (64-bit elements, members of mixed widths, a guarded store at the buffer's end) decides what an access at the end
   does; what it needs is that typing (round 23's `air_k23_no_rta` reads the block, not yet its element form).
@@ -3357,10 +3358,149 @@ with round 24's NVK; max threads 1024 and static threadgroup memory 0 on both ro
 0 throughout; WindowServer logged no GPU line. The reflection card's log carries four of NAK's `from_nir.rs:4578`
 panic lines on the road, as round 24's run of it did (the same count; not looked into this round).
 
+## An experimental mode for functions without an oracle, and the validation without one (round 26)
+
+Isaac's direction of 2026-12-01 (23:10Z): production keeps today's rules, with the translator as the oracle of every
+resource decision, and a development plugin may make, in an experimental mode, a function the translator cannot judge,
+validated without it, so that the frontend's independence is not tied to the translator's coverage for ever. A resource
+is not a descriptor because its treatment is in doubt: each decision has to follow from the AIR's semantics and Metal's
+resource contract. Nothing a release plugin does changes (no package this round).
+
+**What has no oracle.** The kept-buffer oracle is the translator's module after the plugin's address lowering
+(`nvmtl_lower_buffer_addresses`): where that lowering refuses the module, the plugin keeps the module as it was (every
+buffer a storage-buffer descriptor) and the SPIR-V road's pipeline is that module, so nothing says which buffers the
+lowering keeps. Over the AIR cache and the plugin form that is two functions the road refuses: `textFragment` and its
+cache entry `textFragment_watchPreview` (SetupAssistantSupportUI's text animation). The lowering errs with "logical
+null buffer pointer requires explicit lowering": the fragment points into its grid buffer (2, `segmentGridIndex`) at
+`grid[grid[2 + x + y * width]]` when the pixel's cell is inside the grid and at null otherwise (a phi of the pointer and
+null), tests it against null in the entry and again in the helpers it is passed to, and reads the cell's list and the
+segments it names (buffer 1, `segments`) through it. The frontend keeps both buffers by its own analysis (indexed with
+data) and refuses a pointer into a kept buffer used as a value, the first condition it meets. Round 24 wrote that
+neither road made the pipeline; it is made, on the SPIR-V road, from the module as the translator emits it (measured
+this round: `r_k26_text_release`, the same bytes with 3.0.51's plugin and NVK and with this tree's release build). The
+58 other functions of the cache whose lowering errs ask for no kept buffer (nothing indexed with data): production
+makes them on the road already, and the translator's reflection, which exists for all of them, is the same.
+
+**The experimental mode** (`NVMTL_AIR_NIR_NO_ORACLE=1`, development plugins only; tier diag in the registry beside
+`NVMTL_AIR_NIR_REFL_CHECK`, review 3.2, since the tier dev takes no new row; a release plugin compiles the switch out).
+NVK version 15 adds the request flag `NVMTL_AIR_NIR_NO_ORACLE`, which the plugin sets only for a function without an
+oracle (no module, or the lowering refused it and the descriptor retry was refused): the frontend keeps no buffer as a
+descriptor and asks the translator for none. Every `[[buffer(n)]]` argument, argument buffers too, is read at its
+address, table entry n: Metal binds a buffer argument as the buffer's GPU address plus the offset
+`setBuffer:offset:atIndex:` gives, and AIR reads it as a pointer in one flat 64-bit space (address space 1 device, 2
+constant), where null is 0 and a compare, select or phi of pointers is one of addresses (a descriptor's offset cannot
+hold a null pointer: the translator's own error for this function). An index read from memory is not known when the
+shader is made; Metal leaves an access outside the bound range undefined, so no rule of its contract asks for the
+bounds-checked descriptor production keeps, and read at its address such an access is not checked (as on Metal; past
+mapped memory it may fault the GPU). Textures, samplers and threadgroup memory are bound by their metadata as in
+production (a texture read or sampled at 32 + n, written at 480 + n, a sampler at 160 + n): no choice there. Every
+decision is written with its reason in the result's report (`result.no_oracle`, JSON), which the plugin appends to
+`air-nir-no-oracle.jsonl` in its shader-cache folder; the log says "made WITHOUT AN ORACLE ... validation passed". A
+check that fails refuses the function in the experimental mode too. Release plugins and development ones without the
+switch refuse such a function on the road as 3.0.51 does (the SPIR-V road makes it); cache entries keep the result up
+to version 14's size, so their form is 3.0.51's.
+
+**The validation without an oracle** (`NVMTL_AIR_NIR_VALIDATE`, implied by the experimental mode; the NIR is the same
+with and without it; `tools/air-nir/no-oracle`):
+
+- a. *Structure*: `nir_validate` after each of the frontend's stages (emit, `nir_lower_goto_ifs`, the helper guard,
+  `nir_lower_vars_to_ssa`, `nir_opt_dce`, the GL uniform buffer, final). NVK is built with NDEBUG, which compiles the
+  validator out; the tree's `nir_validate.c` is compiled once more at the end of `air_to_nir.c` without NDEBUG, its
+  names renamed and its `abort()` turned into a return with the errors. On the unstructured NIR before
+  `nir_lower_goto_ifs` the one invariant the frontend does not keep, blocks listed in reverse post-order, is set aside
+  and said.
+- b. *Memory accesses*: every memory access of the final NIR is held to the AIR instruction that made it: its mode the
+  AIR address space's (device and constant global, or storage buffer for a kept one; threadgroup shared; thread
+  scratch; module constants constant data), its bit size and components a type that instruction moves, its alignment
+  no stronger than the AIR's; a device address must come from a pointer (a table entry an argument declares, a pointer
+  loaded from memory, null), no threadgroup or thread offset from a device address; accesses the frontend makes on its
+  own (the table, push constants) are classed apart. Accesses through a pointer that may be null are counted, and
+  whether each lies under the AIR's own null test.
+- c. *Reflection and bindings*: the frontend's reflection against the AIR's metadata read from the text by the tool
+  itself (every argument with its index, kind, type, declared size, address space and an access no wider than its
+  qualifier, at its binding; constexpr samplers; fragment inputs as varyings; nothing the AIR does not declare), the
+  translator's reflection compared where it exists; the descriptors the final NIR reads against
+  `nvmtl_air_nir_abi.h`'s bands and the result's masks.
+- d. *NAK*: the pipeline NVK makes of the NIR on this card (RTX 5050, GB207, SM 12.0), a SPIR-V stage of the tool's own
+  for the other half of a render pipeline. Other SMs cannot be compiled on the Mac: NAK compiles only through NVK's
+  device (its compiler made from the card's own device info) after NVK's lowering of the descriptor sets, and the tree
+  has no offline compiler.
+- e. *Machine code*: NAK's assembly and the NIR NVK hands it, through `VK_KHR_pipeline_executable_properties` (the
+  tree's way to read them): global loads, stores and atomics unpredicated (an address) or predicated, constant-bank loads
+  (the table), texture instructions, barriers, and 64-bit compares with zero that feed a branch (the null test); checked:
+  a device access has the table's constant-bank load, an AIR barrier has its `bar`, an AIR null test of a device pointer
+  its compare and branch.
+- f. *Execution*: plugin_run's `r_k26` (our own shader of textFragment's shape: a grid, null outside it, the lists and
+  segments it names, a helper Apple's compiler does not inline) drawn in the experimental mode on the road and compared
+  with the CPU, and `r_k26_text` (the system's `textFragment_watchPreview` itself, from `PLUGIN_RUN_EXTRA_AIR`, with a
+  vertex stage of ours) drawn with a grid that makes its two early returns (an empty list, a null pointer), where it
+  returns 0. Their twins `r_k26_release` and `r_k26_text_release` draw as a release plugin makes them (the SPIR-V road).
+
+`nocheck` (C) asks the frontend, the translator and NVK; `no_oracle.py` makes the checks and the class: a function made
+only in the experimental mode is "no oracle", never counted as agreement, debt or a bug; `--selftest` corrupts a record
+once for each check (11 corruptions, each caught). The sweeps print the class (`AIRSWEEP_NO_ORACLE=1`).
+
+**textFragment_watchPreview without an oracle.** Its decisions: buffers 0 (`uniforms`, `TextUniforms`), 1
+(`segments`, indexed with data), 2 (`segmentGridIndex`, indexed with data, a pointer into it phi'd with null and
+compared), 3 (`neighborGridIndex`, declared, not read by the final NIR) and 4 (`backgroundUniforms`) at their addresses;
+textures 0 and 1 sampled images at 32 and 33 (set 1); the constexpr sampler at 160. Checks: a. every stage valid (the
+emit stage with one block out of reverse post-order, set aside); b. 202 device accesses held to the AIR, 4 of the
+frontend's own (the table), 0 failures, 33 through the pointer that may be null, all 33 under its null test; c. the
+reflection as the metadata says, and the same as the translator's on every key; the bindings in their bands; d. NAK
+compiles it (6577 instructions, 24 registers, no spill to memory); e. 198 unpredicated global loads (addresses), 20
+constant-bank loads, 20 texture instructions, no barrier, the null test a 64-bit compare with zero feeding a branch;
+f. `r_k26` and `r_k26_text` pass on the road, their bytes the SPIR-V road's. The same for `textFragment` (the plugin
+form).
+
+**Calibration on functions with an oracle** (part 4): the checks in validate mode (the production rules) over 140 of
+the cache's functions (100 whose reflection the translator's equals, 40 with buffers kept by the frontend's analysis),
+60 of WindowServer's and 60 of the desktop's records. Every check that failed at first was a wrong check, found and
+fixed in the checker, none a hidden bug: a kept buffer's deref reaches its descriptor through two casts; the
+reflection names a written texture `StorageImage`, a threadgroup argument `ThreadgroupBuffer`, a colour input
+`ColorInput`, a storage access `Storage` and a signed component `Sint`; an index a function constant gives is matched by
+its parameter; a function node's third operand holds the arguments and a fourth the patch of a post-tessellation vertex
+function (reflected `TessellationEvaluation`); a result mask may name a binding whose reads folded away; a kernel is
+asked without buffer robustness and a render stage with robustBufferAccess, as the plugin makes them; NAK predicates
+loads under branches, so a predicated load says nothing of bounds. After the fixes: 259 functions made (one tile
+function refused, as in production), every check passed on every one.
+
+### Tested (round 26)
+
+| test | what | tolerance |
+|---|---|---|
+| plugin_run `r_k26` | our shader of textFragment's shape (`metal-render/r_k26.metal`): a grid of cells in a device int buffer, the pointer to the pixel's list null outside it (a phi of a pointer and null, tested in the entry and in a helper Apple's compiler does not inline), the lists and the segments they index read through it; with `NVMTL_AIR_NIR_NO_ORACLE=1` on the road, made without an oracle ("made WITHOUT AN ORACLE ... validation passed" in the log) | 1e-6 against the CPU (exact sums and products; null, empty and drawn pixels each occur); the bytes the SPIR-V road's (3.0.51's) |
+| plugin_run `r_k26_text` | the system's `textFragment_watchPreview` itself (SetupAssistantSupportUI's library through `PLUGIN_RUN_EXTRA_AIR`, nothing of it in the tree) with our vertex stage, on the road without an oracle, drawn with a grid whose one cell's list is empty and then with none (its pointer null): its two early returns | exact (0 everywhere); the bytes the SPIR-V road's |
+| plugin_run `r_k26_release`, `r_k26_text_release` | the same without the switch: the road refuses them, the SPIR-V road makes them from the translator's module as emitted (its lowering refuses it), as 3.0.51 | the CPU's (r_k26) and 0 (r_k26_text); byte for byte the same with 3.0.51's plugin and NVK and with this tree's release build |
+| a release plugin with the switch | this tree's plugin built with `-DNVMTL_RELEASE=1` (no "WITHOUT AN ORACLE" string in it), `NVMTL_AIR_NIR_NO_ORACLE=1` set: `r_k26` and `r_k26_text` stay on the SPIR-V road, as with 3.0.51's plugin | the road each took |
+| tools/air-nir/no-oracle | `nocheck` + `no_oracle.py` on `textFragment_watchPreview` (the cache), `textFragment` (the plugin form) and `rk26_fs`, in the experimental mode: checks a to e | every check passes |
+| `no_oracle.py --selftest` | a passing record corrupted once for each check (an invalid stage, a failed access check, a buffer's access widened, a binding the AIR does not declare, a descriptor moved, bindings outside the ABI's bands or sets, a failed pipeline, the table's constant-bank load and the null test taken out of the machine code) | 11 of 11 caught |
+| the calibration | the checks in validate mode (production's rules) on 140 of the cache's functions (100 equal reflections, 40 with buffers the frontend keeps), 60 of WindowServer's and 60 of the desktop's records | every check passes on all 259 made (one tile function refused, as in production) |
+| the sweeps | every list, the debt by group against round 25's, and the "no oracle" class (`AIRSWEEP_NO_ORACLE=1`) | bugs 0, reflections different 0, the debt as round 25's; no oracle: the two functions made, every check passed |
+
+The full set at the round's last code (NVK and the development plugin of this round's tree, the translator of 3.0.45 to
+3.0.49): 225 plugin tests on the road and 224 on the SPIR-V road (round 25's 223 and 222, with `r_k26_release` and
+`r_k26_text_release`; `r_k26` and `r_k26_text` skipped without the switch), and with `NVMTL_AIR_NIR_NO_ORACLE=1` the same
+225 except that the four trade places (`r_k26` and `r_k26_text` pass on the road, their twins skipped): nothing else
+moves. Robust compute 118 of 118 on both roads, 87 render dumps the same on both roads (the two new twins among them),
+the fetch tests in each mode with the same bytes, the WindowServer marker trio, fetch-direct, shared events, the debug
+layer (9 of 9, the visible-function tests under it with 0 incorrect-binding messages), the ray-query cards 14 of 14 on
+both roads with the same bytes, the Winograd-shape cards 5 of 5 on both, the reflection card's road bindings the same
+as round 25's (23 functions equal to the SPIR-V road's and one split by NAK's panic line, as round 25 joined it); with no
+SPIR-V made 14 pass and `r_kept`, `r_kept_mixed`, `r_kept_guarded` ask the translator's module, as before. Host tests:
+test_air_nir_plugin 88 ok, the refusal reasons 5 arms, the switch registry 0 problems. The four fault counters stayed 0
+throughout; WindowServer logged no GPU line.
+The sweeps (logs/r26/*-end.*, with `AIRSWEEP_NO_ORACLE=1`): the cache 10,814 functions, equal 5,959, refused 4,853,
+crash 2 (round 25's two); WindowServer's 211, equal 195; its constant variants 26 equal; CoreAnimation's 193 equal; the
+desktop's 456 equal; the plugin form 4,742, equal 4,708, refused 20 (14 not reflected, as round 25). Bugs 0 and
+reflections different 0 on every list; the debt by group the same as round 25's (cache 44, WindowServer's constants 3,
+CoreAnimation 2, desktop 1, plugin form 6 buffers). The "no oracle" class: `textFragment_watchPreview` in the cache and
+`textFragment` in the plugin form, each made without an oracle with every check passed; still refused in the
+production count, where they belong.
+
 ## Phases
 
 The sections above are the record, round by round, and each keeps the numbers of its day. This is where the phases
-stand now (2026-12-01, the end of round 25).
+stand now (2026-12-01, the end of round 26).
 
 1. **The frontend and its tests** (rounds 1 and 2): done. `nvk/air/air_to_nir.c` reads compute kernels, vertex,
    fragment and tile functions, with their function constants, and gives their reflection; mesh and object stages
@@ -3386,6 +3526,12 @@ stand now (2026-12-01, the end of round 25).
    descriptor retry is gone where it decides.
 
 What still reads the translator, and what neither road takes:
+
+- **Functions without an oracle** (round 26): where the translator's address lowering refuses its module (or no module
+  is made), nothing says which buffers it keeps; production refuses such a function on the road and the SPIR-V road
+  makes it from the module as emitted (`textFragment` and `textFragment_watchPreview`, the only two in the cache and the
+  plugin form). A development plugin with `NVMTL_AIR_NIR_NO_ORACLE=1` makes them on the road by Metal's contract alone,
+  validated without an oracle (above); every check passes on both.
 
 - **Kept buffers.** Since round 24 the frontend decides which buffers it keeps as storage-buffer descriptors by its own
   reading of the AIR (Isaac's choice of 2026-12-01): every buffer a render stage indexes with data is kept, bounds-checked,
