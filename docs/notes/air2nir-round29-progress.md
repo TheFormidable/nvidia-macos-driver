@@ -88,3 +88,25 @@ separate commit, last).
   desk 456/456, fcp 4,741/4,742 (textFragment). Every set: 12,049/12,060 = 99.91 %.
 - Host tests: test_air_nir_plugin 88 ok (its lazy_off check follows nvmtl_air_nir_lazy_no), refusal reasons 5 arms,
   registry selftest 41/41 and check 0 problems, test_no_translator 14 ok.
+
+## The end (commits)
+- e6944ae5 code (pushed), f432d449 docs (AIR-TO-NIR.md round 29, phases, what still reads; CHANGELOG; notes; the host
+  test's lazy check), then part 4 as ONE last commit (NVK no-oracle checks, plugin production retry, tools' VALIDATE,
+  cards, its docs, the NO_ORACLE registry row) so it can be reverted alone.
+- Full set (w39/cp, logs/r29/cp-end.log): road 234/10 skipped, SPIR-V 233/11, exp 232/12, robust 122/2 both, dumps 92
+  equal, fetch modes same bytes, WS marker trio, fetch-direct, shared events, debug layer 9/9 + vft 0 messages, no SPIR-V
+  20 pass + 3 r_kept* ask, mipmaps, ntx-a8 2/2, rt 46/46 both equal, tg 9/9 both equal, reflection card as round 28.
+  Calibration 140/140, 59/60 (tile refused), 60/60; 0 binding failures in 260 reports. Counters 0/0/0/0 throughout.
+- Sweeps end (logs/r29/*-end.*): bugs 0, reflections different 0 everywhere; debt cache 24->22 (phis 22), ws-fc 3, ca 2,
+  desk 1, fcp 6 (=: vfx_post_process closed, custom_mesh_vert added), wsp 3; T& 12->10, total 36->34 buffers, 34->32
+  functions. fcp: equal 4,741, refused 1 (textFragment, no-oracle class passed).
+
+## NEXT
+- Phis 22: renumber the planner port's graph so normalize_switch_bypass_merges' synthetic blocks sit in layout order,
+  then port it (blocks.rs:1822-2060) and "not one ret / the plan budget".
+- T& left: a GEP of a packed struct (debug_color_line_vert, custom_mesh_vert), the first-index-walked / bad-use cases.
+- Unbound 2 (particle_mesh_vert b3/b13): the translator's folding of the helper that reads them.
+- r_kept* (64-bit/stores in a doubtful kept buffer) need the translator's element form: information AIR does not carry
+  (reported); the translator's library is opened per process for the cache tag and the library index (a tag of the
+  road's own would let a plugin start without it).
+- Carried: the checked limit on a kept buffer's base address.
