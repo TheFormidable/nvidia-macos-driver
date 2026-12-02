@@ -79,6 +79,14 @@ w40/caffeinate.pid. Counters 0/0/0/0 at start; bootargs as round 29.
   now made: address class); fcp 4,742 equal; debt 34 -> 33 buffers (phis 22, T& 9, unbound 2), 32 -> 31 functions; wsp 3.
 - Commits 629e78aa (code), 5dbb662b (stale sweep in a road process), then docs.
 
+## Package 3.0.53 (not installed)
+- w36/package.sh 3.0.53 at 707569f1 (logs/r27/package-3.0.53-build.log, rc 0): NVK, plugin (release, warnings 0) and
+  translator rebuilt; VERSION 3.0.53, NULLMOTH-LOCAL-BUILD.txt commit 707569f1.
+- w36/sign.sh 3.0.53 w40/signed: nullmoth-nvidia-3.0.53-air2nir.tar.gz, sha256
+  0fdb4f6ba971eecb5b17b7b0ce5a24d53c86dfc0a2fbfcf27ae4d3ce6dfe5b1c, 417,434,944 bytes; check_package: SHA256SUMS lists
+  all 587 files, no problem; chain NullMoth Fork Software Signing / Code Signing CA / Root CA as 3.0.52. The translator
+  stays in the package (the oracle and the safe start). First start after install is cold (the new road and index tags).
+
 ## NEXT
 - Phis 22: a loop with two latches (13) and "not one ret, or the plan budget" (9): the planner port's next constructs;
   an actual switch bypass rewrite needs the layout renumbering (none met).
