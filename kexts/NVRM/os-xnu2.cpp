@@ -1266,6 +1266,25 @@ const void *NV_API_CALL nv_get_firmware(nv_state_t *nv, nv_firmware_type_t fw_ty
         // `path` is deliberately not reassigned: nv_xnu_fw_expect() keys the expected size and sha1 off
         // the canonical NV_XNU_FW_DIR path, so the integrity check still applies to the fallback image.
     }
+    // Started from the boot collection (an OpenCore-injected test build) and with no /usr/share copy, the firmware
+    // appears only once the Data volume mounts, seconds later. Wait for it, on this start thread only and for a
+    // bounded time: both paths are retried every 250 ms while they say ENOENT, for at most NV_XNU_FW_WAIT_MS in the
+    // whole boot. Loaded from the auxiliary collection the first open succeeds and this never runs. When the wait runs
+    // out the answer is what it was before: no firmware, and RM fails the start openly.
+    static uint32_t fw_waited_ms;
+    enum { NV_XNU_FW_WAIT_MS = 120000, NV_XNU_FW_WAIT_STEP_MS = 250 };
+    if (err == ENOENT && fw_waited_ms < NV_XNU_FW_WAIT_MS) {
+        char alt[256];
+        snprintf(alt, sizeof alt, "%s%s", NV_XNU_FW_ALT_DIR, path + sizeof(NV_XNU_FW_DIR) - 1);
+        kprintf("NVRM-xnu:   firmware not reachable yet; waiting for the Data volume (%u ms used of %u)\n",
+                fw_waited_ms, (unsigned)NV_XNU_FW_WAIT_MS);
+        while (err == ENOENT && fw_waited_ms < NV_XNU_FW_WAIT_MS) {
+            IOSleep(NV_XNU_FW_WAIT_STEP_MS); fw_waited_ms += NV_XNU_FW_WAIT_STEP_MS;
+            err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
+            if (err == ENOENT) err = vnode_open(alt, FREAD, 0, 0, &vp, ctx);
+        }
+        kprintf("NVRM-xnu:   firmware wait ended after %u ms: %d\n", fw_waited_ms, err);
+    }
     if (err) { kprintf("NVRM-xnu:   vnode_open failed %d\n", err); return NULL; }
     struct vnode_attr va; VATTR_INIT(&va); VATTR_WANTED(&va, va_data_size);
     if (vnode_getattr(vp, &va, ctx) != 0) { kprintf("NVRM-xnu:   vnode_getattr failed\n"); vnode_close(vp, FREAD, ctx); return NULL; }

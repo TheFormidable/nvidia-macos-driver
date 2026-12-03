@@ -26,7 +26,7 @@ KMSLIB=${KMS_ARCHIVE:-$KMS/_out/Darwin_x86_64/libnvkms.a}
 [ -f "$KMSLIB" ] || { echo "STOP: no NVKMS archive at $KMSLIB"; exit 1; }
 # Every C++ source the kext needs, listed; a new .cpp that is not named here stops the build instead of being left out.
 CXX_SOURCES=( NVRM.cpp nv_xnu_power.cpp nv_xnu_stubs.cpp nvkms_shaders.cpp nvrm_fbinfo.cpp nvrm_gpuva.cpp
-              nvrm_power.cpp nvrm_surfshare.cpp os-nvkms-xnu.cpp os-xnu.cpp os-xnu2.cpp )
+              nvrm_power.cpp nvrm_surfshare.cpp nvrm_uvm.cpp os-nvkms-xnu.cpp os-xnu.cpp os-xnu2.cpp )
 # Sources that later trees added and earlier ones do not have (so an older tag can be rebuilt with this script): nv_rtd3.cpp
 # (D3cold monitor), nvrm_ddc.cpp (DDC/CI), nv_xnu_kcore.cpp (work queues, atomic context, mapping index),
 # nv_xnu_timers.cpp (RC and nano timers), nvrm_dma.cpp (DMA through an IOMMU), nvrm_fence.cpp (per-surface fence) and
@@ -59,6 +59,13 @@ CFLAGS=( -arch x86_64 -fapple-kext -mkernel -nostdinc -I"$KHDR" -I"$SRC" "${RMIN
   -mmacosx-version-min=15.0 -g0 -ffile-prefix-map="$SRC"=driver -ffile-prefix-map="$OGKM"=nvidia -ffile-prefix-map="$HOME"=/build -fdebug-prefix-map="$HOME"=/build
   -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fno-common
   -Wall -Wno-unused-parameter -Wno-inconsistent-missing-override -Wno-unused-function -O2 )
+# NVRM_TEST_ID=<bundle id>: a test build that OpenCore injects from a separate EFI beside the installed driver. It
+# carries its own bundle and kmod identifier and probes above the installed NVRM (2000 over 1000), so on that boot it
+# claims the card first and the installed copy in the auxiliary collection is never started. Unset: the release kext.
+if [ -n "${NVRM_TEST_ID:-}" ]; then
+  case "$NVRM_TEST_ID" in com.nullmoth.NVRM.[a-z0-9]*) ;; *) echo "STOP: NVRM_TEST_ID must be com.nullmoth.NVRM.<name>"; exit 1;; esac
+  CFLAGS+=( -DNVRM_KMOD_ID="$NVRM_TEST_ID" )
+fi
 OBJS=()
 for s in "${CXX_SOURCES[@]}"; do
   o="$OUT/${s%.cpp}.o"
@@ -78,6 +85,12 @@ xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -nostdlib -Xli
   "$NV/_out/Darwin_x86_64/libnvkernel.a" "$KMSLIB" -o "$OUT/NVRM.kext/Contents/MacOS/NVRM" 2>"$OUT/link.err" || { echo "STOP: link failed"; grep -v "built for newer" "$OUT/link.err" | head; exit 1; }
 bash "$HERE/warn_ceiling.sh" nvrm-link "$(grep -c 'warning' "$OUT/link.err")" "$OUT/link.err" || exit 4
 cp "$SRC/Info.plist" "$OUT/NVRM.kext/Contents/Info.plist"
+if [ -n "${NVRM_TEST_ID:-}" ]; then
+  P="$OUT/NVRM.kext/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $NVRM_TEST_ID" -c "Set :IOKitPersonalities:NVRM:CFBundleIdentifier $NVRM_TEST_ID" \
+    -c "Set :IOKitPersonalities:NVRM:IOProbeScore 2000" "$P" || { echo "STOP: test identifier not set"; exit 1; }
+  xcrun strings -a "$OUT/NVRM.kext/Contents/MacOS/NVRM" | grep -qx "$NVRM_TEST_ID" || { echo "STOP: kmod name is not $NVRM_TEST_ID"; exit 1; }
+fi
 xcrun nm -u "$OUT/NVRM.kext/Contents/MacOS/NVRM" > "$OUT/imports.txt"
 # a name no macOS defines (the helper of a Linux-kernel compiler option, as NVKMS built on an Intel Mac once imported)
 # stops here, before the kext is signed or packaged: such a kext links and then never loads

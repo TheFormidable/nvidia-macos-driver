@@ -55,6 +55,7 @@ static bool nvrm_kernel_supported(void) { return version_major == 24 || version_
 #include "nvUnixVersion.h"
 #include "nvrm_evwait.h"
 #include "nvrm_fence.h"
+#include "nvrm_uvm_fn.h"
 extern "C" int nvrm_surfshare_rm(struct NVRMSurfShareRm *);
 extern "C" int nvrm_surfshare_pageoff(struct NVRMSurfPageoff *, void *nv);
 extern "C" void nvrm_vidmem_clear(struct NVRMVidmemClear *q, void *nv);
@@ -69,7 +70,13 @@ extern "C" bool nvrm_query_gpu_profile(NvU32 gpuId, NvU32 *pArch, NvU32 *pImpl, 
                                        NvU32 *pClsCopy, NvU32 *pClsEnc, NvU32 *pClsDec, NvU32 *pStatus);
 kern_return_t _start(kmod_info_t *ki, void *data);
 kern_return_t _stop(kmod_info_t *ki, void *data);
-KMOD_EXPLICIT_DECL(com.nullmoth.NVRM, "0.1", _start, _stop)
+// The kmod name follows the bundle identifier. A test build for OpenCore injection gets its own identifier
+// (build_nvrm.sh NVRM_TEST_ID) so it never shares one with the installed kext in the auxiliary collection.
+#ifndef NVRM_KMOD_ID
+#define NVRM_KMOD_ID com.nullmoth.NVRM
+#endif
+#define NVRM_KMOD_DECL(id) KMOD_EXPLICIT_DECL(id, "0.1", _start, _stop)
+NVRM_KMOD_DECL(NVRM_KMOD_ID)
 __private_extern__ kmod_start_func_t *_realmain = NULL;
 __private_extern__ kmod_stop_func_t  *_antimain = NULL;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -3584,6 +3591,10 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
         q->cleared = (answer == 1 && __atomic_load_n(&fPmCycles, __ATOMIC_ACQUIRE) == 0) ? 1u : 0u;
         return answer ? kIOReturnSuccess : kIOReturnNotReady;
     }
+    // The RM GPU operations for the separate UVM kext (nvrm_uvm_abi.h). Filling the table touches no hardware; each
+    // operation takes the sleep gate itself.
+    if (fn && fn->isEqualTo(NVRM_UVM_FN_OPS))
+        return nvrm_uvm_ops((struct NVRMUvmOps *)p1);
     if (fn && fn->isEqualTo(NVRM_DISPLAY_PTRS_FN)) {
         NVRMDisplayPointers *ptrs = (NVRMDisplayPointers *)p1;
         if (!ptrs || ptrs->version != NVRM_DISPLAY_PTRS_ABI_VERSION) return kIOReturnBadArgument;
