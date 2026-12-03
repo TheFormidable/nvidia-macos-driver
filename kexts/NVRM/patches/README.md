@@ -32,3 +32,13 @@ poll event in `kern_fsp.c`. `tools/test_patch_chain.sh` runs the whole chain aga
 
 The check is `tools/test_patch_chain.py` (SKIP without a pristine tree) and an optional step of `build/build_nvrm.sh`:
 `NVRM_PRISTINE_OGKM=<pristine 620.70.06 tree> bash build/build_nvrm.sh ...` stops before building if any patch no longer applies.
+
+## UVM client ownership
+
+`621-uvm-client-owner.patch` adds `rm_uvm_client_owned_by(sp, hClient, pid)` to `arch/nvalloc/unix/src/osapi.c` (and its
+prototype to `nv.h`): under the API lock, read, it answers whether `hClient` names an RM client allocated by process `pid`
+(`NV_ERR_INVALID_CLIENT`, `NV_ERR_INSUFFICIENT_PERMISSIONS`). NVRM's table for the separate UVM kext
+(`nvrm_uvm_abi.h`) runs it before each GPU operation that takes a user's client handle (`get_gpu_info`,
+`dup_address_space`, `dup_memory`, `retain_channel`). Those operations run with kernel privilege, and upstream UVM leaves
+the `rmCtrlFd` it is given unchecked (NVIDIA bug 1624521); without the check a process could duplicate another process's
+memory by naming its client. No existing behaviour changes: nothing in NVIDIA's code calls the new function.
