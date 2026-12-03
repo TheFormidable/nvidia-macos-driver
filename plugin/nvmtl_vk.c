@@ -988,6 +988,7 @@ static int nvmtl_backend_stage_spirv(const VkPipelineShaderStageCreateInfo *st)
         }
     return 0;
 }
+static VkPipelineCache g_backend_pcache;   /* proprietary backend: used by every pipeline made with no cache */
 static PFN_vkCreateGraphicsPipelines pvk_real_CreateGraphicsPipelines;
 static PFN_vkCreateComputePipelines pvk_real_CreateComputePipelines;
 static PFN_vkQueueSubmit pvk_real_QueueSubmit;
@@ -1002,7 +1003,7 @@ static VkResult VKAPI_PTR nvmtl_backend_CreateGraphicsPipelines(VkDevice d, VkPi
                 nvlog("vk: backend nvidia-proprietary: a graphics stage that is not SPIR-V was REFUSED");
                 return VK_ERROR_INVALID_SHADER_NV;
             }
-    VkResult r = pvk_real_CreateGraphicsPipelines(d, c, n, ci, a, out);
+    VkResult r = pvk_real_CreateGraphicsPipelines(d, c ? c : g_backend_pcache, n, ci, a, out);
     atomic_fetch_add(r == VK_SUCCESS ? &nvmtl_backend.graphics_pipelines : &nvmtl_backend.pipeline_failures, r == VK_SUCCESS ? n : 1);
     return r;
 }
@@ -1015,7 +1016,7 @@ static VkResult VKAPI_PTR nvmtl_backend_CreateComputePipelines(VkDevice d, VkPip
             nvlog("vk: backend nvidia-proprietary: a compute stage that is not SPIR-V was REFUSED");
             return VK_ERROR_INVALID_SHADER_NV;
         }
-    VkResult r = pvk_real_CreateComputePipelines(d, c, n, ci, a, out);
+    VkResult r = pvk_real_CreateComputePipelines(d, c ? c : g_backend_pcache, n, ci, a, out);
     atomic_fetch_add(r == VK_SUCCESS ? &nvmtl_backend.compute_pipelines : &nvmtl_backend.pipeline_failures, r == VK_SUCCESS ? n : 1);
     return r;
 }
@@ -1940,6 +1941,15 @@ static int nvmtl_vk_initialize(void)
         pvk_real_CreateComputePipelines = pvkCreateComputePipelines; pvkCreateComputePipelines = nvmtl_backend_CreateComputePipelines;
         pvk_real_QueueSubmit = pvkQueueSubmit; pvkQueueSubmit = nvmtl_backend_QueueSubmit;
         pvk_real_WaitForFences = pvkWaitForFences; pvkWaitForFences = nvmtl_backend_WaitForFences;
+        {   /* one process-wide VkPipelineCache for every pipeline made without one: NVIDIA's driver keeps no in-memory
+               cache for a VK_NULL_HANDLE cache, so a pipeline made again (a warm compile, a variant) is compiled again */
+            PFN_vkCreatePipelineCache cpc = (PFN_vkCreatePipelineCache)pvkGetDeviceProcAddr(g_dev, "vkCreatePipelineCache");
+            VkPipelineCacheCreateInfo pci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+            const char *e = getenv("NVMTL_BACKEND_PCACHE");
+            if (!(e && e[0] == '0') && cpc && cpc(g_dev, &pci, NULL, &g_backend_pcache) != VK_SUCCESS) g_backend_pcache = VK_NULL_HANDLE;
+            nvlog("vk: backend nvidia-proprietary: pipelines without a cache use %s (NVMTL_BACKEND_PCACHE=%s)",
+                  g_backend_pcache ? "one in-memory VkPipelineCache" : "none", e ? e : "unset");
+        }
         nvmtl_backend_owner((void *)pvkGetDeviceProcAddr(g_dev, "vkCreateGraphicsPipelines"), nvmtl_backend.owner_create_graphics, sizeof nvmtl_backend.owner_create_graphics);
         nvmtl_backend_owner((void *)pvkGetDeviceProcAddr(g_dev, "vkCreateComputePipelines"), nvmtl_backend.owner_create_compute, sizeof nvmtl_backend.owner_create_compute);
         nvmtl_backend_owner((void *)pvkGetDeviceProcAddr(g_dev, "vkQueueSubmit"), nvmtl_backend.owner_queue_submit, sizeof nvmtl_backend.owner_queue_submit);
@@ -7304,6 +7314,45 @@ static int nvmtl_heap_binding_refused(const void *p, size_t n, const char *what)
 // threadgroup-memory variant re-translated at dispatch, a mesh stage's kernel, and the align guard's SAFE rebuild, which
 // starts again from the module kept below. The threadgroup-size variants are built later from the shader module made
 // here. So the application profile's kernel edit is applied here, once, and reaches every one of them.
+// Commit fences are recycled (reset, kept, reused) instead of made and destroyed per command buffer: NVIDIA's driver
+// makes each VkFence from RM objects (two semaphore allocations, their CPU mappings and two OS events), a few hundred
+// microseconds through xnu-nvg, where NVK's is a few. Only a fence whose wait returned VK_SUCCESS on a live device is
+// kept; NVMTL_FENCE_POOL=0 restores create/destroy per commit.
+#define NVMTL_FENCE_POOL_MAX 64
+static pthread_mutex_t g_fpool_lock = PTHREAD_MUTEX_INITIALIZER;
+static VkFence g_fpool[NVMTL_FENCE_POOL_MAX];
+static unsigned g_nfpool;
+static _Atomic unsigned long long g_fpool_reused, g_fpool_made;
+static int nvmtl_fence_pool_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_FENCE_POOL"); on = !(e && e[0] == '0');
+        nvlog("vk: commit fences %s (NVMTL_FENCE_POOL=%s)", on ? "recycled (reset and reused)" : "made and destroyed per command buffer", e ? e : "unset"); }
+    return on;
+}
+static VkResult nvmtl_commit_fence_get(VkFence *f)
+{
+    if (nvmtl_fence_pool_on()) {
+        pthread_mutex_lock(&g_fpool_lock);
+        if (g_nfpool) { *f = g_fpool[--g_nfpool]; pthread_mutex_unlock(&g_fpool_lock); atomic_fetch_add(&g_fpool_reused, 1); return VK_SUCCESS; }
+        pthread_mutex_unlock(&g_fpool_lock);
+    }
+    VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    const VkResult r = pvkCreateFence(g_dev, &fci, NULL, f);
+    if (r == VK_SUCCESS) {
+        const unsigned long long k = atomic_fetch_add(&g_fpool_made, 1) + 1;
+        if (!(k & (k - 1)) && k >= 64) nvlog("vk: commit fences: %llu made, %llu reuses", k, (unsigned long long)atomic_load(&g_fpool_reused));
+    }
+    return r;
+}
+static void nvmtl_commit_fence_put(VkFence f, int signaled)
+{
+    if (signaled && nvmtl_fence_pool_on() && pvkResetFences(g_dev, 1, &f) == VK_SUCCESS) {
+        pthread_mutex_lock(&g_fpool_lock);
+        if (g_nfpool < NVMTL_FENCE_POOL_MAX) { g_fpool[g_nfpool++] = f; pthread_mutex_unlock(&g_fpool_lock); return; }
+        pthread_mutex_unlock(&g_fpool_lock);
+    }
+    pvkDestroyFence(g_dev, f, NULL);
+}
 static _Atomic unsigned long long g_app_edits;
 static int nvmtl_vk_compute_pipeline_create_g(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out)
 {
@@ -10123,8 +10172,8 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     const uint64_t sB = nvmtl_perf_now();
     if (result != VK_SUCCESS) { nvlog_every("vk: vkEndCommandBuffer -> %d - the command buffer is not submitted", result);
                                 nvmtl_cmd_retire(c); nvmtl_image_grace_reap(); return -1; }
-    VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; VkFence fence;
-    result = pvkCreateFence(g_dev, &fci, NULL, &fence);
+    VkFence fence;
+    result = nvmtl_commit_fence_get(&fence);
     const uint64_t sC = nvmtl_perf_now();
     if (result != VK_SUCCESS) { nvlog_every("vk: vkCreateFence -> %d - the command buffer is not submitted", result);
                                 nvmtl_cmd_retire(c); nvmtl_image_grace_reap(); return -1; }
@@ -10334,7 +10383,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
         }
         pvkDestroyQueryPool(g_dev, (VkQueryPool)c->pt_pool, NULL); c->pt_pool = NULL; c->pt_n = 0;
     }
-    pvkDestroyFence(g_dev, fence, NULL);
+    nvmtl_commit_fence_put(fence, wr == VK_SUCCESS && g_state == 1);
     if (c->nsets > g_peak_sets) { g_peak_sets = c->nsets; nvlog("vk: commit high-water: %u descriptor sets = %u draws in one command buffer (%u pools open)", c->nsets, c->nsets / 2, g_ndescPools); }
     if (c->nfb > g_peak_fbs) g_peak_fbs = c->nfb;
     if (c->skipped) nvlog("vk: commit with %u draws/dispatches SKIPPED (no descriptor set could be allocated)", c->skipped);

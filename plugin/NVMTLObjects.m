@@ -3515,8 +3515,14 @@ NSDictionary *nvmtl_index_argument_fields(NSArray *fields) {
 
 extern NSData *nvmtl_compile_library_entry(NSData *, NSString *, NSString *, NSString *, NSString **);
 @implementation NVMTLLibrary
-- (MTLLibraryType)type { return MTLLibraryTypeExecutable; }
-- (NSString *)installName { return nil; }
+// A metallib built with -dynamiclib (MTLB file type 2) is a dynamic library: Metal reports its type and install name, and
+// apps check them before newDynamicLibrary (MetalTest extra_dynamic_library). WAS: always Executable, installName nil.
+extern NSString *nvmtl_mtlb_install_name(NSData *raw);
+- (MTLLibraryType)type {
+    const uint8_t *b = _raw.bytes;
+    return (_raw.length >= 0x58 && !memcmp(b, "MTLB", 4) && b[0x0A] == 2) ? MTLLibraryTypeDynamic : MTLLibraryTypeExecutable;
+}
+- (NSString *)installName { return self.type == MTLLibraryTypeDynamic ? nvmtl_mtlb_install_name(_raw) : nil; }
 - (NSData *)nvmtlEntrySpirv:(NSString *)name error:(NSError **)error {
     @synchronized(self) {
         NSData *cached = _compiledFns[name];

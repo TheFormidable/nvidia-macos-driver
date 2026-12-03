@@ -3589,6 +3589,9 @@ static BOOL nvmtl_mtlb_dynamic(NSData *raw, NSString **nameOut, NSArray<NSString
     uint64_t flo = 0, fls = 0; memcpy(&flo, b + 0x18, 8); memcpy(&fls, b + 0x20, 8);
     if (flo > n || fls > n - flo) return NO;
     NSUInteger pos = (NSUInteger)(flo + fls); uint64_t doff = 0, dsz = 0; BOOL have = NO;
+    // The function-list size at 0x20 leaves out the list's 4-byte count, so flo + fls lands on the last entry's ENDT
+    // (Xcode 26 metallib, -dynamiclib): step over it, or the header extension (HDYN, install name) is never seen
+    if (pos + 10 <= n && !memcmp(b + pos, "ENDT", 4) && memcmp(b + pos + 4, "ENDT", 4) != 0) pos += 4;
     while (pos + 6 <= n && memcmp(b + pos, "ENDT", 4) != 0) {
         uint16_t len = 0; memcpy(&len, b + pos + 4, 2);
         if (pos + 6 + len > n) return NO;
@@ -4232,6 +4235,7 @@ static id<MTLIntersectionFunctionTable> nvmtl_ift_new(MTLIntersectionFunctionTab
 }
 @end
 
+NSString *nvmtl_mtlb_install_name(NSData *raw) { NSString *nm = nil; nvmtl_mtlb_dynamic(raw, &nm, NULL); return nm; }
 id nvmtl_new_dylib(id<MTLLibrary> lib, NSError **err) {
     if (err) *err = nil;
     if (![(id)lib isKindOfClass:[NVMTLLibrary class]]) {
