@@ -2173,9 +2173,11 @@ static void nvmtl_surface_protected_note(NVMTLTexture *r, int outcome) {
     // Binds may pass this copy-out while it waits for the GPU; every way out below lets them wait again first, before
     // the monitor is let go (nvmtl_surface_out_pass_begin / _end).
     const BOOL passable = nvmtl_surface_out_pass_begin(r);
+    const uint64_t tLock0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     if (IOSurfaceLock(r->_surf, lockopt, &lockSeed) != kIOReturnSuccess) {
         nvmtl_surface_out_pass_end(r, passable);
         nvlog("G13 surface-out: IOSurfaceLock FAILED"); return NO; }
+    const uint64_t tLock1 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
     int rc = -1;
@@ -2203,6 +2205,19 @@ static void nvmtl_surface_protected_note(NVMTLTexture *r, int outcome) {
     if (r->_vramOn && !lockopt) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
     static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("G13 surface-out #%u: %ux%u surface %p seed %u, %.2f ms", n, r->_i.w, r->_i.h,
         (void *)r->_surf, seed, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6);
+    // Where a presented frame's copy-out spends its time: waiting for IOSurfaceLock (the surface still in use by its
+    // reader, e.g. WindowServer composing the previous frame) or copying (GPU copy into the imported pages + fence).
+    // One line every 256 copies: averages and maxima since the previous line.
+    {
+        static uint64_t lockSum, lockMax, copySum, copyMax; static unsigned cnt;
+        const uint64_t tEnd = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), l = tLock1 - tLock0, c = tEnd - tLock1;
+        lockSum += l; copySum += c; if (l > lockMax) lockMax = l; if (c > copyMax) copyMax = c;
+        if (++cnt == 256) {
+            nvlog_every("surface-out timing (last 256, %ux%u): IOSurfaceLock wait avg %.3f max %.3f ms, copy-out avg %.3f max %.3f ms",
+                        r->_i.w, r->_i.h, lockSum / 256 / 1e6, lockMax / 1e6, copySum / 256 / 1e6, copyMax / 1e6);
+            lockSum = lockMax = copySum = copyMax = 0; cnt = 0;
+        }
+    }
     return YES;
     }
 }

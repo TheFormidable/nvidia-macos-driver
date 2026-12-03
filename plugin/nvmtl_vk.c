@@ -5018,6 +5018,16 @@ static int nvmtl_wit_ready(void)
     return st > 0;
 }
 static uint32_t nvmtl_wit_read(uint32_t s) { return ((volatile uint32_t *)g_wit.map)[s % NVMTL_WIT_SLOTS]; }
+// Production defaults for the proprietary backend (Stage 145, group B): the per-dispatch witness, the loss records
+// and the GPU shadow of NVK's descriptor table are device-loss diagnostics written for NVK. On nvidia-proprietary a
+// development plugin leaves them off as a release plugin does, so what is measured is the driver and not its
+// diagnostics; NVMTL_PROPRIETARY_DIAG=1 (or each knob's own variable) turns them back on.
+static int nvmtl_prop_diag_default(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("NVMTL_PROPRIETARY_DIAG"); v = !nvmtl_backend_proprietary() || (e && e[0] == '1'); }
+    return v;
+}
 // The per-dispatch witness: after every compute dispatch (and every render pass end) a 4-byte fill of a host-visible
 // ring word with (the command buffer's begin ordinal << 16 | the dispatch ordinal), ordered after the dispatch, so a
 // device loss can say which dispatch of the dying command buffer completed last - the faulting one is the next.
@@ -5031,8 +5041,9 @@ static int nvmtl_dwit_on(void)
 #if NVMTL_RELEASE
         on = e && e[0] == '1';
 #else
-        on = !(e && e[0] == '0');
+        on = e ? e[0] != '0' : nvmtl_prop_diag_default();
 #endif
+        if (!on && !e && !nvmtl_prop_diag_default()) nvlog("vk: per-dispatch witness OFF - production default of the proprietary backend (NVMTL_DISPATCH_WITNESS=1 or NVMTL_PROPRIETARY_DIAG=1 turns it on)");
         if (on) nvlog("vk: per-dispatch witness ON - a barrier + 4-byte fill after every compute dispatch names the last completed dispatch at device loss (NVMTL_DISPATCH_WITNESS=%s)", e ? e : "unset"); }
     return on;
 }
@@ -7952,7 +7963,7 @@ static int nvmtl_fx_records_on(void)
 #if NVMTL_RELEASE
         on = (e && e[0] == '1') || nvmtl_dwit_on();
 #else
-        on = !(e && e[0] == '0') || nvmtl_dwit_on();
+        on = (e ? e[0] != '0' : nvmtl_prop_diag_default()) || nvmtl_dwit_on();
 #endif
         if (on) nvlog("vk: device-loss records ON - the per-dispatch binding snapshot and the live buffer registry that resolve an address in the loss report (NVMTL_LOSS_RECORDS)"); }
     return on;
@@ -8147,7 +8158,7 @@ static int nvmtl_tabshadow_on(void)
 #if NVMTL_RELEASE
         on = e && e[0] == '1';
 #else
-        on = !(e && e[0] == '0');
+        on = e ? e[0] != '0' : nvmtl_prop_diag_default();
 #endif
         if (on) nvlog("vk: GPU-side shadow of NVK's image descriptor table ON - copied by a kernel every 64 submits and at every table growth (NVMTL_TABLE_SHADOW=%s)", e ? e : "unset"); }
     return on;
