@@ -920,6 +920,22 @@ static VkResult nvmtl_opaque_AllocateCommandBuffers(VkDevice dev, const VkComman
 typedef struct { uint32_t version, surfaceID, plane, pad; uint64_t size_B; } nvmtl_vram_rec;
 static void (*pnvk_stage_import)(const nvmtl_vram_rec *);
 static uint32_t (*pnvk_surface_dirty)(VkDevice, uint32_t, uint32_t);
+/* The proprietary backend's own surface entry points (xnu-nvg facade, libnvg_vulkan.dylib): a descriptor naming an
+   IOSurface plane that vkAllocateMemory imports as OPAQUE_FD (the import makes the surface's family VRAM the memory:
+   NVRM SURF_VRAM + RM_DUP_OBJECT inside the facade), its close when the import fails, and NVRM SURF_DIRTY. Optional:
+   an older facade has none, and surfaces keep the private image and its copies. */
+static int (*pfac_surface_fd)(uint32_t, uint32_t, uint64_t);
+static int (*pfac_surface_close)(int);
+static int (*pfac_surface_dirty)(uint32_t, uint32_t, uint32_t, uint32_t *);
+static int (*pfac_errno)(void);
+static int nvmtl_surface_import_on(void) { return pnvk_stage_import || (pfac_surface_fd && pfac_surface_close); }
+static uint32_t nvmtl_surface_dirty_escape(uint32_t surfaceID, uint32_t planeWord)
+{
+    if (pnvk_surface_dirty) return pnvk_surface_dirty(g_dev, surfaceID, planeWord);
+    uint32_t st = 0x80000002u;
+    if (!pfac_surface_dirty || pfac_surface_dirty(surfaceID, planeWord, 0, &st) != 0) return 0x80000002u;
+    return st;
+}
 /* NVK's surface fence entry (its name and signature never change: a new signature gets a new name). NULL in an
    older NVK, which leaves every nvmtl_vk_fence_* a no-op and the busy tags and pending marks exactly as before. */
 typedef uint32_t nvmtl_nvk_fence_v1_fn(VkDevice device, uint32_t op, uint32_t flags, uint64_t cookie, uint32_t count, const uint32_t *ids, const uint8_t *planes, VkFence fence, uint32_t pid, uint32_t timeout_ms, uint32_t out[6]);
@@ -1425,6 +1441,11 @@ static int nvmtl_vk_initialize(void)
         if (negotiate(&iv) != VK_SUCCESS) { nvmtl_backend_refuse("NVIDIA closure did not load: %s", error()); return -1; }
         snprintf(nvmtl_backend.icd_identity, sizeof nvmtl_backend.icd_identity, "%s", identity());
         pvkGetInstanceProcAddr = gipa;
+        pfac_surface_fd = (int (*)(uint32_t, uint32_t, uint64_t))dlsym(g_lib, "nvg_surface_vram_fd_v1");
+        pfac_surface_close = (int (*)(int))dlsym(g_lib, "nvg_surface_vram_close_v1");
+        pfac_surface_dirty = (int (*)(uint32_t, uint32_t, uint32_t, uint32_t *))dlsym(g_lib, "nvg_surface_dirty_v1");
+        pfac_errno = (int (*)(void))dlsym(g_lib, "nvg_backend_errno_v1");
+        if (!pfac_surface_fd || !pfac_surface_close || !pfac_surface_dirty) pfac_surface_fd = NULL, pfac_surface_close = NULL, pfac_surface_dirty = NULL;
         char vid[1200];
         nvlog("vk: backend nvidia-proprietary: %s (image %s), ICD interface %u - NVK, NAK, the loader and AIR-to-NIR are not opened",
               lib, nvmtl_image_ident((const void *)gipa, vid, sizeof vid), iv);
@@ -3306,10 +3327,11 @@ int nvmtl_vk_surface_share_on(void)
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("NVMTL_NO_SURFACE_SHARE");
-        on = pnvk_stage_import && g_extfd && g_linmod && !(e && e[0] == '1') && !nvmtl_gpu_headless();
-        nvlog("item 7: IOSurface textures %s (NVK import %s, VK_KHR_external_memory_fd %s, DRM linear %s, NVMTL_NO_SURFACE_SHARE=%s)",
+        on = nvmtl_surface_import_on() && g_extfd && g_linmod && !(e && e[0] == '1') && !nvmtl_gpu_headless();
+        nvlog("item 7: IOSurface textures %s (%s import %s, VK_KHR_external_memory_fd %s, DRM linear %s, NVMTL_NO_SURFACE_SHARE=%s)",
               on ? "live in the surface's family VRAM (one per surface, every process)" : "private per process (copies)",
-              pnvk_stage_import ? "present" : "ABSENT", g_extfd ? "present" : "ABSENT", g_linmod ? "present" : "ABSENT", e ?: "unset");
+              pfac_surface_fd ? "proprietary facade" : "NVK", nvmtl_surface_import_on() ? "present" : "ABSENT",
+              g_extfd ? "present" : "ABSENT", g_linmod ? "present" : "ABSENT", e ?: "unset");
     }
     return on;
 }
@@ -3318,13 +3340,13 @@ static int nvmtl_vk_surface_mark_newest(uint32_t surfaceID, uint32_t plane, uint
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("NVMTL_NO_SURFACE_PAGEOFF");
-        on = pnvk_surface_dirty && !(e && e[0] == '1') && !nvmtl_gpu_headless();
-        nvlog("after a GPU write, IOSurface VRAM is %s (NVK dirty export %s, NVMTL_NO_SURFACE_PAGEOFF=%s)",
+        on = (pnvk_surface_dirty || pfac_surface_dirty) && !(e && e[0] == '1') && !nvmtl_gpu_headless();
+        nvlog("after a GPU write, IOSurface VRAM is %s (%s dirty export %s, NVMTL_NO_SURFACE_PAGEOFF=%s)",
               on ? "marked newest; a CPU lock / the display pipe pages it off (Apple's page-off)" : "copied out eagerly (old)",
-              pnvk_surface_dirty ? "present" : "ABSENT", e ?: "unset");
+              pfac_surface_dirty ? "proprietary facade" : "NVK", (pnvk_surface_dirty || pfac_surface_dirty) ? "present" : "ABSENT", e ?: "unset");
     }
     if (!on || !g_dev) return -1;
-    uint32_t st = pnvk_surface_dirty(g_dev, surfaceID, plane | flags);
+    uint32_t st = nvmtl_surface_dirty_escape(surfaceID, plane | flags);
     if (st == 0x80000007u) return 1;    /* NVRM_SS_BUSY: a try that found the accelerator lock taken */
     if (st) { static unsigned n; if (n++ < 8 || n % 2000 == 0) nvlog("surface %u dirty refused (%#x) - copy-out (%u so far)", surfaceID, st, n); }
     return st ? -1 : 0;
@@ -3552,11 +3574,15 @@ static int nvmtl_vk_surface_vram_words(uint32_t surfaceID, uint32_t planeWord, u
        of an empty pipe. With a plain open() the import failed there without a word and every such surface went through
        a private image and its copies (from pull request 487 of the original project). NVMTL_SURFACE_VRAM_PIPE=0 goes
        back to the plain open(). */
+    /* The proprietary backend: the descriptor is the facade's surface token (a Linux descriptor of the ICD's process
+       table, not a host one), and the import itself is the grant. */
+    const int fac = pfac_surface_fd != NULL;
     VkImportMemoryFdInfoKHR imp = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-                                    nvmtl_vk_surface_vram_pipe_on() ? nvmtl_icd_open("/dev/null", O_RDONLY | O_CLOEXEC)
-                                                                    : open("/dev/null", O_RDONLY | O_CLOEXEC) };
+                                    fac ? pfac_surface_fd(surfaceID, planeWord, sizeWord)
+                                    : nvmtl_vk_surface_vram_pipe_on() ? nvmtl_icd_open("/dev/null", O_RDONLY | O_CLOEXEC)
+                                                                      : open("/dev/null", O_RDONLY | O_CLOEXEC) };
     if (imp.fd < 0) {
-        const int e = errno;
+        const int e = fac ? (pfac_errno ? pfac_errno() : 0) : errno;
         t_sv_why = 1;
         static unsigned nfd; if (nfd++ < 8 || nfd % 1000 == 0)
             nvlog("item 7: surface %u plane %u%s: no descriptor for the family VRAM import (errno %d) - private image + copies (%u so far)",
@@ -3565,11 +3591,11 @@ static int nvmtl_vk_surface_vram_words(uint32_t surfaceID, uint32_t planeWord, u
     }
     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, need, (uint32_t)mt };
     VkDeviceMemory m = VK_NULL_HANDLE;
-    pnvk_stage_import(&r);
+    if (!fac) pnvk_stage_import(&r);
     VkResult vr = pvkAllocateMemory(g_dev, &mai, NULL, &m);
-    pnvk_stage_import(NULL);
+    if (!fac) pnvk_stage_import(NULL);
     if (vr != VK_SUCCESS) {
-        close(imp.fd);
+        if (fac) pfac_surface_close(imp.fd); else close(imp.fd);
         t_sv_why = 2;
         static unsigned n; if (n++ < 8 || n % 1000 == 0)
             nvlog("item 7: surface %u plane %u%s: family VRAM import refused (%d) - private image + copies (%u so far)", surfaceID, plane,

@@ -1803,6 +1803,17 @@ static int nvmtl_managed_surface_tiled_on(void)
     if (on < 0) { const char *e = getenv("NVMTL_MANAGED_SURFACE_TILED"); on = !(e && e[0] == '0'); nvlog("shader-writable Managed surfaces: %s (NVMTL_MANAGED_SURFACE_TILED=%s)", on ? "a tiled image of their own, published through the VRAM import" : "drawn straight into the VRAM import", e ?: "unset"); }
     return on;
 }
+// NVMTL_SURFACE_TILED_RT (on by default, =0 off): a surface whose linear import of the family's VRAM lost the colour
+// attachment or storage view the wrapper needs is drawn through a tiled image of its own and published through the
+// import on the GPU, as a shader-writable Managed wrapper is; =0 gives it a private image and CPU copies.
+static int nvmtl_surface_tiled_rt_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_SURFACE_TILED_RT"); on = !(e && e[0] == '0');
+                  nvlog("surfaces whose linear import is not renderable: %s (NVMTL_SURFACE_TILED_RT=%s)",
+                        on ? "a tiled image of their own, published through the VRAM import" : "a private image and copies", e ?: "unset"); }
+    return on;
+}
 #include "nvmtl_surf_private.h"
 // WindowServer keeps its log as it was: the private-surface note and the binds that pass a copy-out are for applications.
 static int nvmtl_spv_window_server(void)
@@ -1843,7 +1854,24 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                     // is and always renderable, so that its usage never claims ShaderWrite over a view that cannot be
                     // written (Core Image would get a nil render destination, and Photo Booth's preview would stay
                     // black) and a pass never draws into an image that is not a colour attachment.
-                    if ((stex && !t->_i.storage) || (rt && !(t->_i.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))) {
+                    // NVIDIA's proprietary driver lists DRM modifier LINEAR for B8G8R8A8 without COLOR_ATTACHMENT (features
+                    // 0x1dd03): the same tiled image of its own as a shader-writable Managed wrapper (below), published
+                    // through the linear import on the GPU, keeps such a surface in its VRAM. NVMTL_SURFACE_TILED_RT=0: the
+                    // private image and its copies, as before.
+                    const int lost = (stex && !t->_i.storage) || (rt && !(t->_i.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+                    if (lost && nvmtl_surface_tiled_rt_on() && (t->_i.usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) ==
+                                                              (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+                        nvk_image tiled; memset(&tiled, 0, sizeof tiled);
+                        if (nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, stex, 2u, 1u, &tiled)) {
+                            vwhy = "no tiled image for a surface whose linear import is not a colour attachment";
+                            vstage = NVMTL_SPV_STAGE_NO_TILED;
+                            nvmtl_vk_image_destroy(&t->_i);
+                            if (!nvmtl_ic_put(&vb)) nvmtl_vk_buffer_destroy(&vb);
+                            goto private_image;
+                        }
+                        t->_surfaceLinear = t->_i; t->_i = tiled;
+                    }
+                    else if (lost) {
                         vwhy = stex && !t->_i.storage ? "the linear import has no storage view" : "the linear import is not a colour attachment";
                         vstage = stex && !t->_i.storage ? NVMTL_SPV_STAGE_NO_STORAGE : NVMTL_SPV_STAGE_NOT_RT;
                         nvmtl_vk_image_destroy(&t->_i);
@@ -1851,7 +1879,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                         goto private_image;
                     }
                     // a shader-writable Managed wrapper: a tiled image of its own, the import kept to publish through
-                    if (stex && ((t->_ropt >> MTLResourceStorageModeShift) & 0xF) == MTLStorageModeManaged && nvmtl_managed_surface_tiled_on()) {
+                    if (!t->_surfaceLinear.img && stex && ((t->_ropt >> MTLResourceStorageModeShift) & 0xF) == MTLStorageModeManaged && nvmtl_managed_surface_tiled_on()) {
                         nvk_image tiled; memset(&tiled, 0, sizeof tiled);
                         if (nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, stex, 2u, 1u, &tiled)) {
                             vwhy = "no tiled image for a shader-writable Managed wrapper";
