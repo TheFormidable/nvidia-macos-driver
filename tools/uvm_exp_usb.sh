@@ -68,6 +68,18 @@ before=$(cd "$mnt_src" && find EFI -type f -print0 | sort -z | xargs -0 shasum -
 echo "The USB disk $USB ($(field 'Device / Media Name'), $(field 'Disk Size' | cut -d'(' -f1)) will be ERASED."
 printf 'Type %s to continue: ' "$USB"; read -r answer
 [ "$answer" = "$USB" ] || die "not confirmed; nothing changed"
+# Whatever the stick holds (an older OpenCore stick, for example) is copied out first, every partition that mounts,
+# to <kexts dir>/../stick-backup-<date>/<partition>: put it back with ditto after the test.
+BK=$(cd "$K/.." && pwd)/stick-backup-$(date +%Y%m%d-%H%M%S)
+for part in $(diskutil list "$USB" | awk '/^ +[0-9]+:/{print $NF}' | grep "^${USB}s"); do
+  m=$(mktemp -d /tmp/uvmexp-old.XXXX)
+  if mount -t msdos -o rdonly "/dev/$part" "$m" 2>/dev/null; then
+    mkdir -p "$BK/$part" && ditto "$m" "$BK/$part" || { umount "$m"; die "could not back up $part; nothing erased"; }
+    umount "$m"; echo "backed up $part to $BK/$part"
+  fi
+  rmdir "$m" 2>/dev/null
+done
+diskutil unmountDisk "$USB" >/dev/null 2>&1
 diskutil eraseDisk FAT32 NVUVMEXP MBRFormat "$USB" || die "erase failed"
 DST=/Volumes/NVUVMEXP
 [ -d "$DST" ] || die "the stick did not mount at $DST"
