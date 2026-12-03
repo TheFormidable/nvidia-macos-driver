@@ -47,6 +47,7 @@ static const struct nvrm_switch_name nvrm_switch_names[] = {
     { "nvaccel_pageoff_locked", NVRM_SW_ESCAPE },
     { "nvaccel_surf_planes", NVRM_SW_ESCAPE },
     { "nvagdcheads", NVRM_SW_HARDWARE },
+    { "nvairnir", NVRM_SW_ESCAPE },
     { "nvcursor", NVRM_SW_RECOVERY },
     { "nvfb", NVRM_SW_INSTALL },
     { "nvfb10bit", NVRM_SW_SETTING },
@@ -107,5 +108,5 @@ static const struct nvrm_switch_name nvrm_switch_names[] = {
     { "nvselector", NVRM_SW_HARDWARE },
     { "nvzink", NVRM_SW_ESCAPE },
 };
-#define NVRM_SWITCH_COUNT 101u
+#define NVRM_SWITCH_COUNT 102u
 #endif

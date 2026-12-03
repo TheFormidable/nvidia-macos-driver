@@ -72,6 +72,12 @@ pub(in crate::passes) fn lower_write(
     };
 
     let coord32 = build_fetch_coord(ctx, dim, arrayed, coord, layer, &mut out)?;
+    // the level, before the access operand (a texture buffer and a multisampled texture have one level)
+    if !ms_write && dim != Dim::DimBuffer && args.len() >= 5 {
+        if let Some(level_img) = storage_level_image(ctx, img, args[args.len() - 2], &mut out)? {
+            img = level_img;
+        }
+    }
 
     let texel32 = match comp {
         crate::passes::ImageComp::Float => match vector_shape(ctx, texel) {
@@ -343,6 +349,7 @@ pub(in crate::passes) fn lower_read(
             img,
             coord,
             face,
+            lod,
             fetch_v4,
             color,
             sampler_arg,
@@ -635,4 +642,149 @@ pub(in crate::passes) fn lower_read_depth(
         ));
     }
     Ok(out)
+}
+
+/// Whether a write's level operand is 0: the constant 0, or undefined (Metal's default level is the constant 0).
+fn level_operand_is_zero(ctx: &Ctx, lod: Word) -> bool {
+    ctx.module
+        .types_global_values
+        .iter()
+        .chain(ctx.new_globals.iter())
+        .find(|inst| inst.result_id == Some(lod))
+        .is_some_and(|inst| match (inst.class.opcode, inst.operands.first()) {
+            (Op::Constant, Some(Operand::LiteralBit32(v))) => *v == 0,
+            (Op::Constant, Some(Operand::LiteralBit64(v))) => *v == 0,
+            (Op::ConstantNull | Op::Undef, _) => true,
+            _ => false,
+        })
+}
+
+/// A write at a level other than 0 to a storage texture argument [[texture(n)]] (n < 128), with the plugin's level
+/// views (TransformOptions::storage_level_views): the image written is the storage heap's element (set 2, binding 2,
+/// of the argument's image type) at the slot the per-draw table's entry 64 + n gives for that level, lo being its low
+/// 32 bits and hi its high 32 bits: level 0 at lo & 0x1ffff (whose storage descriptor is the bound storage view, as a
+/// written texture array's element reads it), level L >= 1 at (hi & 0x1ffff) + L - 1 while L - 1 < hi >> 24 (the
+/// levels after the first the plugin made views of), any other at 0 (the typed dummy: the write is dropped). The level
+/// is zero-extended to 32 bits. None (the bound view is written, as before) without the level views, for a level that
+/// is the constant 0, or for an image that is not such an argument (an array element, an argument buffer's).
+pub(in crate::passes) fn storage_level_image(
+    ctx: &mut Ctx,
+    img: Word,
+    lod: Word,
+    out: &mut Vec<Instruction>,
+) -> Result<Option<Word>, String> {
+    if !ctx.storage_level_views || level_operand_is_zero(ctx, lod) {
+        return Ok(None);
+    }
+    let Some(&(index, image_ty)) = ctx.storage_image_index.get(&img) else {
+        return Ok(None);
+    };
+    if index >= 128
+        || !crate::passes::resources::bindless_all_on()
+        || !crate::passes::resources::address_table_usable(ctx)
+    {
+        return Ok(None);
+    }
+    let dims = ctx.image_dims.get(&img).copied().unwrap_or((Dim::Dim2D, false));
+    let comp = ctx.image_comp.get(&img).copied().unwrap_or(crate::passes::ImageComp::Float);
+    let level = coerce_image_coord32(ctx, lod, out, "air.write_texture level")?;
+    let uint_ty = ctx.ty_uint();
+    let level = match value_result_type(ctx, level)
+        .or_else(|| out.iter().rev().find(|i| i.result_id == Some(level)).and_then(|i| i.result_type))
+    {
+        Some(ty) if ty == uint_ty => level,
+        _ => {
+            let cast = ctx.module.fresh_id();
+            out.push(Instruction::new(Op::Bitcast, Some(uint_ty), Some(cast), vec![Operand::IdRef(level)]));
+            cast
+        }
+    };
+    let (table, word_ptr_ty, wide) = crate::passes::resources::ensure_address_table(ctx)?;
+    let c0 = ctx.const_uint(0);
+    let c1 = ctx.const_uint(1);
+    let entry = ctx.const_uint(crate::passes::resources::TEXTURE_INDEX_BASE + index);
+    let (lo, hi) = if let Some(u64_ty) = wide {
+        let wptr = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::AccessChain,
+            Some(word_ptr_ty),
+            Some(wptr),
+            vec![Operand::IdRef(table), Operand::IdRef(c0), Operand::IdRef(entry)],
+        ));
+        let word = ctx.module.fresh_id();
+        out.push(Instruction::new(Op::Load, Some(u64_ty), Some(word), vec![Operand::IdRef(wptr)]));
+        let lo = ctx.module.fresh_id();
+        out.push(Instruction::new(Op::UConvert, Some(uint_ty), Some(lo), vec![Operand::IdRef(word)]));
+        let c32 = ctx.const_uint(32);
+        let shifted = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::ShiftRightLogical,
+            Some(u64_ty),
+            Some(shifted),
+            vec![Operand::IdRef(word), Operand::IdRef(c32)],
+        ));
+        let hi = ctx.module.fresh_id();
+        out.push(Instruction::new(Op::UConvert, Some(uint_ty), Some(hi), vec![Operand::IdRef(shifted)]));
+        (lo, hi)
+    } else {
+        let half = |ctx: &mut Ctx, out: &mut Vec<Instruction>, which: Word| {
+            let wptr = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::AccessChain,
+                Some(word_ptr_ty),
+                Some(wptr),
+                vec![Operand::IdRef(table), Operand::IdRef(c0), Operand::IdRef(entry), Operand::IdRef(which)],
+            ));
+            let word = ctx.module.fresh_id();
+            out.push(Instruction::new(Op::Load, Some(uint_ty), Some(word), vec![Operand::IdRef(wptr)]));
+            word
+        };
+        let lo = half(ctx, out, c0);
+        let hi = half(ctx, out, c1);
+        (lo, hi)
+    };
+    let mask = ctx.const_uint(crate::reflect::BINDLESS_HEAP_SLOTS - 1);
+    let bool_ty = ctx.ty_bool();
+    let op2 = |ctx: &mut Ctx, out: &mut Vec<Instruction>, op: Op, ty: Word, a: Word, b: Word| {
+        let r = ctx.module.fresh_id();
+        out.push(Instruction::new(op, Some(ty), Some(r), vec![Operand::IdRef(a), Operand::IdRef(b)]));
+        r
+    };
+    let first_slot = op2(ctx, out, Op::BitwiseAnd, uint_ty, lo, mask);
+    let after = op2(ctx, out, Op::BitwiseAnd, uint_ty, hi, mask);
+    let c24 = ctx.const_uint(24);
+    let count = op2(ctx, out, Op::ShiftRightLogical, uint_ty, hi, c24);
+    let above = op2(ctx, out, Op::ISub, uint_ty, level, c1);
+    let held = op2(ctx, out, Op::ULessThan, bool_ty, above, count);
+    let later = op2(ctx, out, Op::IAdd, uint_ty, after, above);
+    let is_first = op2(ctx, out, Op::IEqual, bool_ty, level, c0);
+    let later_or_none = ctx.module.fresh_id();
+    out.push(Instruction::new(
+        Op::Select,
+        Some(uint_ty),
+        Some(later_or_none),
+        vec![Operand::IdRef(held), Operand::IdRef(later), Operand::IdRef(c0)],
+    ));
+    let slot = ctx.module.fresh_id();
+    out.push(Instruction::new(
+        Op::Select,
+        Some(uint_ty),
+        Some(slot),
+        vec![Operand::IdRef(is_first), Operand::IdRef(first_slot), Operand::IdRef(later_or_none)],
+    ));
+    let heap = crate::passes::stage_input::bindless_storage_heap_var(ctx, image_ty, dims, comp);
+    let ptr_ty = ctx.ty_ptr(StorageClass::UniformConstant, image_ty);
+    let ptr = ctx.module.fresh_id();
+    out.push(Instruction::new(
+        Op::AccessChain,
+        Some(ptr_ty),
+        Some(ptr),
+        vec![Operand::IdRef(heap), Operand::IdRef(slot)],
+    ));
+    let image = ctx.module.fresh_id();
+    out.push(Instruction::new(Op::Load, Some(image_ty), Some(image), vec![Operand::IdRef(ptr)]));
+    ctx.image_dims.insert(image, dims);
+    ctx.image_comp.insert(image, comp);
+    ctx.image_storage.insert(image);
+    Ok(Some(image))
 }

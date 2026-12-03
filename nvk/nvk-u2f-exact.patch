@@ -1,0 +1,23 @@
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -186,6 +186,12 @@
+    if (bs != 8 && bs != 16)
+       return false;
+    b->cursor = nir_before_instr(instr);
++   /* NVMTL r21: the subtraction is exact only as written, so it is built exact (no reassociation, contraction or
++    * transform): under fast math nir_opt_algebraic folded fadd(fadd(bits, -2^23), 0.125) into fadd(bits, -2^23 + 0.125),
++    * whose constant rounds back to -2^23 and loses the fraction (a ushort's float plus a constant, such as Metal's
++    * [[amplification_id]] in a fragment) */
++   const uint32_t fpc = b->fp_math_ctrl;
++   b->fp_math_ctrl |= nir_fp_exact;
+    nir_instr *upi = nir_def_instr(alu->src[0].src.ssa);
+    nir_alu_instr *up = upi->type == nir_instr_type_alu ? nir_instr_as_alu(upi) : NULL;
+    nir_def *f;
+@@ -203,6 +209,7 @@
+       nir_def *x = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 0));
+       f = nir_fadd_imm(b, nir_ior_imm(b, x, 0x4B000000), -8388608.0);
+    }
++   b->fp_math_ctrl = fpc;
+    nir_def_replace(&alu->def, f);
+    return true;
+ }

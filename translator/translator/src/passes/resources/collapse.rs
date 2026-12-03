@@ -812,6 +812,7 @@ pub(in crate::passes) fn apply_bindings(
                 dim,
                 comp,
                 runtime_specialization,
+                metal_index,
             } => {
                 let lid = ctx.module.fresh_id();
                 loads.push(Instruction::new(
@@ -823,6 +824,7 @@ pub(in crate::passes) fn apply_bindings(
                 ctx.image_dims.insert(lid, dim);
                 ctx.image_comp.insert(lid, comp);
                 ctx.image_storage.insert(lid);
+                ctx.storage_image_index.insert(lid, (metal_index, image_ty));
                 if let Some((metal_index, state)) = runtime_specialization {
                     ctx.register_runtime_storage_image_value(var, metal_index, Some(state));
                     ctx.register_runtime_storage_image_value(lid, metal_index, Some(state));

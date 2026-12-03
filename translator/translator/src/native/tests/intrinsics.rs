@@ -420,6 +420,64 @@ declare i16 @air.pack.unorm.rgb565.v3f16(<3 x half>)
 }
 
 #[test]
+fn native_air_unpack_unorm_rgb565_divides_the_low_to_high_fields() {
+    // x in bits 0..4, y in 5..10, z in 11..15 (as lower_pack_rgb565 packs them), each over 31, 63, 31; the half form
+    // narrowed after
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @main(ptr addrspace(1) %out, ptr addrspace(1) %in) {
+entry:
+  %w = load i16, ptr addrspace(1) %in, align 2
+  %f = call <3 x float> @air.unpack.unorm.rgb565.v3f32(i16 %w)
+  %h = call <3 x half> @air.unpack.unorm.rgb565.v3f16(i16 %w)
+  %hf = fpext <3 x half> %h to <3 x float>
+  %s = fadd <3 x float> %f, %hf
+  store <3 x float> %s, ptr addrspace(1) %out, align 16
+  ret void
+}
+
+declare <3 x float> @air.unpack.unorm.rgb565.v3f32(i16)
+declare <3 x half> @air.unpack.unorm.rgb565.v3f16(i16)
+
+!air.kernel = !{!0}
+!0 = !{ptr @main, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float3*", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"ushort*", !"air.arg_name", !"in"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_native_unpack_unorm_rgb565_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert_eq!(asm.matches("OpShiftRightLogical").count(), 4, "{asm}");
+    assert_eq!(asm.matches("OpBitwiseAnd").count(), 6, "{asm}");
+    assert_eq!(asm.matches("OpConvertUToF").count(), 6, "{asm}");
+    assert_eq!(asm.matches("OpFDiv").count(), 6, "{asm}");
+    assert_eq!(asm.matches("OpUConvert").count(), 2, "{asm}");
+    assert!(asm.contains("OpFConvert"), "{asm}");
+    for literal in [5, 11, 31, 63] {
+        let suffix = format!("  {literal}");
+        assert!(
+            asm.lines()
+                .any(|line| line.contains("OpConstant") && line.ends_with(&suffix)),
+            "{literal}: {asm}"
+        );
+    }
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
 fn native_air_pack_unorm_rgb10a2_rounds_the_exact_product() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"

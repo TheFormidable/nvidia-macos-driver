@@ -292,9 +292,24 @@ static void nvaccelReadZink(void)
          given && v == 0 ? "nvzink=0" : os_ok ? "default" : "before macOS 15.5", version_major, version_minor);
 }
 static bool nvaccelZink(void) { return gNvZink == 1; }
+// The AIR-to-NIR road's safe start (round 13): boot argument nvairnir=0 makes every Metal pipeline in every process the
+// translator's SPIR-V, as NVMTL_AIR_NIR=0 in the settings file does, for a start where the desktop does not come up on
+// the road. Read once, at the first start, and published on the accelerator (NVAccelAirNir, false with nvairnir=0),
+// which the Metal plugin reads from the accelerator it opens in every process, a sandboxed one included.
+static int gNvAirNir = -1;
+static void nvaccelReadAirNir(void)
+{
+    if (gNvAirNir >= 0) return;
+    uint32_t v = 1;
+    const bool given = PE_parse_boot_argn("nvairnir", &v, sizeof v);
+    gNvAirNir = given && v == 0 ? 0 : 1;
+    if (!gNvAirNir) ALOG("Metal: the AIR-to-NIR road is off in every process (nvairnir=0): every pipeline is made from SPIR-V");
+}
 #else
 static void nvaccelReadZink(void) {}
 static bool nvaccelZink(void) { return false; }
+static int gNvAirNir = 1;
+static void nvaccelReadAirNir(void) {}
 #endif
 class NVAccel;
 struct NVAccelStartScope {   // releases the start gate on every way out of start()
@@ -908,6 +923,8 @@ public:
         // marked one, so cards never run overlapping start-ups (the four-card report).
         NVAccelStartScope scope = { nvaccelMultiGpu(), false };
         nvaccelReadZink();
+        nvaccelReadAirNir();
+        setProperty("NVAccelAirNir", gNvAirNir ? kOSBooleanTrue : kOSBooleanFalse);
         {
             uint32_t selector = 0; PE_parse_boot_argn("nvselector", &selector, sizeof selector);
             const bool marked = provider && provider->getProperty("nullmoth-auto-primary") == kOSBooleanTrue;

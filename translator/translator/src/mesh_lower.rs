@@ -342,6 +342,25 @@ pub fn lower_mesh_linked(
     rs: u32,
     cap: u32,
 ) -> Result<LoweredMesh, String> {
+    lower_mesh_linked_fc(ll, entry, link, rs, cap, &[])
+}
+
+/// Round 21: an output of the mesh's vertex or primitive type gated by a function constant
+/// (`[[function_constant(c)]]` on a member) is decided by the pipeline's constants `fc` (index and payload bytes, as
+/// nvmtl_translate_fc takes them), the way the translator's own specialization decides any gate
+/// (fc_air_specialize.rs specialize_air_function_constants_unfolded: specialize_function_constant_metadata rewrites a
+/// gate whose global static_init_int_global_values works out). A disabled output is left out of the layout and the
+/// generated vertex function, and its writes (air.set_vertex_data_mesh or air.set_primitive_data_mesh of its slot, or
+/// air.set_<role>_mesh of a built-in role) are dropped: Metal has no such member, so nothing reads what they wrote.
+/// An enabled one is lowered as its role says; a gate the constants do not decide stays refused, as before.
+pub fn lower_mesh_linked_fc(
+    ll: &str,
+    entry: &str,
+    link: Link,
+    rs: u32,
+    cap: u32,
+    fc: &[(u32, Vec<u8>)],
+) -> Result<LoweredMesh, String> {
     let linked = link != Link::Direct;
     if linked && (rs < 16 || !rs.is_multiple_of(16) || cap == 0) {
         return Err(format!(
@@ -467,10 +486,54 @@ pub fn lower_mesh_linked(
     } else {
         return Err(format!("mesh lowering: unknown topology in {tbody}"));
     };
+    let is_gated = |b: &str| b.starts_with("!{!\"air.function_constant\"");
+    let spec_nodes = if refs(&nodes[&vlist])
+        .iter()
+        .chain(refs(&nodes[&plist]).iter())
+        .any(|r| nodes.get(r).is_some_and(|b| is_gated(b)))
+    {
+        let spec = crate::fc_air_specialize::specialize_air_function_constants_unfolded(ll, fc)
+            .map_err(|e| format!("mesh lowering: the pipeline's function constants: {e}"))?;
+        node_lines(&spec)
+    } else {
+        BTreeMap::new()
+    };
+    // the body an output is lowered from: the specialized node of an enabled gate, None for a disabled one (its role
+    // and slot recorded), the node itself otherwise (a gate without a value reaches the refusal below)
+    let mut drop_v: Vec<u32> = Vec::new();
+    let mut drop_p: Vec<u32> = Vec::new();
+    let mut drop_roles: Vec<String> = Vec::new();
+    let gated_body = |r: u32, data_role: &str, drop: &mut Vec<u32>, drop_roles: &mut Vec<String>| -> Result<Option<String>, String> {
+        let orig = &nodes[&r];
+        if !is_gated(orig) {
+            return Ok(Some(orig.clone()));
+        }
+        let Some(s) = spec_nodes.get(&r) else {
+            return Ok(Some(orig.clone()));
+        };
+        let disabled = "!{!\"air.function_constant_disabled\"";
+        if let Some(rest) = s.strip_prefix(disabled) {
+            let role = rest
+                .find("!\"air.")
+                .map(|p| &rest[p + 6..])
+                .and_then(|r| r.find('"').map(|e| &r[..e]))
+                .ok_or_else(|| format!("mesh lowering: the gated output {orig} has no role"))?;
+            if role == data_role {
+                drop.push(first_int(s).ok_or_else(|| format!("mesh lowering: the gated output {orig} has no slot"))?);
+            } else {
+                drop_roles.push(role.to_string());
+            }
+            return Ok(None);
+        }
+        Ok(Some(if is_gated(s) { orig.clone() } else { s.clone() }))
+    };
     let mut vattrs = Vec::new();
     let mut have_pos = false;
     for r in refs(&nodes[&vlist]) {
-        let b = &nodes[&r];
+        let Some(b) = gated_body(r, "mesh_vertex_data", &mut drop_v, &mut drop_roles)? else {
+            continue;
+        };
+        let b = &b;
         if b.starts_with("!{!\"air.position\"") {
             have_pos = true;
         } else if b.starts_with("!{!\"air.mesh_vertex_data\"") {
@@ -497,7 +560,10 @@ pub fn lower_mesh_linked(
     }
     let mut pattrs = Vec::new();
     for r in refs(&nodes[&plist]) {
-        let b = &nodes[&r];
+        let Some(b) = gated_body(r, "mesh_primitive_data", &mut drop_p, &mut drop_roles)? else {
+            continue;
+        };
+        let b = &b;
         if b.starts_with("!{!\"air.mesh_primitive_data\"") {
             pattrs.push(Attr {
                 slot: first_int(b).ok_or("mesh lowering: primitive attribute without slot")?,
@@ -721,9 +787,13 @@ pub fn lower_mesh_linked(
             if t == "}" {
                 in_entry = false;
             } else {
+                // round 21: LLVM's text spells a non-capturing parameter "nocapture" (typed pointers) or
+                // "captures(none)" (opaque, as the driver hands AIR over): a write through a handle left unreplaced
+                // went to the out buffer's base, every threadgroup into block 0 (and over an indirect draw's header)
                 for form in [
                     format!("{out_ty} {mesh_value}"),
                     format!("{out_ty} nocapture {mesh_value}"),
+                    format!("{out_ty} captures(none) {mesh_value}"),
                 ] {
                     for end in [",", ")"] {
                         l = l.replace(&format!("{form}{end}"), &format!("{out_ty} %m2v.mesh{end}"));
@@ -748,6 +818,25 @@ pub fn lower_mesh_linked(
                 .iter()
                 .map(|s| ty_val(s))
                 .collect();
+            // round 21: the write of an output the pipeline's constants disabled
+            let slot_in = |list: &[u32]| {
+                a.get(1)
+                    .and_then(|(_, v)| v.parse::<u32>().ok())
+                    .is_some_and(|s| list.contains(&s))
+            };
+            let dropped = if name.starts_with("air.set_vertex_data_mesh") {
+                slot_in(&drop_v)
+            } else if name.starts_with("air.set_primitive_data_mesh") {
+                slot_in(&drop_p)
+            } else {
+                drop_roles.iter().any(|r| {
+                    let n = format!("air.set_{r}_mesh");
+                    name == n || name.starts_with(&format!("{n}."))
+                })
+            };
+            if dropped {
+                continue;
+            }
             let h = a[0].1.clone();
             let lit = |v: &str| {
                 v.parse::<u32>()
@@ -1075,7 +1164,7 @@ pub fn lower_mesh_linked(
         v.push('\n');
     }
     Ok(LoweredMesh {
-        kernel_ll: kernel,
+        kernel_ll: name_numbered_values(&kernel, entry),
         vertex_ll: v,
         layout,
         tr,
@@ -1448,7 +1537,69 @@ pub fn lower_object(
         let at = kernel.find("\n!").map(|i| i + 1).unwrap_or(kernel.len());
         kernel.insert_str(at, atomic_max_decl(opaque));
     }
-    Ok(kernel)
+    Ok(name_numbered_values(&kernel, entry))
+}
+
+/// Round 20: LLVM numbers a function's unnamed values in order, and the lowering defines some of the entry's numbered
+/// values anew after higher ones (a grid builtin narrowed from the <3 x i32> that replaced it, the payload's pointer):
+/// LLVM refuses such text ("instruction expected to be numbered"), and the AIR-to-NIR frontend parses the lowered
+/// kernel with LLVM. Every numbered value and block of the entry becomes a named one: %N is %m2v.vN, the label N: is
+/// m2v.vN:. A numbered value is a '%' and digits, outside a quoted string, not after a name byte.
+fn name_numbered_values(text: &str, entry: &str) -> String {
+    let head = format!("@{entry}(");
+    let mut out = String::with_capacity(text.len() + 4096);
+    let mut inside = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if !inside && t.starts_with("define ") && t.contains(&head) {
+            inside = !t.ends_with('}');
+            out.push_str(&rename_numbered(line));
+            out.push('\n');
+            continue;
+        }
+        if inside {
+            out.push_str(&rename_numbered(line));
+            if t == "}" {
+                inside = false;
+            }
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn rename_numbered(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len() + 32);
+    let lead = line.len() - line.trim_start().len();
+    let digits = b[lead..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let mut i = 0;
+    if digits > 0 && b.get(lead + digits) == Some(&b':') {
+        out.push_str(&line[..lead]);
+        out.push_str("m2v.v");
+        i = lead;
+    }
+    let mut quoted = false;
+    let mut from = i;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' {
+            quoted = !quoted;
+        } else if !quoted
+            && c == b'%'
+            && b.get(i + 1).is_some_and(u8::is_ascii_digit)
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'_' | b'.' | b'$' | b'-' | b'%')))
+        {
+            out.push_str(&line[from..i]);
+            out.push_str("%m2v.v");
+            from = i + 1;
+        }
+        i += 1;
+    }
+    out.push_str(&line[from..]);
+    out
 }
 
 #[cfg(test)]
@@ -1456,6 +1607,15 @@ mod mesh_lower_tests {
     use super::*;
     const M42: &str = include_str!("testdata/m42_mesh.ll");
     const OBJ: &str = include_str!("testdata/mesh_object.ll");
+    // round 21: tools/air-nir/metal-render/r_meshfc.metal (Apple's compiler): a vertex colour gated by has_vcolor (0),
+    // a clip distance by use_clip (1), a primitive colour by no_vcolor (= !has_vcolor, worked out in the static
+    // initializer), a render-target layer by layered (2)
+    const MFC: &str = include_str!("testdata/mesh_fc.ll");
+    // the same as the driver's AIR runtime prints it (opaque pointers: the mesh handle "captures(none)")
+    const MFC_OPAQUE: &str = include_str!("testdata/mesh_fc_opaque.ll");
+    fn mfc(has_vcolor: u8, use_clip: u8, layered: u8) -> Result<LoweredMesh, String> {
+        lower_mesh_linked_fc(MFC, "mf_mesh", Link::Direct, 0, 0, &[(0, vec![has_vcolor]), (1, vec![use_clip]), (2, vec![layered])])
+    }
 
     #[test]
     fn a_mesh_entry_becomes_a_kernel_with_every_mesh_intrinsic_a_store() {
@@ -1474,7 +1634,7 @@ mod mesh_lower_tests {
         );
         assert!(m
             .kernel_ll
-            .contains("%m2v.mesh = getelementptr inbounds i8, i8 addrspace(1)* %0, i32 %m2v.boff"));
+            .contains("%m2v.mesh = getelementptr inbounds i8, i8 addrspace(1)* %m2v.v0, i32 %m2v.boff"));
         assert!(
             m.kernel_ll.contains("air.threadgroups_per_grid")
                 && m.kernel_ll.contains("i32 30, i32 1, !\"air.read_write\"")
@@ -1708,11 +1868,11 @@ mod mesh_lower_tests {
             "the entry must no longer list the uint gid node: {node}"
         );
         assert!(
-            k.contains("i32 noundef %3, <3 x i32> noundef %m2v.tgp, <3 x i32> noundef %m2v.ntg)"),
+            k.contains("i32 noundef %m2v.v3, <3 x i32> noundef %m2v.tgp, <3 x i32> noundef %m2v.ntg)"),
             "{}",
             k.lines().find(|l| l.contains("@m_cols(")).unwrap()
         );
-        assert!(k.contains("  %4 = extractelement <3 x i32> %m2v.tgp, i32 0\n"));
+        assert!(k.contains("  %m2v.v4 = extractelement <3 x i32> %m2v.tgp, i32 0\n"));
         assert!(
             k.contains("i32, <3 x i32>, <3 x i32>)* @m_cols,"),
             "function type"
@@ -1728,7 +1888,7 @@ mod mesh_lower_tests {
         let m = lower_mesh(M42, "m_2d").expect("lowers");
         assert!(
             m.kernel_ll.contains(
-                "i32 noundef %2, <3 x i32> noundef %m2v.tgp, <3 x i32> noundef %m2v.ntg)"
+                "i32 noundef %m2v.v2, <3 x i32> noundef %m2v.tgp, <3 x i32> noundef %m2v.ntg)"
             ),
             "{}",
             m.kernel_ll
@@ -1737,7 +1897,7 @@ mod mesh_lower_tests {
                 .unwrap_or("")
         );
         assert!(m.kernel_ll.contains(
-            "  %3 = shufflevector <3 x i32> %m2v.tgp, <3 x i32> undef, <2 x i32> <i32 0, i32 1>\n"
+            "  %m2v.v3 = shufflevector <3 x i32> %m2v.tgp, <3 x i32> undef, <2 x i32> <i32 0, i32 1>\n"
         ));
     }
 
@@ -1826,7 +1986,7 @@ mod mesh_lower_tests {
             "PK = mesh<.., 8, 4, triangle>: 4 primitives x 3 corners"
         );
         assert!(
-            o.contains("%m2v.gn1.a = getelementptr inbounds i8, i8 addrspace(1)* %1, i32 16\n"),
+            o.contains("%m2v.gn1.a = getelementptr inbounds i8, i8 addrspace(1)* %m2v.v1, i32 16\n"),
             "draw.vertexCount lives at 16"
         );
         assert!(o.contains("declare i32 @air.atomic.global.max.u.i32("));
@@ -1836,7 +1996,7 @@ mod mesh_lower_tests {
         );
         assert!(o.contains("%struct.Payload addrspace(1)* nocapture noundef writeonly align 4 dereferenceable(16) %m2v.plraw"), "{}", o.lines().find(|l| l.contains("@o_quads(")).unwrap());
         assert!(o.contains(
-            "  %0 = bitcast i8 addrspace(1)* %m2v.pla to %struct.Payload addrspace(1)*\n"
+            "  %m2v.v0 = bitcast i8 addrspace(1)* %m2v.pla to %struct.Payload addrspace(1)*\n"
         ));
     }
 
@@ -1855,7 +2015,7 @@ mod mesh_lower_tests {
         );
         assert!(
             k.contains(
-                "  %1 = bitcast i8 addrspace(1)* %m2v.pla to %struct.Payload addrspace(1)*\n"
+                "  %m2v.v1 = bitcast i8 addrspace(1)* %m2v.pla to %struct.Payload addrspace(1)*\n"
             ),
             "payload = record + 16: {}",
             k.lines()
@@ -1865,7 +2025,7 @@ mod mesh_lower_tests {
         );
         assert!(k.contains("i32 29, i32 1, !\"air.read\""));
         assert!(
-            k.contains("  %4 = extractelement <3 x i32> %m2v.ltgp, i32 0\n"),
+            k.contains("  %m2v.v4 = extractelement <3 x i32> %m2v.ltgp, i32 0\n"),
             "{}",
             &k[..3000.min(k.len())]
         );
@@ -1890,7 +2050,7 @@ mod mesh_lower_tests {
         let m = lower_mesh_linked(M42, "m_cols", Link::Indirect, 16, 4096).expect("lowers");
         let k = &m.kernel_ll;
         assert!(k.contains(&format!(
-            "%m2v.g.a = getelementptr inbounds i8, i8 addrspace(1)* %0, i32 {}",
+            "%m2v.g.a = getelementptr inbounds i8, i8 addrspace(1)* %m2v.v0, i32 {}",
             m.tr
         )));
         assert!(
@@ -1967,12 +2127,12 @@ mod mesh_lower_tests {
     fn an_unlabelled_entry_keeps_its_implicit_number_so_a_phi_can_still_name_it() {
         let m = lower_mesh(M42, "m_cols").unwrap();
         assert!(
-            m.kernel_ll.contains(" {\n5:\n"),
+            m.kernel_ll.contains(" {\nm2v.v5:\n"),
             "mesh kernel entry label not pinned"
         );
         let (_, o) = obj_pair();
         assert!(
-            o.contains(" {\n4:\n"),
+            o.contains(" {\nm2v.v4:\n"),
             "object kernel entry label not pinned"
         );
         assert_eq!(
@@ -1986,6 +2146,34 @@ mod mesh_lower_tests {
     }
 
     #[test]
+    fn the_lowered_entry_names_its_numbered_values_so_llvm_parses_it() {
+        // round 20: the narrowed grid builtin and the payload pointer were numbered values defined after higher ones
+        // ("instruction expected to be numbered"): the AIR-to-NIR frontend's LLVM refused every lowered kernel
+        for k in [
+            lower_mesh(M42, "m_cols").unwrap().kernel_ll,
+            lower_mesh_linked(M42, "m_cols", Link::Indirect, 16, 4096).unwrap().kernel_ll,
+            obj_pair().1,
+        ] {
+            let mut inside = false;
+            for line in k.lines() {
+                let t = line.trim_start();
+                if t.starts_with("define ") && (t.contains("@m_cols(") || t.contains("@o_quads(")) {
+                    inside = true;
+                }
+                if inside {
+                    let numbered = line
+                        .match_indices('%')
+                        .any(|(i, _)| line.as_bytes().get(i + 1).is_some_and(u8::is_ascii_digit));
+                    assert!(!numbered, "a numbered value is left in the lowered entry: {line}");
+                    if t == "}" {
+                        inside = false;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_prologue_lands_after_a_labelled_entry_block_never_above_it() {
         let def = M42
             .lines()
@@ -1995,7 +2183,7 @@ mod mesh_lower_tests {
         let m = lower_mesh(&labelled, "m_cols").unwrap();
         assert!(
             m.kernel_ll
-                .contains("%m2v.ntg) local_unnamed_addr #0 {\nentry:\n  %4 = extractelement"),
+                .contains("%m2v.ntg) local_unnamed_addr #0 {\nentry:\n  %m2v.v4 = extractelement"),
             "{}",
             &m.kernel_ll[..1200.min(m.kernel_ll.len())]
         );
@@ -2003,7 +2191,7 @@ mod mesh_lower_tests {
         assert!(
             plain
                 .kernel_ll
-                .contains("%m2v.ntg) local_unnamed_addr #0 {\n5:\n  %4 = extractelement"),
+                .contains("%m2v.ntg) local_unnamed_addr #0 {\nm2v.v5:\n  %m2v.v4 = extractelement"),
             "an unlabelled entry keeps the prologue first, under its pinned number"
         );
     }
@@ -2019,5 +2207,64 @@ mod mesh_lower_tests {
             m.kernel_ll
         );
         assert!(!m.kernel_ll.contains("ptr addrspace(7)"));
+    }
+
+    #[test]
+    fn an_output_gated_by_a_function_constant_is_refused_without_the_pipelines_constants() {
+        let e = lower_mesh(MFC, "mf_mesh").expect_err("no constants: the gate has no value");
+        assert!(e.contains("vertex output") && e.contains("air.function_constant"), "{e}");
+        let e = lower_mesh_linked_fc(MFC, "mf_mesh", Link::Direct, 0, 0, &[(7, vec![1])])
+            .expect_err("a constant the module does not declare decides nothing");
+        assert!(e.contains("vertex output"), "{e}");
+    }
+
+    #[test]
+    fn the_pipelines_constants_keep_an_enabled_output_and_drop_a_disabled_one_with_its_writes() {
+        let m = mfc(1, 0, 0).expect("vertex colour on, clip distance, primitive colour and layer off");
+        // vcolor (slot 0) and alpha (slot 1) after the position; no primitive data
+        assert_eq!((m.layout.vs, m.layout.ps), (48, 0), "{:?}", m.layout);
+        assert!(!m.kernel_ll.contains("set_clip_distance_mesh"), "the disabled clip distance's write is dropped");
+        assert!(!m.kernel_ll.contains("set_render_target_array_index_mesh"), "the disabled layer's write is dropped");
+        assert!(!m.kernel_ll.contains("@air.set_primitive_data_mesh"), "the disabled primitive colour's write is dropped");
+        assert!(m.kernel_ll.contains("add i32 %m2v.mo"), "{}", m.kernel_ll);
+        assert!(m.vertex_ll.contains("generated(6vcolorDv4_Dh)") && !m.vertex_ll.contains("generated(6pcolorDv4_Dh)"), "{}", m.vertex_ll);
+        // the gated branches stay in the kernel: its own translation folds them with the same constants
+        assert!(m.kernel_ll.contains("@__metal_implicit_fc_pred_0"), "{}", m.kernel_ll);
+
+        let m = mfc(0, 0, 0).expect("vertex colour off: the primitive colour on");
+        assert_eq!((m.layout.vs, m.layout.ps), (32, 16), "{:?}", m.layout);
+        assert!(m.kernel_ll.contains("@air.set_primitive_data_mesh") || m.kernel_ll.contains("%m2v.mq"), "{}", m.kernel_ll);
+        assert!(!m.kernel_ll.contains("@air.set_vertex_data_mesh.v4f16"), "the disabled vertex colour's write is dropped");
+        assert!(!m.vertex_ll.contains("generated(6vcolorDv4_Dh)") && m.vertex_ll.contains("generated(6pcolorDv4_Dh)"), "{}", m.vertex_ll);
+    }
+
+    #[test]
+    fn an_enabled_output_the_lowering_has_no_rule_for_stays_refused() {
+        let e = mfc(1, 1, 0).expect_err("clip distance on");
+        assert!(e.contains("air.clip_distance") && e.contains("is not lowered"), "{e}");
+        let e = mfc(1, 0, 1).expect_err("layer on");
+        assert!(e.contains("air.render_target_array_index") && e.contains("is not lowered"), "{e}");
+    }
+
+    #[test]
+    fn a_write_through_a_captures_none_handle_lands_in_the_threadgroups_block() {
+        for (fc, slots) in [(1u8, 3usize), (0u8, 3usize)] {
+            let m = lower_mesh_linked_fc(MFC_OPAQUE, "mf_mesh", Link::Direct, 0, 0, &[(0, vec![fc]), (1, vec![0]), (2, vec![0])])
+                .expect("lowers");
+            let entry: Vec<&str> = m
+                .kernel_ll
+                .lines()
+                .skip_while(|l| !l.starts_with("define void @mf_mesh("))
+                .take_while(|l| *l != "}")
+                .collect();
+            let stores = entry.iter().filter(|l| l.contains("getelementptr inbounds i8, ptr addrspace(1) %m2v.mesh, i32 %m2v.mq")).count();
+            assert!(stores >= slots, "every write of a vertex goes through the block's base:\n{}", entry.join("\n"));
+            assert!(
+                !entry.iter().any(|l| l.contains("getelementptr inbounds i8, ptr addrspace(1) %m2v.v0, i32 %m2v.mq")),
+                "no write through the out buffer's own base:\n{}",
+                entry.join("\n")
+            );
+            assert!(!m.kernel_ll.contains("addrspace(7) captures(none)"), "{}", m.kernel_ll);
+        }
     }
 }

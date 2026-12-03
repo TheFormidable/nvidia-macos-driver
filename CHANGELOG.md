@@ -1,5 +1,1378 @@
 # Changelog
 
+## After 3.0.54 (not packaged)
+
+- **MetalAbyss is now MetalTest.** The owner's Metal benchmark, the one the AIR-to-NIR rounds and the card checks
+  measure with, has a new name and its own repository (https://github.com/TheFormidable/metaltest). Its name is changed
+  throughout this repository, in the code comments, the notes and this changelog. The copies and scripts on the owner's
+  Mac that the round notes name (w39/abyss, w40/abyss-run.sh, `METALABYSS_PLUGIN`) keep their names until they are
+  remade from the new repository. No code changes.
+
+## 3.0.54
+
+**AIR to NIR, round 31: the 3.0.53 crash fixed** (packaged in round 31 and signed for the owner's RTX 5050, not
+installed). On top of 3.0.53. NVK's ABI stays 16.
+
+### What changed
+
+- **The crash at 0x0 is fixed.** With 3.0.53, SecurityAgent (at the login window) and a game's XPC service crashed
+  making a RenderBox custom fragment linked with an app's effect: its buffer's reflection was asked of the translator,
+  whose library 3.0.53 opens lazily and had not opened yet. The translator's library is now opened before every call
+  into it, and every call refuses plainly without it (a check in the tree holds that no call bypasses it). A process
+  that crashed this way left its crash marker, so that one pipeline took the SPIR-V road after a restart; with 3.0.54
+  such fragments are made on the road without the translator.
+- **Linked functions without the translator.** The reflection of a buffer handed only to a linked effect that does not
+  read it is the frontend's (equal to the translator's on every linked function measured); a linked text's optimization
+  hints, numbered in each module, are dropped before the frontend reads it (an effect built as Metal builds them took
+  the SPIR-V road); a texture an effect keeps in a local array of layers and reads at a run-time index is read right (it
+  read a wrong texture on the road, with no error). The dynamic-library link no longer refuses in a process that has not
+  opened the translator, and a function without AIR no longer opens it.
+- **Measured on the production path** (no switch; the functions made at a pipeline's link counted): every set, the linked functions included (RenderBox's custom fragments
+  and MPSImage's linked with effects of the measure's own, the AIR cache's functions made at a link): 12,119 of 12,123
+  functions (99.97 %) made with no call into the translator, the 4 shapes both roads refuse by design apart (3.0.53's
+  code: 12,099, 99.80 %, and 8 crashes); the 4 left are RenderBox fragments made without their constant whose effect reads
+  a texture that constant leaves out (Metal binds no such argument); with the constant given, 100 %. The translator's
+  library is opened on the road only by the 4 shapes refused by design. Still the translator's: a table of linked
+  intersection functions and dynamic-library externs. Bugs 0, reflections equal, the debt 33 buffers as in 3.0.53.
+
+## 3.0.53
+
+**AIR to NIR, rounds 28 to 30** (packaged in round 30 and signed for the owner's RTX 5050, not installed: rounds 28 to 30
+change release behaviour and are to be tested installed). On top of 3.0.52. NVK's ABI goes to 16.
+
+**AIR to NIR, round 30.**
+
+### What changed
+
+- **No function on the road asks the translator any more.** Where the frontend's own kept-buffer analysis was in doubt,
+  the plugin asked the translator's module (the descriptor retry); the frontend now decides it from the AIR and Metal's
+  resource contract (a buffer is its address and its length; Metal has no element form): a kept buffer read as 64-bit
+  values or stored to takes the frontend's own element form (each access as itself, bounds-checked whole; a store past
+  4 GiB dropped; a buffer read with 64-bit accesses bound at offsets that are multiples of 8); a pointer into a kept
+  buffer used as a value is an address, and the function is made with every buffer at its address (`textFragment`'s
+  class, which no longer asks the translator first; its reflection is now the frontend's, equal to the translator's); a
+  pointer chosen between two kept buffers keeps both, as the translator does; an array of argument buffers indexed with
+  data is kept (the frontend read it at its address where the translator keeps it). The only difference from the
+  translator is what an access straddling a buffer's end does, where Metal defines nothing.
+- **A process on the road does not open the translator's library.** Its shader-cache entries are named by the road's
+  own build (the plugin's, NVK's, LLVM's, the frontend's ABI), the library index by the plugin's and the AIR decoders',
+  and the address table's form and the GL uniform-buffer promotion no longer ask the translator; pretranslation (a
+  game's default) is off on the road. The translator's library is opened only when the SPIR-V road is really taken (the
+  safe start `nvairnir=0` or `NVMTL_AIR_NIR=0`, a function both roads refuse, the GPU-fault fallback) and the log says
+  what asked. A bundle without it says once, plainly, that the SPIR-V road is unavailable. **The first start after the
+  install is cold**: the new names find no older entry; the older driver's entries are swept (also in a process that
+  never opens the translator).
+- **Measured** (the development switch `NVMTL_AIR_NIR_NO_TRANSLATOR=1`, which now also keeps the library closed): every
+  set (the plugin set, the rt and tg cards, MetalTest, the AIR cache in the plugin's form, WindowServer's,
+  CoreAnimation's and the desktop's functions): 12,061 of 12,061 functions (100 %) made with no call into the translator,
+  the 4 shapes both roads refuse by design apart (round 29: 99.91 %), and the library never opened on the road; the
+  plugin set on the road with a bundle that has no translator library: every test passes and the library is never
+  loaded.
+- **Kept buffers**: the constant `T&` block typing takes packed structures (`debug_color_line_vert` decided as the
+  translator decides it); the planner port follows `normalize_switch_bypass_merges` where it rewrites nothing. The debt:
+  34 -> 33 buffers (phis 22, `constant T&` typing 9, unbound 2). Bugs 0, reflections equal.
+
+**AIR to NIR, round 29** (in 3.0.53).
+
+### What changed
+
+- **The road's independence from the translator, measured.** A development switch, `NVMTL_AIR_NIR_NO_TRANSLATOR=1`
+  (a release plugin compiles it out), blocks every entry into the AIR-to-SPIR-V translator a function causes and logs
+  once per function which entry and why; `tools/air-nir/independence.py` counts the plugin's log and the sweeps
+  (`airsweep`'s `AIRSWEEP_NO_TRANSLATOR=1`). Over every set (the plugin set, the rt and tg cards, MetalTest's suites, the AIR cache
+  in the plugin's form, WindowServer's, CoreAnimation's and the desktop's functions): 12,042 of 12,060 functions (99.85 %)
+  were made with no call into the translator at round 28's end, 12,049 (99.91 %) now; what still needs it is a function
+  without an oracle (asked to find it has none), a kept buffer in doubt read as 64-bit values or stored to, and the
+  shapes both roads refuse. Every process still opens the translator's library (the cache tag and the library index).
+- **A8 targets without the translator**: the plugin made the translator's A8-target variant of a fragment stage before
+  asking the road, which writes A8 targets itself; the variant is now made only for the SPIR-V road.
+- **Intersection query objects on the road** (`intersection_query<...>`: allocate, reset, next, abort, commits and every
+  getter the translator carries), as the translator lowers them; the rt cards' query cases and a new kernel that aborts,
+  reads the world-space ray, both transforms and the object-space ray: the same bytes on both roads.
+- **A fragment's `[[primitive_id]]` on the road** (it took the SPIR-V road).
+- **A pointer into a bounds-checked buffer tested against null on the road** (`if (colors)` of an optional buffer):
+  its address is tested, as any buffer pointer's; with the gate the kept-buffer port now reads made without constants,
+  `custom_mesh_vert` is made by the frontend's own analysis (it asked the translator's module and was refused).
+- **Functions without an oracle in production** (a separate commit; Isaac's choice): where the translator keeps no
+  lowered module of a function, a release plugin now makes it on the road with every buffer at its address by Metal's
+  contract, checked at run time (the access checker, the bindings held to the ABI; a failed check sends it to the SPIR-V
+  road as before). `textFragment` and `textFragment_watchPreview` (SetupAssistantSupportUI) were made by the SPIR-V road
+  from the translator's unlowered module; they now take the road, and the system log names each once.
+- **Kept buffers**: the `constant T&` typing rule reads whole vector and structure loads and judges sized buffers too;
+  three more functions decided exactly as the translator decides them. The debt: 36 -> 34 buffers (phis 22, `constant T&` typing 12 -> 10, unbound 2);
+  `custom_mesh_vert` adds one (it asked before), with its reason in docs/AIR-TO-NIR.md. Bugs 0, reflections equal.
+
+**AIR to NIR, round 28** (in 3.0.53; it was in the tree with no package: Isaac's "only a new version when one has to be
+worked on").
+
+### What changed
+
+- **An intersector's cull parameters without instancing** (what broke: MetalTest's finding of round 27). Both roads
+  read the triangle cull mode, the geometry and opacity cull modes and the forced opacity of an `air.intersect.*` call at
+  single-level instancing's places (`n - 10 .. n - 7`), one argument early for a primitive acceleration structure, so a
+  cull mode or a forced opacity there was not honoured (a back-face cull hit back faces). They are now read from the
+  family's layout, measured from Apple's compiler for every family (`meta/intersections.rs` `cull_mode_argument_index`,
+  `accept_any_argument_index`; the frontend's `air_rt_cull_index`, `air_rt_any_index`). The translator's intersection
+  query (`air.reset_intersection_query.*`) had the same mistake the other way: for a primitive structure it took its
+  mask from the `i32 0` that follows the structure (no hit at all) and the four parameters one argument late; it now
+  reads the mask only with instancing (255 otherwise). The road still refuses query objects (the SPIR-V road makes them).
+- **MPS's Winograd pipelines without threadgroup lengths on the road** (the 16 `cnnConvWinograd_*` made without
+  constants): the frontend now types the `void` threadgroup pointer as the translator does, which its own text decides:
+  without function-constant values the translator types the AIR unfolded (every helper variant: float and half, raw,
+  8192 bytes), and its vector/scalar pointer merge (`native/vec_scalar_merge.rs`) scalarizes a pointer component where a
+  phi merges an element pointer with a vector pointer of the same element (the two `half_intermediate` kernels:
+  `half[512]`, 1024 bytes). 16 of 16 equal to the translator's length. Neither length holds what those kernels access
+  (19,186 and 9,444 bytes and more): their length is the dispatch's, whose variant was already on the road.
+- **MPSPermute3 made without constants on the road**: its static initializer builds a `uchar2` by inserting into a
+  constant vector whose other lane is poison; the frontend's evaluator now knows such a vector.
+- **A SPIR-V road failure fixed in the translator**: its static-initializer evaluation split a `select` at every comma,
+  so a vector literal arm (`<2 x i8> <i8 1, i8 2>`) was read as the integer 1 and the emitter refused the global
+  ("integer literal 1 used as non-int type"): MPSPermute3 with the constant that selects that pair had no pipeline on the
+  SPIR-V road. Operands are now split outside brackets (`split_top_level_operands`; the frontend's copy alike).
+- **VideoToolbox's 14 transfer-session functions made without constants reflected by the frontend**: a gate their
+  static initializer computes (through a `switch`) was read only from a specialized text; without constants the
+  translator's reflection reads the AIR unspecialized, as the frontend now does there too. 14 of 14 equal.
+- **The debt** (buffers the frontend keeps where the translator does not): a phi in an index is data only where one of
+  its values is (the translator's `data_dependent`), in a function whose plan the planner port proves admitted (where the
+  planner rejects a plan, its relooper demotes the phis to variables, which are data). The cache's phi group 42 -> 22; the debt 56 -> 36 buffers (54 -> 34 functions), bugs 0 on every list. The block typing of a
+  `constant T&` is read as a device buffer's (the translator's typing reads no address space).
+- **Tests**: rt cards for every cull mode and forced opacity on a primitive structure and an instanced one, and for
+  intersection queries over both (41 cases, the same bytes on both roads); tg cards `k28-fcsel`, `k28-merge` (and
+  their `-nolen` pipelines, which must take the road); plugin_run `r_k28_pair_a/b/none` (MPSPermute3's shape) and
+  `r_k28_gate_none` (VideoToolbox's); translator unit tests for the families' layouts, the query's reset and the select.
+
+### Left
+- The debt's 22 phis (the planner port at a switch bypass merge, past one ret or the plan budget), the constant `T&`
+  typing's 12 (the pointee walk for vector and structure loads), the 2 unbound buffers.
+- custom_mesh_vert (the translator's rewrite of a pointer used as a value into a kept descriptor); textFragment (no
+  oracle, as decided); intersection queries on the road.
+
+## 3.0.52
+
+**AIR to NIR, round 26** (not released; packaged in round 27 with the MetalTest fixes below and signed for the owner's
+RTX 5050, not installed). On top of 3.0.51. An experimental mode for the functions the translator cannot judge,
+development plugins only, and the validation without an oracle. NVK's ABI goes to 15; a release plugin and NVK behave as
+in 3.0.51.
+
+### What changed
+
+- **The experimental mode** (Isaac: production keeps the translator as its oracle; a development plugin may make what
+  the translator cannot judge, validated without it). With `NVMTL_AIR_NIR_NO_ORACLE=1`, a development plugin makes on the
+  road a function whose translator module is not made or whose address lowering the translator refuses (no module says
+  which buffers it keeps): every buffer read at its address by Metal's contract (no descriptor kept for want of the
+  translator's answer), each decision written with its reason, the result validated without an oracle, a failed check
+  refusing it. `textFragment_watchPreview` (SetupAssistant's text animation, a pointer into a grid that is null outside
+  it) and `textFragment` are the two such functions of the cache and the plugin form. A release plugin ignores the switch
+  and makes them on the SPIR-V road as 3.0.51 does (round 24's note that neither road made them was wrong).
+- **The validation without an oracle** (`tools/air-nir/no-oracle`, NVK's `NVMTL_AIR_NIR_VALIDATE`): `nir_validate` after
+  each of the frontend's stages (compiled in for the check: NVK's build has none), every memory access of the final NIR
+  held to the AIR instruction that made it (address space, type, alignment, the pointer it goes through), the
+  reflection and bindings against the AIR's metadata and the ABI, NAK's compile on the card and its assembly read through
+  `VK_KHR_pipeline_executable_properties`. Calibrated on 259 functions that have an oracle: every check passes on every
+  one (the failures it first found were the checker's own, fixed). The sweeps count the "no oracle" class apart from
+  agreement, debt and bugs.
+- **Tests**: plugin_run `r_k26` (our shader of the shape, drawn in the experimental mode and compared with the CPU),
+  `r_k26_text` (the system's function itself through `PLUGIN_RUN_EXTRA_AIR`, its null and empty paths), and their release
+  twins.
+
+**MetalTest fixes** (merged after round 26; built on macOS and checked on the card in round 27). A kernel with an
+intersector over a primitive acceleration structure now makes its pipeline (an intersection-function table passed as
+null; the plugin builds a one-instance TLAS over each primitive acceleration structure and binds it), and
+`generateMipmaps` fills every layer of an array or cube and the depth of a 3D texture.
+
+- **Tests**: `tools/air-nir/rt`'s card `prim-all` and `prim-any` (`rt_prim`: `intersector<triangle_data>` over a
+  primitive structure bound itself, the null table, every ray against the CPU's reference, both roads the same bytes);
+  plugin_run `mipmaps` (by name only: a 2D array's layers, a 3D texture's depth, a cube's faces, every level against its
+  expected colour; 3.0.51 leaves layer 1's levels as they were). MetalTest's own `rayOracle`, as 3.0.51 left it in the
+  AIR cache, is made on the road in the sweep (its reflection the translator's, no buffer kept); the sweeps are round
+  26's (bugs 0, no reflection different, the debt 54 functions in the same groups).
+- **Known**: for an intersector without instancing (a primitive structure), both roads read the triangle cull mode, the
+  geometry and opacity cull modes and the forced opacity one operand early (their places for single-level instancing,
+  which has one more operand at the end): a cull mode or forced opacity set on such an intersector is not honoured (the
+  card's `prim-cullback` hits back faces on both roads). The intersector's defaults, which `rayOracle` uses, are right.
+
+## 3.0.51
+
+**AIR to NIR, round 25** (not released; packaged and signed for the owner's RTX 5050, not installed). On top of 3.0.50.
+The kept-buffer debt classified by cause and its decidable groups closed, the reflection of buffers passed to helpers
+decided by the frontend, VFX's vector constant, MPS's Winograd typing measured. NVK's ABI stays 14; the plugin and the
+translator do not change (the frontend in NVK and the test tools do).
+
+### What changed
+
+- **The debt, by cause** (Isaac: the debt is the one number that can hide a problem while bugs stay 0). Every debt
+  buffer (a buffer the frontend keeps as a bounds-checked descriptor and the translator does not) is grouped by the
+  translator's rule that decides "not kept" and the frontend's reason to keep it (`tools/air-nir/debt_groups.py`;
+  `sweep.py --debt-groups` prints the groups and their change from the last round; no round raises the debt without a
+  written reason). Two groups are closed where the AIR decides them exactly as the translator: a helper's parameter
+  is data only through the arguments its calls pass (GL's texture-info swizzles), and AIR math calls lowered to plain
+  instructions (`air.convert`, `fmax`, `floor`, ...) follow their operands. Over every list the debt went from 113
+  functions to 54 (115 to 56 buffers); what is left has three causes, each written down (a phi the translator keeps or
+  demotes by its planner, a `constant T&`'s block typing, two buffers its constant folding unbinds). Bugs 0 on every
+  list.
+- **Reflections of buffers passed only to helpers that do not read them** are the frontend's: Isaac's experiment first
+  (reflect before any inlining: equal on 57 functions, different on 227), then only what the translator's text inliner
+  removes (it runs only on a text with a texture or sampler argument, `alloca ` and `store ptr`, and splices internal
+  helpers). The 284 functions that took the translator's reflection in 3.0.50 take the frontend's, equal key by key;
+  no reflection differs on any list. Test: `tools/air-nir/rt` `reflect` on MPSNeuralNetwork's functions.
+- **VFX's DDGI kernels made without constants**: `probe_grid` is a function constant (an `int3`); the fold of the
+  global its static initializer fills checked 16 bytes (the padded size) where 12 are written, and the three kernels
+  were refused. They take the road now, reading 0 as the SPIR-V road does. The road's cache keys carry every
+  constant's bytes; plugin_run's `fc_vec_a`, `fc_vec_b`, `fc_vec_none` make one function with two values and none and
+  read three different results.
+- **MPS's Winograd kernels without lengths**: the frontend types a `void` threadgroup pointer from the AIR as the
+  translator does where the AIR decides it; on MPS's 16 the translator's vector-load rule reads its own normalized IR
+  (two kernels would differ), so those 16 stay on the SPIR-V road without lengths, as in 3.0.50 (every dispatch that
+  sets the length takes the road). The tg card's kernels are decided (8 KiB, as the translator) and take the road
+  without lengths.
+
+## 3.0.50
+
+**AIR to NIR, round 24** (not released; packaged and signed for the owner's RTX 5050, not installed). On top of 3.0.49.
+The frontend is built for macOS from `src/compiler/air` for the first time; ray queries take the road; MPS's Winograd
+convolutions run on the road at their dispatches; kept buffers are decided by the frontend's own analysis. NVK's ABI is
+14; the translator does not change.
+
+### What changed
+
+- **The AIR-to-NIR frontend leaves NVK's directory** (below, in the tree since 3.0.49): this package is the first built
+  that way. `libvulkan_nouveau.dylib` exports the same six functions; the plugin set gives what 3.0.49 gave (218 tests on
+  the road, 217 on the SPIR-V road, robust compute 115 of 115, 83 render dumps equal; with this round's two render tests,
+  220 and 219, and 85 dumps equal at the end of the round).
+- **Ray queries on the road**: a kernel with an instance acceleration structure (VFX's DDGI and ray-traced lighting) is
+  translated as the translator's `ray_query.rs` lowers `air.intersect.*`: the structure bound at its buffer slot, NVK's
+  software traversal, the committed hit's fields and user instance ID. 10 of VFX's 13 such kernels take the road when
+  made without constants (the other 3 read a constant VFX gives). The docs' "refused on both roads" was stale: the
+  SPIR-V road made them. Test: `tools/air-nir/rt` (`card`: 14 cases against the CPU's reference, both roads, the same
+  bytes; NVK_HWRT_QUERY unset).
+- **MPS's Winograd convolutions**: `llvm.agx2.*matmad*` (Apple's GPU's 2-lane matrix multiply-add) is lowered as the
+  translator lowers it, and a kernel whose `void` threadgroup argument has no length takes the SPIR-V road for its
+  pipeline (the translator types that pointer for its default length) and the road for every dispatch that sets the
+  length (`setThreadgroupMemoryLength:`). Test: `tools/air-nir/rt` `tgcard`.
+- **Kept buffers by the frontend's own analysis**: every buffer a render stage indexes with data is kept as a
+  bounds-checked storage-buffer descriptor unless the ported rules prove the translator does not keep it; the plugin no
+  longer asks the translator's module for them (it still does where such a buffer is stored to, read as 64-bit values
+  or has a pointer into it used as a value, whose form the translator's module decides at the buffer's end). Over the
+  AIR cache, WindowServer's, CoreAnimation's and the desktop's functions and the ones made without constants, no
+  function keeps less than the translator; the frontend keeps more (a bounds-checked descriptor where the SPIR-V road
+  reads through the address) in 113; the functions asking the translator's module went from 241 to 3 (the cache's 164
+  to 1, the desktop's 1 to 0). Tests: plugin_run's `r_k24a` and `r_k24b`.
+- **Reflections**: a buffer passed only to helpers that do not read it is no longer reflected by the frontend (the
+  translator's reflection says `Unused` or not by its own inliner): the plugin takes the translator's reflection for
+  such a function, its NIR staying the frontend's (ABI 14, `NVMTL_AIR_NIR_RES_REFLECT_ACCESS`). The 57 reflections made
+  without constants that differed are the translator's again: no reflection differs on any list.
+- **Guarded vector loads**: a `float3` or `half3` read through a pointer loaded from memory is read one component at a
+  time (NAK took such a load whole and NVK made no pipeline).
+- **Raster order groups** (design only): `tools/vk-interlock/win` and `docs/notes/rog-design-windows.md`, the
+  interlock probe for NVIDIA's own driver on Windows.
+
+### The frontend leaves NVK's directory (in the tree since 3.0.49; first packaged in 3.0.50)
+
+**The AIR-to-NIR frontend leaves NVK's directory.** Mesa's `AGENTS.md` asks AI agents not to change `src/nouveau`;
+the frontend, written by agents, was copied into `src/nouveau/vulkan`. It now sits in `src/compiler/air`, beside the
+other frontends to NIR, and is compiled into the Vulkan runtime that `libvulkan_nouveau` links whole
+(`nvk/mesa-air-runtime.patch`, last in the 3.0 chain), so the plugin finds the same exports in the same library.
+
+- `nvk/air/nvk_air_to_nir.c` is `nvk/air/air_to_nir.c`; it includes no NVK or NAK header and reaches the driver
+  only through Mesa's common runtime: `vk_device` for the handle and robustness, and the device's shader ops for the
+  NIR options and the UBO and SSBO address formats (the answers NVK gives its own SPIR-V road).
+- `nvk/nvk-air-nir.patch` keeps only the NVMTL engine's driconf entry; its two lines in NVK's `meson.build` are gone.
+- Checked on Linux (host NVK on the drm shim as an RTX 5050): `tools/air-nir/run.sh` gives the same output before
+  and after the move, line for line (41 translated, 21 refused, the same NAK instruction and cycle counts). Built
+  for macOS first in round 24 (3.0.50): the same six exports, the plugin set as 3.0.49's.
+
+## 3.0.49
+
+**Plan-2 on the Mac** (not released; packaged and signed for the owner's RTX 5050, not installed). On top of 3.0.48.
+Shared events between processes and framebuffer fetch read directly (also in WindowServer) are on by default, each
+with one way back; Metal's debug layer sees a visible function table as one; the interlock probe measured what the
+card's ordering ticket is. NVK, its ABI (13) and the translator do not change.
+
+### What changed
+
+- **Shared events between processes**: `-newSharedEventHandle` answers a handle over an IOSurfaceSharedEvent (it
+  answered nil) and `-newSharedEventWithHandle:` opens one in another process; a signal from either process, from the
+  CPU or a command buffer, wakes the listeners, CPU waits and waiting command buffers of both. Test:
+  `tools/metal-events/run_shared_event_test.sh` (both roads, the escape, and a build without the wake whose waiting
+  command buffer never completes).
+- **Framebuffer fetch read directly with fetch off** (WindowServer's default): a pipeline whose fragment reads
+  `[[color(n)]]` reads the attachment its pass has written so far, as a sampled image behind a barrier, instead of zeros;
+  small triangle lists are split as with fetch on; a linear attachment beside a tiled one is read through the pass's
+  tiled stand-ins (a pass a reading pipeline joins is begun again through them). Core Animation's in-place functions
+  (InPlaceSover, InPlaceAlphaUnpremultiply, InPlaceColorOrClampEDR), its EDR scale, path blits' coverage masks and
+  backdrop copies read zeros before. Passes and pipelines that do not read are unchanged; fetch by copies is kept.
+  Tests: `tools/fetch-direct` (ten cases on both roads, each reading case failing with the escape; the cost of 200
+  reading draws: about 5 us per draw over zeros, the same as fetch on's input attachments, against 19-69 us with copies).
+- **Metal's debug layer**: a kernel's `visible_function_table` argument is reflected as a table binding (it was the
+  8-byte buffer the library's text reads it through, and a linked kernel was reflected as the linked module: "incorrect
+  Buffer binding at index 3" at every dispatch of `vft_k`, `vft_h`, `vft_tex`). Test: `tools/debug-layer` (vft checks).
+- **Raster order groups, measured, not built** (`tools/vk-interlock`, stage 5): the card's ordering ticket counts per
+  2x2 quad by conflict batches (several primitives per batch, gaps per pixel, arrivals out of ticket order, starting
+  values that persist across renders); no exact wait is built on it, so NVK offers no fragment shader interlock and
+  `areRasterOrderGroupsSupported` stays NO. `docs/notes/plan2-progress.md` has the numbers.
+- New switches: the two ways back below.
+
+### The ways back
+
+| Way back | Kind | What it does |
+|---|---|---|
+| `NVMTL_SHARED_EVENT_HANDLES=0` | settings file | Every shared event stays in its process; both handle calls answer nil, as in 3.0.48 |
+| `NVMTL_FETCH_DIRECT=0` | settings file | With framebuffer fetch off (WindowServer) a `[[color(n)]]` read sees zeros, as in 3.0.48 |
+
+### What ran where
+
+On the card at the round's last code (2026-12-01; the running kernel side 3.0.45; the four fault counters unchanged
+before and after every run of the full set, at 0/2/0/1 since one probe run of the interlock measurement held the GPU
+past its fence and NVRM's watchdog recovered the probe's own channel; WindowServer logged no GPU line): 218 tests on the
+road and 217 on the SPIR-V road, robust compute 115 of 115 on both, 83 render dumps the same, plugin_run's fetch tests
+with fetch read directly, with zeros and with copies on both roads, the WindowServer marker scripts passing;
+`tools/fetch-direct` (ten cases, both roads, each reading case failing with the escape), the shared-event test with its
+control, `tools/debug-layer` 9 of 9 on both roads and `vft_k`, `vft_h`, `vft_tex` under Metal's debug layer with no
+binding message; host tests of the change passing. Sweeps (NVK and the translator unchanged): every summary the same
+as 3.0.47's.
+
+## 3.0.48
+
+**Plan-1 on the Mac** (not released; packaged for the owner's RTX 5050). On top of 3.0.47: measurements for the
+companion plan (raster order groups, framebuffer fetch in WindowServer, shared events, the IO command queue, Metal's
+debug layer), and the plugin's answers Metal's debug layer found wrong. NVK, its ABI (13) and the translator do not
+change.
+
+### What changed
+
+- **Metal's debug layer** (`MTL_DEBUG_LAYER=1`) runs over the driver: the device sets up `-featureQueries` as Apple's
+  drivers do (`-initFeatureQueries`; it answered nil, and the layer aborted the process at the first texture made from
+  a buffer), a texture answers `-numFaces` (copies to or from slice 0 were "slice(0) must be < (0)"), a texture
+  argument is reflected with its own type (2D arrays, 3D, cube arrays, multisampled, 1D and buffer textures were all
+  reflected as 2D: the texture shape is an object, not a string), and a command buffer answers `-isCommitted`.
+- Tests: `tools/debug-layer` (the four answers, both roads), `tools/metal-events/io_queue_test.m`
+  (`MTLIOCommandQueue`: raw and LZ4 files into buffers and a texture; it already works, through Metal's own
+  implementation over the driver's queue and shared event). `plugin_run` wraps its device in the debug layer with
+  `MTL_DEBUG_LAYER=1` and no longer dispatches a kernel whose argument buffer could not be encoded.
+- Measured, not built: ordering on the card (`tools/vk-interlock`), framebuffer fetch in WindowServer, shared events
+  between processes (an IOSurfaceSharedEvent behind the handle passes a two-process test; whether it ships on by default
+  is the owner's decision, see `docs/notes/plan1-progress.md`).
+- No new switch.
+
+## 3.0.47
+
+**AIR to NIR, round 23** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.46. The
+kept-buffer port's last pieces on the desktop, each change the translator's rule copied exactly. NVK's AIR-to-NIR ABI
+stays version 13; only NVK's frontend changes (the plugin and the translator do not).
+
+### What changed
+
+- **RenderBox's Tables**: a buffer whose block, as the translator types it (`stage_input`: the emitter's pointee, not raw
+  over its whole call component, no record array), holds no runtime array is never kept, and the frontend now decides
+  so; round 12's "surely not kept" rule decides only where this types the block (a written module showed it wrong for a
+  buffer the translator makes raw).
+- **`alpha_effect`** (a texture and a sampler passed to a helper), **`primitive_image`** (a disabled texture sampled in
+  a helper: a null result, no data) and **the path vertex stages** (raw by the source-count and vector-load rules, the
+  raw-only induction phi, a branch's survival and `prune_constant_cfg`'s drop) are decided by the frontend.
+- **Gates the translator keeps** (a function-constant gate the static initializer computes through a phi): the
+  argument bound as its kind, a system value dropped. The road now binds such a dropped system value as an undef, as
+  the translator's module reads it (the translator's ZeroValue is an `OpUndef`); it read the real value and drew other
+  pixels for a gated `[[point_coord]]`.
+- The desktop's records that make SPIR-V once for a kept-buffer answer: 13 at 3.0.46, 1 now (CoreAnimation's
+  `fixed_frag_lpf_cpf`, WindowServer's one retry at boot: its answer depends on the translator's construction of its
+  2,361-block entry succeeding, which only the translator's own emitted function decides; `docs/AIR-TO-NIR.md`,
+  round 23).
+- Tests: `r_k23a` to `r_k23e`; `kept-port-stress/gen_tables.py`, `gen_nulltex.py`, `gen_path.py`, `gen_gate.py`;
+  `tools/air-nir/k23_block_check.py`.
+- No new switch.
+
+### What ran where
+
+On the card at the round's last code (2026-12-01; the four fault counters 0 before and after every run; WindowServer
+logged no GPU line): 218 tests on the road and 217 on the SPIR-V road (twice and warm), robust compute 115 of 115 on
+both, 205 without SPIR-V and the same 13 whose SPIR-V is made for a kept-buffer answer (the descriptor retries), 83
+render dumps the same, the tile, fetch-by-copies and amplified sets the same on both roads, the marker, warm-up,
+log-line and crash scripts passing; the round's 5 tests on both roads, failing under `PLUGIN_RUN_CORRUPT=1` and passing
+without SPIR-V; host tests 88, 5 and 0 problems; the translator's tests 2612 passed with the 26 known failures.
+Sweeps: the cache 5,960 equal and 4,852 refused, 274 kept answers decided by the frontend (270), WindowServer 195 of
+211, the constant sets 26, 193 and 456 equal, the desktop's asking records 1 (13), 49 of them decided by the frontend
+(37), the plugin form 4,652 equal and 19 refused; no kept answer different.
+
+## 3.0.46
+
+**AIR to NIR, round 22** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.45. The
+kept-buffer port continued on the three pieces round 21 left, each change the translator's rule copied exactly. NVK's
+AIR-to-NIR ABI stays version 13; only NVK's frontend changes (the plugin and the translator do not).
+
+### What changed
+
+- **RenderBox's gradients**: a switch whose default is a block of `unreachable` alone, cases leaving through a block
+  they share (cloned as the translator's plan clones it), a raw buffer's byte cursors in pointer phis and selects
+  (lowered to byte offsets as the translator's emitter lowers them), a helper called in a selection's header, switches
+  sharing a merge side by side. 30 of the desktop's 36 gradient records are decided by the frontend, the same as the
+  translator.
+- **Buffers decided kept by the frontend** where one of their loads surely stays in the translator's module with an
+  access chain surely indexed with data (RenderBox's large stops), read through their descriptor without asking.
+- **The mesh pipeline's generated `m2v_mesh_vs`**: its buffer 30 decided kept (byte-addressed loads of the raw form,
+  an index through a comparison and a select); the 8 mesh tests make no SPIR-V any more.
+- The desktop's records that make SPIR-V once for a kept-buffer answer: 43 at 3.0.45, 13 now.
+- Tests: `r_k22a`, `r_k22b`, `r_k22c`, `r_k22d`; `kept-port-stress/gen_byteview.py` and `gen_cursor.py`, more
+  `gen_chain.py` cases; the harness reads a mesh test's own driver-log lines for its SPIR-V.
+- No new switch.
+- Left (`docs/AIR-TO-NIR.md`, round 22): RenderBox's Tables and CoreAnimation's `fixed_frag_lpf_cpf` (a block type the
+  translator gives without a runtime array; `fixed_frag`'s entry is constructed), `alpha_effect`, `primitive_image`, the
+  57 reflections of functions made without constants, MPS's 16 Winograd kernels, instance acceleration structures.
+
+### What ran where
+
+On the card at the round's last code (2026-11-30; the four fault counters 0 before and after every run; WindowServer
+logged no GPU line): 213 tests on the road and 212 on the SPIR-V road (twice and warm), robust compute 115 of 115 on
+both, 200 without SPIR-V and 13 whose SPIR-V is made for a kept-buffer answer (the descriptor retries), 78 render dumps
+the same, the tile, fetch-by-copies and amplified sets the same on both roads, the marker, warm-up, log-line and crash
+scripts passing; the round's 4 tests on both roads and failing under `PLUGIN_RUN_CORRUPT=1`; host tests 88, 5 and 0
+problems; the translator's tests 2612 passed with the 26 known failures.
+Sweeps: the cache 5,960 equal and 4,852 refused, 270 kept answers decided by the frontend (269), WindowServer 195 of
+211, the constant sets 26, 193 and 456 equal, the desktop's asking records 13 (43), 37 of them decided by the frontend
+(7), the plugin form 4,652 equal and 19 refused; no kept answer different.
+
+## 3.0.45
+
+**AIR to NIR, round 21** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.44. What round 20
+left refused or asked, and the kept-buffer port resumed where round 18 left it, each change the translator's rule
+copied exactly. NVK's AIR-to-NIR ABI stays version 13; NVK (its frontend and one NAK patch), the plugin and the
+translator change.
+
+### What changed
+
+- **Mesh outputs gated by function constants** (`particle_gaussian_mesh`): the translator's mesh lowering
+  (`lower_mesh_linked_fc`, the wrapper's `nvmtl_lower_mesh3`) and the plugin's copy (`nvmtl_mesh_lower_text_fc`,
+  `plugin/nvmtl_fc_gates.h`) take the pipeline's constants. A mesh handle written `captures(none)` was not replaced
+  (every block written to block 0; an indirect draw's header overwritten, a draw of 1.2 s): fixed.
+- **A table of `uber_fragment` 867b's signature**: linked the same by the plugin and the translator (`vft_tex`).
+- **An inexact conversion in NAK**: the unsigned-to-float magic add of NullMoth's NAK pass was built inexact and fast
+  math folded a following constant into it (a multiview fragment lost its fraction on both roads);
+  `nvk/nvk-u2f-exact.patch` builds it exact.
+- **`unpack_unorm565_to_float` and `_to_half`** (MoltenVK's BC1 decoders): x in bits 0 to 4, y in 5 to 10, z in 11 to
+  15, as Apple's own AIR runtimes of macOS 10.14 define it; on both roads (the translator's `lower_unpack_rgb565`, the
+  frontend's `air_pack`), every value the same.
+- **Kept buffers decided by the frontend, more of them** (the port of the translator's decision, rounds 16 to 18): a
+  buffer argument its function constant disables (`air_k21_zero_uses`); a helper past the translator's plan budget
+  that a call's constants fold to a straight line or to selections of their own (`air_k21_*`: RenderBox's
+  `composite_color`, also when it is called through another helper with branches). All six of the desktop's
+  `mask_color` records are now decided by the frontend, the same as the translator.
+- Tests: `r_mesh_inline`, `r_mesh_inline_ind`, `r_mesh_fc`, `r_mesh_fc2`, `r_mesh_fc_ind`, `vft_tex`, `u2f_frac`,
+  `r_amp_frac`, `r_k21`, `r_k21b`, `r_k21c`, `unpack565`; `kept-port-stress/gen_chain.py` and `run_chain.sh` (the port
+  against the translator over 170 written modules); the host test's mesh comparison with constants.
+- No new switch.
+- Left (`docs/AIR-TO-NIR.md`, round 21): the rest of the kept-buffer port (RenderBox's gradients, CoreAnimation's
+  `fixed_frag`, the mesh pipeline's generated vertex function: each stops at a stage of the translator's planner not
+  yet ported), the 57 reflections of functions made without constants, MPS's 16 Winograd kernels, instance
+  acceleration structures.
+
+### What ran where
+
+On the card at the round's last code (2026-11-30; the four fault counters 0 before and after every run; WindowServer
+logged no GPU line): 209 tests on the road and 208 on the SPIR-V road (twice and warm), robust compute 115 of 115 on
+both, 188 without SPIR-V and 21 whose SPIR-V is made for a kept-buffer answer (13 descriptor retries, 8 mesh tests),
+74 render dumps the same, the tile, fetch-by-copies and amplified sets the same on both roads, the marker, warm-up,
+log-line and crash scripts passing; the round's 12 tests on both roads and failing under `PLUGIN_RUN_CORRUPT=1`;
+host tests 88, 5 and 0 problems; the translator's tests 2612 passed with the 26 known failures.
+Sweeps: the cache 5,960 equal and 4,852 refused (round 20: 5,958 and 4,854), WindowServer 195 of 211, the
+constant sets 26, 193 and 456 equal, the desktop's asking records 43 (49), 7 of them decided by the frontend (1), the
+plugin form 4,652 equal and 19 refused; no kept answer different.
+
+## 3.0.44
+
+**AIR to NIR, round 20** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.43. What still
+took the SPIR-V road whole now takes the AIR-to-NIR road where the translator's rule could be ported exactly. NVK's
+AIR-to-NIR ABI stays version 13 (one request bit more, `NVMTL_AIR_NIR_LEVEL_VIEWS`); NVK's frontend, the plugin
+and the translator change.
+
+### What changed
+
+- **The translator's whole-imageblock slice write**: a kernel without `[[threads_per_threadgroup]]` copied a static
+  64x1 strip of cells into one texture row where Metal writes the threadgroup's block; it now copies the local size's
+  extent (its specialization constants) times the cell scale, row by row.
+- **Explicit imageblocks on the road**: the translator's cell staging (its IR analysis ported, the cells in
+  threadgroup memory or a thread's own) and slice writer (the block copy, the one-texel write, conversions, array
+  layers); all 7 of the cache's explicit-imageblock kernels take the road (MPS's `dogConv`, `dogConvFused`, the two
+  Lanczos scales, CoreAnimation's variable blur).
+- **Writes at a mip level chosen at run time** (CoreAnimation's variable blur): the plugin makes a storage view of
+  each level of a mipmapped storage texture and the per-draw table names them; the translator (capability bit 6) and
+  the road (`NVMTL_AIR_NIR_LEVEL_VIEWS`) write the level the call names, where the translator wrote level 0 and the
+  road refused. The translator's coordinate analysis follows inserted and extracted lanes (`copy_base_mip`).
+- **Visible-function references linked without the translator** (`plugin/nvmtl_link_refs.h`): the translator's link
+  and its text inliner in C, the linked text byte for byte (`tools/test_link_refs.c`); RenderBox's custom effects among
+  them.
+- **Visible function tables linked without the translator** (`plugin/nvmtl_link_tables.h`): the translator's table
+  rewrite in C, byte for byte (`tools/test_link_tables.c`). Three translator faults fixed with it: a lookup LLVM could
+  not parse, a function pointer passed to a helper that kept its lookup live (RenderBox's `uber_fragment` was refused),
+  a quoted type name renamed outside its quotes.
+- **Mesh and object stages without the translator** (`plugin/nvmtl_mesh_lower.h`): the translator's mesh lowering in
+  C, byte for byte (`tools/test_mesh_lower.c`); a mesh pipeline's kernels and vertex function are made as any function
+  and take the road (the generated vertex function's SPIR-V is still made, for a kept-buffer answer the port does not
+  give). The translator's lowered kernels did not parse in LLVM (unnamed values out of order): fixed.
+- **simdgroup_matrix_8x8 on the road**: the translator's shuffle path (load, store, diagonal and filled matrices,
+  multiply-accumulate); MPS's `MatrixFullyConnected_FP32_G13P`; a multiply of half matrices (the translator's
+  cooperative-matrix path) stays refused.
+- Tests: `ib_*` (10 imageblock kernels, every texel computed on the CPU), `lv_*` (5 run-time-level writes, every level
+  on the CPU), `ca_vblur_down` and `ca_vblur_copy` (CoreAnimation's own kernels, the same bytes on both roads),
+  `sgmat_mac` (bit for bit against the CPU's fused multiply-adds), `vft_k` and `vft_h` (tables, values on the CPU),
+  `r_mesh`, `r_mesh_ind`, `r_mesh_obj` (direct, indirect, behind an object stage; the plugin's lowering, every stage on
+  the road), `PLUGIN_RUN_NO_LINK_XL=1` (a linked function must not be the translator's link); the host test compares
+  the references' link, the tables' link and the mesh lowering with the translator's.
+- No new switch.
+- Left (`docs/AIR-TO-NIR.md`, round 20): the kept-buffer port as round 18 left it (the owner's decision), the 57
+  reflections of functions made without constants that differ on a buffer's access, `particle_gaussian_mesh` (refused
+  by both lowerings: a vertex output gated by a function constant), `uber_fragment` 867b (no function of its table's
+  signature in the cache).
+
+### What ran where
+
+On the card at the round's last code (2026-11-30; the four fault counters 0 before and after every run; WindowServer
+logged no GPU line): 198 tests on the road and 197 on the SPIR-V road (twice and warm), robust compute 112 of 112 on
+both, 182 without SPIR-V and 16 whose SPIR-V is made for a kept-buffer answer (13 descriptor retries, the 3 mesh
+tests), 66 render dumps the same, the tile, fetch-by-copies and amplified sets the same on both roads, the marker,
+warm-up, log-line and crash scripts passing; the round's 25 tests on both roads and failing under
+`PLUGIN_RUN_CORRUPT=1`; host tests 88, 5 and 0 problems; the translator's tests with the 26 known failures.
+Sweeps: the cache 5,958 equal and 4,854 refused (round 19: 5,955 and 4,857), WindowServer 195 of 211 (192), the
+constant sets 26, 193 and 456 equal, the plugin form 4,652 equal and 19 refused (4,650 and 21).
+
+## 3.0.43
+
+**AIR to NIR, round 19** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.42. What still
+took the SPIR-V road whole now takes the AIR-to-NIR road where the translator's rule could be ported exactly. NVK's
+AIR-to-NIR ABI is version 13; the plugin changes with it; the translator is unchanged.
+
+### What changed
+
+- **Tile functions without the translator** (`NVMTL_TILE_SHADING=1`): the frontend reflects a tile function at
+  `newFunctionWithName:` (CoreAnimation's 26 tile kernels of the AIR cache, 13 in WindowServer's set), and the plugin
+  rewrites it for its tile pipeline itself (`plugin/nvmtl_tile_rewrite.h`, the translator's rewrite byte for byte:
+  `tools/test_tile_rewrite.c`), the kernel's SPIR-V made only when something needs it.
+- **Framebuffer fetch by copies** (`NVMTL_FETCH_COPY=1`, WindowServer's `nvfetchcopy=1`): a fragment reading
+  `[[color(n)]]` takes the road, reading the copies as `nvmtl_fetch_copy.h` rewrites the SPIR-V road's module
+  (`NVMTL_AIR_NIR_FETCH_COPY`).
+- **Programmable sample positions** (`get_sample_position`): on the road, from the fragment's push range at 96 as
+  the translator reads them.
+- **Real multiview** (`NVMTL_VERTEX_AMPLIFICATION=1`): an amplified pipeline takes the road first
+  (`NVMTL_AIR_NIR_AMPLIFIED`: the view index, the count), the translator's variants only when it does not.
+- **Functions made without constants**: the translator's gated-buffer rule (`present_gated_buffer_role`), and an
+  argument buffer's embedded samplers taking their bindings before the constexpr samplers, in the reflection and the
+  translation; MPS's coherent loads and stores (single-pass scan).
+- Tests: `r_spos`, `r_amp_mv` (2D array targets, `setVertexAmplificationCount:viewMappings:` in the harness),
+  `coherent`, `fc_nogate`; `r_fetch*` and `r_rog` must take the road by copies too; the tile tests fail under
+  `PLUGIN_RUN_NO_SPIRV=1` if the translator ran. `AIRSWEEP_PLUGIN_FC=1`: the sweep asks as the plugin asks a function
+  made without constants.
+- Read, left (`docs/AIR-TO-NIR.md`, round 19): explicit imageblocks (the translator's slice write is one texel per
+  invocation), visible function tables and the visible-function link, `simdgroup_matrix_8x8`, mesh and object stages.
+  Found: under multiview a fragment's add of a constant to a value derived from the view index loses its fraction on
+  both roads (NVK).
+
+### What ran where
+
+On the card at 5dd4a8a4 (2026-11-29; the four fault counters 0 before and after every run; WindowServer logged no GPU
+line): 175 tests on the road and 174 on the SPIR-V road (twice and warm), robust compute 92 of 92 on both, 162
+without SPIR-V and 13 descriptor retries, 63 render dumps the same, the tile, fetch-by-copies and amplified sets the
+same on both roads, the marker, warm-up, log-line and crash scripts passing; host tests 76, 5 and 68 ok. Sweeps: the
+AIR cache 5,955 equal and 0 different; WindowServer's set 192 of 211; the plugin form of the functions made without
+constants 4,650 equal, 57 different (a buffer's access). Not installed.
+
+## 3.0.42
+
+**AIR to NIR, round 18** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.41. More of the
+translator's kept-buffer decision ported exactly. NVK's AIR-to-NIR ABI is unchanged (version 12); the plugin and the
+translator are unchanged.
+
+### What changed
+
+- **Buffers passed to helpers** (part 2): a buffer's pointer that is a function's parameter itself (the entry's
+  argument, or a helper's parameter it was passed to) is no byte cursor (`emitter/body/calls.rs`: the emitter marks a
+  name unmodeled only as an instruction's result), so its call is emitted with the descriptor's pointer and the helper
+  spliced; a helper's parameter every call passes one buffer's argument reads as that buffer, for the buffers surely
+  kept (round 12's rule), surely not kept and part 5's constant buffers.
+- **CoreAnimation's configuration structures and `air.is_function_constant_defined`** (after the package was made:
+  8a3aa655, 0bd1669a; not in this package): `fold_static_init_struct_fields` ported line for line, the defined calls
+  read as the translator's specialized text has them, folded pointer selects followed to a global, an entry argument
+  or dead uses. CoreAnimation's `fixed_frag` variants now read as the translator folds them. Tests `r_k18e`, `r_k18f`.
+- The desktop's recorded sets: RenderBox's `stroke_lines_vertex` is decided (1 of the 50 asking records). The rest
+  need the translator's construction of the functions it does not plan (every gradient, mask and image fragment calls
+  `composite_color`, 173 blocks after its switch ladders), pointer phis (the path stages) and CoreAnimation's structure
+  fold: `docs/AIR-TO-NIR.md`, round 18. Tests: `r_k18c`, `r_k18d`; kept-port-stress `gen_call.py`, and `gen_fc.py`'s
+  reads under conditions the translator's constfold resolves after planning (with the defined calls: 52 decided, 0
+  different). On the card at 0bd1669a: 172 tests on the road and 171 on the SPIR-V road, as below otherwise (159
+  without SPIR-V, 61 dumps the same).
+
+### What ran where
+
+On the card at the final code (2026-11-29; the four fault counters 0 before and after every run; WindowServer logged no
+GPU error): 170 tests on the road and 169 on the SPIR-V road, each twice and with the first run's caches; corrupted
+outputs fail on both; compute with buffer robustness 90 of 90 on each; with `PLUGIN_RUN_NO_SPIRV=1` 157 pass and 13
+make SPIR-V; 59 render and 3 tile dumps the same bytes on both roads. The sweeps: reflections 5,929 equal, 0 different;
+kept buffers 269 decided, 0 different, 177 ask; WindowServer 179 of 211, its variants 26 of 26, CoreAnimation and
+RenderBox 193 of 193, the desktop's 456 of 456 (1 of its 50 asking records decided).
+
+## 3.0.41
+
+**AIR to NIR, round 18, checkpoint** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.40.
+NVK's AIR-to-NIR ABI is unchanged (version 12); the plugin and the translator are unchanged.
+
+### What changed
+
+- **Function constants folded as the translator folds them** (part 1, `nvk_air_to_nir.c` `air_k18_build`): a module
+  with function constants and branches is read as the translator has it before planning: the specialized text's
+  `static_init_foldable_global_values`, `fold_static_initializer_constants` per function (loads, extracts, `icmp`,
+  selects), `prune_constant_cfg_edges` and `prune_unreachable_function_bodies`; the arguments a constant gates as
+  `specialize_function_constant_metadata` leaves them (enabled, or disabled: a constant zero or an unused pointer);
+  colour inputs accepted. The view's kept blocks match the translator's planner on every function compared.
+- Tests: `r_k18`, `r_k18b`; kept-port-stress `gen_fc.py` and `run_fc.sh` (36 decided, 0 different);
+  `tools/air-nir/kept_port_blocks.py`.
+
+### What ran where
+
+On the card at the checkpoint (2026-11-29; the four fault counters 0 before and after every run; WindowServer logged no
+GPU error): 168 tests on the road and 167 on the SPIR-V road, each twice and with the first run's caches; corrupted
+outputs fail on both; compute with buffer robustness 90 of 90 on each; with `PLUGIN_RUN_NO_SPIRV=1` 155 pass and 13
+make SPIR-V; 57 render and 3 tile dumps the same bytes on both roads. The sweeps: reflections 5,929 equal, 0 different;
+kept buffers 269 decided, 0 different; WindowServer 179 of 211, its variants 26 of 26, CoreAnimation and RenderBox 193
+of 193, the desktop's 456 of 456.
+
+## 3.0.40
+
+**AIR to NIR, round 17** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.39. More of the
+translator's kept-buffer decision ported exactly, part by part. NVK's AIR-to-NIR ABI is unchanged (version 12); the
+plugin and the translator are unchanged.
+
+### What changed
+
+- **Helpers with branches** (part 6): a helper's CFG is read with the class the entry's is (the translator plans every
+  function alike), and its splice at the call (`inline_multiblock`) is ported where the call's block ends in a branch to
+  one block or a return and is no loop header.
+- **Loops entered from a conditional branch** (part 7: a loop's guard), with the regional dispatch
+  `requires_loop_exit_sibling_dispatch` would choose ported as a check.
+- **Selection arms two tests share** (part 8: `if (a && b) X else Y`): the deep shared continuations the planner clones
+  first (`privatize_deep_shared_continuations`) are cloned in the port's graph too; switches of up to 16 cases are read.
+- The AIR cache: the road decides 269 of the 450 functions the decision concerns (268 at 3.0.39, 173 at 3.0.38), 181
+  still ask, all the same as the translator. Function constants with branches keep the retry: the translator prunes the
+  branches a constant decides before it plans (`fold_static_initializer_constants`), measured on `r_k17d`; that port is
+  next. Tests: `r_k17b`, `r_k17c`, `r_k17e`; kept-port-stress has 50 fragments (37 decided, 0 different).
+
+### What ran where
+
+On the card at the final code (2026-11-29; the four fault counters 0 before and after every run; WindowServer logged no
+GPU error): 166 tests on the road and 165 on the SPIR-V road, each twice and with the first run's caches; corrupted
+outputs fail on both; compute with buffer robustness 90 of 90 on each; with `PLUGIN_RUN_NO_SPIRV=1` 153 pass and 13
+make SPIR-V; 55 render and 3 tile dumps the same bytes on both roads. The sweeps: reflections 5,929 equal, 0 different;
+kept buffers 269 decided, 0 different; WindowServer 179 of 211, its variants 26 of 26, CoreAnimation and RenderBox 193
+of 193, the desktop's 456 of 456 (none of its 50 asking records decided yet).
+
+## 3.0.39
+
+**AIR to NIR, round 17, checkpoint** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.38.
+NVK's AIR-to-NIR ABI is unchanged (version 12); the plugin and the translator are unchanged.
+
+### What changed
+
+- **Switches, splits and loops inside selections** (part 5, `nvk_air_to_nir.c` `air_k16_graph`): the port reads the CFG
+  as the planner does, the switches `emit_function` lowers to ladders lowered (when any switch's default is its merge)
+  and the others kept as selections, `forest_loop_merges`' pass-through blocks in front of a loop's exit when it is a
+  latch or a selection's merge (with the exit's phis carried), a loop inside a selection when its exit is in the
+  selection's region.
+- **Constant buffers kept**: an unsized constant buffer of one 32-bit scalar type without `air.struct_type_info`, indexed
+  with a value loaded through a buffer, is kept (its block a runtime array in the translator's module), decided when the
+  function's CFG is in the ported class, read as round 12's kept buffers.
+- The AIR cache: the road decides 268 of the 450 functions the decision concerns (173 at 3.0.38), among them SceneKit's 95
+  post-tessellation vertex functions of 37 and 47 blocks, all the same as the translator. Test: `r_k17`.
+
+### What ran where
+
+On the card at 494672d2 (2026-11-29; the four fault counters 0 before and after every run; WindowServer logged no GPU
+error): 163 tests on the road and 162 on the SPIR-V road, each twice and with the first run's caches; corrupted outputs
+fail on both; compute with buffer robustness 90 of 90 on each; with `PLUGIN_RUN_NO_SPIRV=1` 150 pass and 13 make SPIR-V;
+52 render and 3 tile dumps the same bytes on both roads. The sweeps: reflections 5,929 equal, 0 different; kept buffers
+268 decided, 0 different; WindowServer 179 of 211, its variants 26 of 26, CoreAnimation and RenderBox 193 of 193, the
+desktop's 456 of 456.
+
+## 3.0.38
+
+**AIR to NIR, round 16** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.37. The road
+decides more kept buffers itself, by parts of the translator's decision ported exactly. NVK's AIR-to-NIR ABI is
+unchanged (version 12); the plugin and the translator are unchanged.
+
+### What changed
+
+- **The translator's structured plan, for the CFGs it admits as they are** (`nvk_air_to_nir.c` `air_k16_cfg`). Self
+  loops and nested single-entry single-exit selections (part 2); do-while loops of more than one block, the self loops in
+  them exiting into the latch (part 3); loops inside loops, a loop header ending in a selection, selections inside loop
+  bodies, merges several nested selections share (part 4). In that class the translator keeps every phi an `OpPhi` and
+  constructs nothing, so its wrapper follows an index's phis; the road does the same and decides the buffers it then
+  does not keep. A post-tessellation vertex function's `[[patch_id]]` and `[[position_in_patch]]`, and memsets and
+  memcpys of a constant length between locals, are ported too. A module with function constants and branches keeps the
+  retry (the translator prunes the branches its constants decide). The AIR cache: of the 450 functions the decision concerns
+  (446 asked at 3.0.36), the road now decides 173 (16 at 3.0.37, 4 at 3.0.36) and 277 still ask, all the same as the
+  translator, among them SceneKit's post-tessellation vertex
+  functions (127) and VFX's bloom (28). Tests: `r_k16b`, `r_k16c`, `r_k16d`.
+- `NVMTL_AIR_NIR_DEBUG=1` prints why the port leaves a function to the retry. Tools: `kept_port_reasons.py` (the
+  reasons over a sweep), `kept-port-stress` (38 fragments of loops, ifs, breaks and switches, compared with the
+  translator off the GPU).
+
+### What ran where
+
+On the card at the final code (2026-11-29; the four fault counters 0 before and after every run; WindowServer logged no
+GPU error): 162 tests on the road and 161 on the SPIR-V road, each twice and with the first run's caches; corrupted
+outputs fail on both; compute with buffer robustness 90 of 90 on each; with `PLUGIN_RUN_NO_SPIRV=1` 149 pass and 13
+make SPIR-V (the retries the port does not decide yet); 51 render and 5 tile dumps the same bytes on both roads. The
+sweeps: reflections 5,929 equal, 0 different; kept buffers 173 decided, 0 different; WindowServer 179 of 211, its
+variants 26 of 26, CoreAnimation and RenderBox 193 of 193, the desktop's 456 of 456.
+
+## 3.0.37
+
+**AIR to NIR, round 16, checkpoint** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.36. The
+first part of the exact port of the translator's kept-buffer decision. NVK's AIR-to-NIR ABI is unchanged (version 12);
+the plugin and the translator are unchanged.
+
+### What changed
+
+- **The index as the translator's emitter makes it, in a module of one block** (`nvk_air_to_nir.c` `air_k16_part1`,
+  part 1). The translator keeps a buffer a bounds-checked descriptor when an index of one of its access chains reaches
+  data. In a module the translator leaves in one block nothing is spilled, and what an index becomes is ported: stage
+  inputs read from Input variables, helper parameters spliced, arithmetic, conversions and the AIR math calls followed,
+  their ids bounded against the translator's 96-id budget. A buffer whose every index is such is not kept, and the road
+  says so itself instead of asking for the translator's module. The function is decided only when every buffer it asks
+  about is. The AIR cache: of the 450 functions the decision concerns, 16 decided by the road (4 at 3.0.36) and
+  434 still ask (446 at 3.0.36), all the same as the translator: CoreAnimation's `buffer_image_blit_frag` (Terminal's blit) and RenderBox's `path_cubic_vert`. Test: `r_k16`;
+  `r_rleblit` and the `r_qcblit` tests now make no SPIR-V.
+- `sweep.py` writes every kept-buffer decision; `kept_port_check.py` checks them against the translator's module and
+  `kept_facts.py`'s verdicts.
+
+### What ran where
+
+On the card (2026-11-29; the four fault counters 0 before and after every run; WindowServer logged no GPU error): 159
+tests on the road and 158 on the SPIR-V road, each three ways; corrupted outputs fail on both; compute with buffer
+robustness 90 of 90 on each; with `PLUGIN_RUN_NO_SPIRV=1` 146 pass and 13 make SPIR-V (23 at 3.0.36); 48 render dumps
+the same bytes on both roads. The sweeps: reflections 5,929 equal, 0 different; kept buffers 16 decided, 0 different.
+
+## 3.0.36
+
+**AIR to NIR, round 15** (not released; packaged and signed for the owner's RTX 5050). The code of 3.0.35, with this
+round's documentation. The kept buffers are still the translator's answer.
+
+### What changed
+
+- Nothing in the driver since 3.0.35. `docs/AIR-TO-NIR.md` has round 15: what decides each kept buffer in the
+  translator's modules, by class, and which parts of its native emitter an exact port has to reproduce.
+
+### What ran where
+
+As 3.0.35, again at the final commit (2026-11-29; the four fault counters 0 before and after every run; WindowServer
+logged no GPU error): the same counts on the card and the same sweeps.
+
+## 3.0.35
+
+**AIR to NIR, round 15, checkpoint** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.34.
+SecurityAgent's RenderBox custom effects take the road: the frontend now reads a linked text as the translator reads it,
+and stores a texture handle into a local object as the translator stores it. NVK's AIR-to-NIR ABI is unchanged (version
+12); the translator is unchanged.
+
+### What changed
+
+- **The globals the translator never reads, and its order of static initializers.** A RenderBox custom effect is a
+  fragment with an effect function linked into it. The translator's link gives `@llvm.global_ctors` twice, the
+  fragment's and the effect's. The road refused it as a global defined twice: these were the only SPIR-V pipelines on
+  the desktop at 3.0.34's boot (SecurityAgent). The road now leaves out `@llvm.global_ctors`, `@llvm.global_dtors`,
+  `@llvm.used` and `@llvm.compiler.used` as the translator does, and runs the static initializers as it does: every
+  function of the section `air.static_init`, in the order the text defines them. Test: `r_linkctor` (a fragment and a
+  linked visible function, each with its own static initializer from a function constant).
+- **A texture handle stored into a local object.** Two of RenderBox's effects store their textures into a local
+  structure next to an array a loop fills, then sample the arguments themselves. The translator stores such a pointer as
+  a 64-bit null and keeps the object aside; the road now stores the same eight zero bytes. A load of that field as a
+  handle stays refused. Test: `r_texlocal`.
+- A linked function's SPIR-V line in the system log says "made with the translator at the link".
+- Tools: `airsweep` finds the functions of a linked text that LLVM refuses for those globals, and with
+  `AIRSWEEP_SPV_DIR` writes the translator's module of every function it asks for kept buffers.
+  `tools/air-nir/kept_facts.py` walks those modules as the translator's wrapper does and says what decided each buffer
+  (equal to the translator's kept sets for all 444 of the AIR cache's asking functions).
+- Not changed: the kept buffers are the translator's answer (the retry). Their exact port needs the native emitter's CFG
+  construction, its local variables and its buffer typing; it is not done.
+
+### What ran where
+
+On the RTX 5050 (2026-11-29, macOS 26.7.3; the development plugin, this tree's NVK and round 14's translator, 3.0.34
+installed; the four fault counters were 0 before and after every run; WindowServer logged no GPU error):
+- With the road on, 158 tests pass three times, once from the first run's caches; on the SPIR-V road, 157.
+- With corrupted outputs, every test that dispatches or draws fails on both roads.
+- Compute with buffer robustness: 90 on each road.
+- Attachments equal on both roads byte for byte: 40 render and 5 tile.
+- With `PLUGIN_RUN_NO_SPIRV=1`, only the same 23 tests whose buffers are indexed with data make SPIR-V on the road.
+- Each new test fails with 3.0.34's NVK.
+
+Offline, the AIR cache:
+- 5,929 of 10,814 functions translate with reflections equal to the translator's, 0 different.
+- The refusals other than missing constants: 55, as in 3.0.34.
+- RenderBox's custom effect linked with each of its three effects by the translator's own link: 7 reflections equal,
+  0 different.
+
+## 3.0.34
+
+**AIR to NIR, round 14** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.33. A sampled cube
+read by texel on both roads, through the heap's read sampler; a pipeline that asks for amplification while the plugin
+does not amplify takes the road, and so does a pipeline with no fragment function. The translator changed (capability
+bit 5, cache tag `-cr1`).
+
+### What changed
+
+- **A sampled cube read by texel** (`texturecube::read(coord, face, lod)`) read 0 on the SPIR-V road and was refused on
+  the road. Both roads now sample it at the texel's centre at the read's level, with that level explicit, through the
+  bindless heap's last sampler slot. The plugin keeps that slot for a read sampler (nearest filters, nearest level,
+  clamp to edge). Every format reads what a read gives, integers and sRGB included, and no cube's descriptor changes.
+  Test: `tex_cube_rd` (RGBA8Unorm, RGBA8Unorm_sRGB and R32Uint cubes at two levels against 2D arrays of the same bytes
+  read by texel, bit for bit).
+- **A pipeline that asks for vertex amplification while the plugin does not amplify** (the default:
+  `NVMTL_VERTEX_AMPLIFICATION` unset, no multiview pass) takes the road. Its stages are the ordinary ones on both roads
+  (the id 0, the count 1). Test: `r_amp_off`.
+- **A pipeline with no fragment function** takes the road: its vertex stage the road's, the SPIR-V road's empty fragment
+  module beside it. Test: `r_nofrag` (a depth-only pass, its depth the same bytes on both roads).
+- The test harness: `r_oob2`'s lanes that are not compared take what was read, bit for bit. Memory past a buffer's
+  length may read as a NaN, which no read equalled, so the test failed now and then. The sweep tool counts a function
+  reflected only for want of its kept buffers as asked.
+- Not changed: the kept buffers are the translator's answer (the descriptor retry), as in 3.0.32 and 3.0.33. Their exact
+  port is planned as a round of its own. Explicit imageblocks, instance acceleration structures, visible function
+  tables, real multiview, programmable sample positions, mesh and object stages stay refused, with the reason.
+
+### What ran where
+
+On the RTX 5050 (2026-11-29, macOS 26.7.3; the development plugin, this tree's NVK and translator, 3.0.32 installed;
+the four fault counters were 0 before and after every run; WindowServer logged no GPU error):
+- With the road on, 156 tests pass three times, once from the first run's caches; on the SPIR-V road, 155.
+- With corrupted outputs, every test that dispatches or draws fails on both roads.
+- Compute with buffer robustness: 90 on each road.
+- Attachments equal on both roads byte for byte: 37 render and 5 tile.
+- With `PLUGIN_RUN_NO_SPIRV=1`, only the 23 tests whose buffers are indexed with data make SPIR-V on the road.
+- Each new test fails with 3.0.32's plugin and NVK.
+- The translator's tests: 2,600 pass, and the same 26 fail as before.
+
+Offline, the AIR cache:
+- 5,929 of 10,814 functions translate with reflections equal to the translator's, 0 different.
+- No buffer the translator keeps is left unasked.
+- The refusals other than missing constants: 55.
+
+## 3.0.33
+
+**AIR to NIR, round 14, checkpoint** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.32. A
+function the road takes no longer warms SPIR-V at launch, and every pipeline or function that takes the SPIR-V road says
+why in the system log. NVK's AIR-to-NIR ABI is version 12: the plugin and NVK change together.
+
+### What changed
+
+- **No SPIR-V warm-up for a function the road takes.** On 3.0.32 a function with kept buffers and constants (RenderBox's
+  `primitive_gradient_fragment`) had its reflection refused for want of the buffers. It was translated at
+  `newFunctionWithName:constantValues:`, and every recorded SPIR-V set of it was translated in the background:
+  iconservicesagent made 27, about 6 of them needed. The road now reflects such a function: the translator's reflection
+  does not depend on the kept buffers. The function is made without the translator, and the one SPIR-V module its
+  pipeline's kept-buffer retry needs warms none of its siblings. Test: `kept-warm-run.sh` with `r_fckept_a` and
+  `r_fckept_b`.
+- An argument that exists only under a function constant was not read when the road decided which buffers to ask about.
+  Two of iconservicesagent's recorded gradient sets read, through its address, a buffer that the translator keeps
+  bounds-checked. They now ask, and read it bounds-checked through the retry.
+- **Every SPIR-V pipeline says why**: `NullMoth: SPIR-V road in <process>: <stage> <function>: <why>`, at the system
+  log's default level in release builds too, once per function per process, no shader data. Test: `spirv-log-run.sh`.
+
+### What ran where
+
+On the RTX 5050 (2026-11-29, macOS 26.7.3; the development plugin and this tree's NVK, round 12's translator, 3.0.32
+installed; the four fault counters were 0 before and after every run; WindowServer logged no GPU error):
+- With the road on, 154 tests pass three times, once from the first run's caches; on the SPIR-V road, 153.
+- With corrupted outputs, every test that dispatches or draws fails on both roads.
+- Compute with buffer robustness: 90 on each road.
+- Attachments equal on both roads byte for byte: 35 render and 5 tile.
+- With `PLUGIN_RUN_NO_SPIRV=1`, 23 tests make SPIR-V on the road: the 21 kept-buffer retries and the two new ones.
+- The warm-up, crash-marker and WindowServer marker tests pass.
+- Each new test fails with 3.0.32's plugin and NVK.
+
+## 3.0.32
+
+**AIR to NIR, round 13** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.31. A safe start
+for the road (a pipeline whose making crashed a process takes the other road; boot argument `nvairnir=0` turns the
+road off in every process); GL programs take the road with their uniform-buffer variant; linked visible functions and
+stage-in kernels are made without the translator; `[[stencil]]` export, A8Unorm attachments, `[[amplification_id]]`, a
+fragment's `[[viewport_array_index]]`, kernels with `[[stage_in]]` and a multisampled tile function's attachments take
+the road as the translator makes them; RenderBox's `primitive_custom_*` pipelines (iconservicesagent's one SPIR-V
+pipeline on 3.0.30) take the road. NVK's AIR-to-NIR ABI is version 11: the plugin and NVK change together.
+
+### What changed
+
+- **The safe start.** Every pipeline is made behind a marker file (in the shader-cache folder's `.airnir-compile/`, set
+  before and removed after, on both roads). A marker left by a process that died making that pipeline sends it to the
+  other road from then on, in every process of this build sharing that folder, and the plugin says so once. Test:
+  `crash-run.sh` (a test process killed while it makes a kernel and a render pipeline on the road; the next run makes
+  them on the SPIR-V road and says so, while other pipelines of the same functions keep the road).
+- **Boot argument `nvairnir=0`**: the accelerator publishes it (`NVAccelAirNir`) and the plugin reads it in every
+  process, sandboxed ones included; the road is then off everywhere, as with `NVMTL_AIR_NIR=0` in the settings file.
+  Nothing changes NVRAM or the installer. Test: `crash-run.sh`'s third scene (the development plugin's hook reading as
+  the boot argument).
+- **GL programs take the road** (a stage whose read-only constant buffer Apple's GL compiler names `vs_uniform_buffer`,
+  `fs_uniform_buffer` or `ANGLE_userUniforms`), with the uniform-buffer variant the SPIR-V road makes of them: the
+  buffer's 32-bit reads at known offsets from a uniform buffer, taken by a draw whose buffer holds those bytes. Over the
+  AIR cache's 397 GL functions every reflection equals the translator's, and 265 of 274 GL stages get the variant.
+  Test: `r_gluni`.
+- A function calling linked visible functions is made without the translator: deferred to its pipeline's link at once,
+  the linked function reflected by the road and translated to SPIR-V only when something needs it. Test: `vis_k`.
+- A kernel with `[[stage_in]]` is reflected by the road at `newFunctionWithName:` (before a pipeline gives its layout),
+  as the translator reflects it; the translator no longer runs for it. Test: `stage_in_k` made without the translator.
+- A fragment's `[[viewport_array_index]]` takes the road. Test: `r_vpidx`.
+- `[[stencil]]` export takes the road (the translator's lowering and the plugin's per-bit replay, ABI version 11).
+  Test: `r_stencil`.
+- A8Unorm attachments take the road (the alpha stored in every lane, as the translator's A8 variant). Test: `r_a8`.
+- `[[amplification_id]]` and `[[amplification_count]]` in a pipeline that is not amplified read 0 and 1, as the
+  translator reads them. Test: `r_amp`.
+- Kernels made with a stage-input layout take the road (the members read through the buffers' addresses, with the
+  translator's formats, step functions and refusals). Test: `stage_in_k`.
+- A multisampled tile function's attachments (`read_write texture2d_ms`) take the road. Test: `r_tile_ms_dispatch`
+  (a 4-sample tile dispatch, the same bytes on both roads).
+- RenderBox's `primitive_custom_*` pipelines drawn with pixel-coordinate samplers took the SPIR-V road ("no AIR at
+  reflection"): the draw-time variant of a pipeline whose stages are linked visible functions now takes the road.
+  Test: `r_linkpix`.
+- Still refused, with the reason: explicit imageblocks (CoreAnimation's variable blur in WindowServer among them), a
+  sampled cube read by texel (the SPIR-V road reads 0 there), instance acceleration structures, visible function tables,
+  programmable sample positions, mesh and object stages, amplified pipelines. The kept buffers of 433 cache functions
+  are still the translator's answer (the descriptor retry): the one case left where the translator runs for a pipeline
+  the road takes.
+
+### What ran where
+
+On the RTX 5050 (2026-11-28, macOS 26.7.3, the development plugin and this tree's NVK, round 12's translator, 3.0.30
+installed; the four fault counters 0 before and after every run; WindowServer logged no GPU error): with the road on
+152 tests pass twice and once from the first run's caches, on the SPIR-V road 151 twice; with corrupted outputs every
+test that dispatches or draws fails on both roads; compute with buffer robustness 90 on each road; the attachments are
+equal on both roads byte for byte (32 of 32); with `PLUGIN_RUN_NO_SPIRV=1` only the 21 tests whose buffers are indexed
+with data make SPIR-V on the road; each new test fails with 3.0.30's NVK or plugin. Offline, the AIR cache: 5,927 of
+10,814 functions translate with reflections equal to the translator's, 0 different, the refusals other than missing
+constants 58 (92 at 3.0.30); WindowServer's 179 of 211 and its 26 constant variants, CoreAnimation's and RenderBox's
+193 recorded constant sets all equal. Details: `docs/AIR-TO-NIR.md`, round 13.
+
+### The ways back
+
+| Way back | Kind | What it does |
+|---|---|---|
+| `nvairnir=0` | boot argument | Every Metal pipeline in every process is made from the translator's SPIR-V |
+| `NVMTL_AIR_NIR=0` | settings file | The same, as in 3.0.20 |
+
+## 3.0.31
+
+**AIR to NIR, round 13 checkpoint** (not released; packaged and signed for the owner's RTX 5050, not installed). On top
+of 3.0.30.
+
+### What changed
+
+- A function-constant gate the static initializer computes is reflected by the road, with the translator's value: the
+  road runs the translator's evaluation of the specialized text and asks the translator only where the two differ
+  (none found). 24 reflections at 3.0.30's boot came from the translator so. Tests: `fc_gate_on`, `fc_gate_off`,
+  `fc_gate_none`.
+- The function-constant warm-up runs on the road: the slow recorded sets of a function are made as the road's NIR
+  entries in the background, and the SPIR-V warm-up only for functions the road refuses. Test: `warm-run.sh` (a
+  recorded set is served from the warm cache).
+
+## 3.0.30
+
+**AIR to NIR, round 12** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.29. CoreAnimation's
+`fixed_*` pipelines take the road (they read function constants CoreAnimation leaves unset), and with them the
+desktop's own SPIR-V-road pipelines; more of the AIR cache takes the road as the translator makes it; a multisampled
+tile function translates. NVK's AIR-to-NIR ABI is version 10: the plugin and NVK change together.
+
+### What changed
+
+- A function constant the pipeline does not give reads 0 on the road, as the translator reads it (and
+  `is_function_constant_defined` false): CoreAnimation's `fixed_vert_*_gen` vertex functions and their pipelines,
+  which went to the SPIR-V road on the desktop, take the road. Tests: `r_fcopt`, `r_fcopt_gen`; `r_fcin_missing`,
+  `fc_refuse`, `fc_kernel_c`, `fc_kernel_none`, `fc_texture_none` (refused before) take the road.
+- The road decides itself which buffers the translator keeps bounds-checked, when it is sure of the translator's
+  answer (ABI version 10); otherwise it asks the translator's module as before. Over the AIR cache it decides 3 of 433,
+  all as the translator; those translate in 0.4 to 1 ms instead of 3 to 16 ms.
+- On the road, as the translator makes them: `read_write` cube textures and written cube arrays; run-time choices of
+  texture handles (a select or a phi, a null texture against an argument); a null `texture_buffer`; a texture handle
+  held as an integer (SceneKit's lighting fragments). Tests: `tex_cube_rwk`, `tex_cube_arrw`, `tex_choice`,
+  `tex_choice_null`, `tex_null_tbuf`.
+- **Fixed on both roads (translator): a multisampled tile function that loops over its samples could not be made**
+  (`newFunctionWithName` gave nothing). It and its tile pipeline are made now. Test: `r_tile_ms`.
+- Still refused, with the reason: explicit imageblocks, kernels with `stage_in`, a sampled cube read by texel (the
+  SPIR-V road reads 0 there), a multisampled tile function's attachments on the road.
+- Not found: System Information's crash on 3.0.29 (17:25Z on 2026-11-28, NAK's legalize pass reading an instruction
+  whose memory another owner had zeroed, on the SPIR-V road). Every reproduction offline, AddressSanitizer builds of
+  the plugin and NVK included, came out clean. Since 3.0.30 CoreAnimation's pipelines in that path take the road.
+
+### What ran where
+
+On the RTX 5050 (2026-11-28, macOS 26.7.3, the development plugin and this tree's NVK and translator, 3.0.29
+installed; the four fault counters 0 before and after every run): with the road on 141 tests pass twice and once from
+the first run's caches (135 on the road), on the SPIR-V road 140 pass twice; with corrupted outputs every test that
+dispatches or draws fails on both roads; compute with buffer robustness 85 on each road; the attachments are equal on
+both roads byte for byte (19 of 19, the tile tests' 4); each new test fails with 3.0.29's NVK (or translator). Offline,
+the AIR cache: 5,919 of 10,814 functions translate with reflections equal to the translator's, 0 different;
+WindowServer's 179 of 211 as before. The translator's tests: the same 26 failures as round 11's tree. Details:
+`docs/AIR-TO-NIR.md`, round 12.
+
+### The ways back
+
+| Way back | Kind | What it does |
+|---|---|---|
+| `NVMTL_AIR_NIR=0` | settings file | Every compute and render pipeline is made from the translator's SPIR-V, as in 3.0.20 |
+| `NVMTL_TILE_SHADING` unset (the default) | environment | A tile pipeline is refused with its reason, as before 3.0.29 |
+
+## 3.0.29
+
+**AIR to NIR, round 11 continued** (not released; packaged and signed for the owner's RTX 5050). On top of 3.0.28, which
+was never installed: one package with all of round 11. Tile functions run, on both roads, and their kernel takes the
+road; a fragment that reads `[[sample_id]]` is shaded per sample on the road; null textures and more of the AIR
+cache's calls take the road as the translator makes them. NVK's AIR-to-NIR ABI is version 9: the plugin and NVK change
+together.
+
+### What changed
+
+- Null textures (`texture2d<float>()`, MPS's and RenderBox's `air.get_null_texture_*`) take the road (NVK's frontend,
+  ABI version 9): the translator's placeholder image, at the texture binding it lands on (often an argument's own), and
+  `is_null_texture` as the translator answers it. Tests: `tex_null`, `tex_null_tb`.
+- **Fixed on both roads: a tile function (`NVMTL_TILE_SHADING=1`) changed nothing** - its colour attachments, made with
+  render-target usage only as Metal allows, were bound to the dummy; that dispatch now gives them storage twins. Its
+  compute kernel (the translator's rewrite) now takes the road. A multisampled tile function that loops over its
+  samples is still refused by the translator's library path (both roads). Test: `r_tile`.
+- **Fixed on the road: a fragment reading `[[sample_id]]` or a sample-interpolated varying ran once per pixel**; it
+  is now shaded per sample, as the SPIR-V road's module is.
+- On the road, as the translator makes them: `simd_shuffle_and_fill_down/up` with a cluster width, the quad-group
+  builtins and `quadgroups_per_threadgroup`, the SIMD-group width call; `mad_sat` on 32-bit scalars; depth gathers
+  (2D, 2D array); `depth2d_ms` and `depth2d_ms_array` reads and queries; write-only `texturecube`s (a 2D-array image
+  written at the face); rgb565 packing; a sample with a bias in a vertex or kernel function (level 0, as the
+  translator). The frontend now refuses what the translator refuses there (a vector `mad_sat`, a depth
+  texture's array-size query). Tests: `simd_fill`, `mad_sat`, `mad_sat_v`, `tex_gather_depth`, `tex_depth_ms`,
+  `tex_depth_asize`, `tex_cube_write`, `pack565`, `sample_bias_k`.
+- Still refused, with the reason: explicit imageblocks (the translator's cell staging), sampled and `read_write` cube
+  reads, written cube arrays, a null `texture_buffer`, run-time choices of handles.
+
+### What ran where
+
+On the RTX 5050 (2026-11-28, macOS 26.7.3, the development plugin and this tree's NVK and translator, 3.0.27
+installed; the four fault counters 0 before and after every run): with the road on 133 tests pass twice and once
+from the first run's caches (123 on the road), on the SPIR-V road 132 pass twice; with corrupted outputs every test that
+dispatches or draws fails on both roads; compute with buffer robustness 79 on each road; the attachments are equal on
+both roads byte for byte (19 of 19, `r_tile`'s three); each new test fails with 3.0.27's plugin and NVK on the road
+(`r_tile` on both roads). Offline, the AIR cache: 5,910 of 10,814 functions translate with reflections equal to the
+translator's, 0 different; WindowServer's 179 of 211 as before. Details: `docs/AIR-TO-NIR.md`, round 11.
+
+### The ways back
+
+| Way back | Kind | What it does |
+|---|---|---|
+| `NVMTL_AIR_NIR=0` | settings file | Every compute and render pipeline is made from the translator's SPIR-V, as in 3.0.20 |
+| `NVMTL_TILE_SHADING` unset (the default) | environment | A tile pipeline is refused with its reason, as before 3.0.29 |
+
+## 3.0.28
+
+**AIR to NIR, round 11** (not released; packaged and signed for the owner's RTX 5050, not installed). On top of 3.0.27.
+Buffers the translator keeps bounds-checked are bound where Metal binds them, unbound bindings no longer share one
+dummy, and run-time arrays of `texture_buffer`s read their elements, on both roads; more of the translator's buffer
+forms take the road.
+
+### What changed
+
+- **Fixed on both roads: a buffer the translator keeps bounds-checked, bound at an offset below 16 bytes, read the
+  plugin's shared dummy** instead of the buffer. NVK gives the plugin's instance 4-byte storage-buffer offsets
+  (`nvk_ssbo_align_4b`), the plugin binds such a buffer where Metal binds it, and what its accesses promise is checked by
+  the align guard as a device buffer's.
+- **Fixed on both roads: unbound bindings shared one dummy**, so a draw writing through one changed what another read.
+  An unbound storage buffer of a bounds-checked pipeline is now a null descriptor (reads 0, stores dropped:
+  `VK_EXT_robustness2`'s `nullDescriptor`); every other writable dummy has a buffer of its own.
+- **Fixed on both roads: arrays of `texture_buffer`s indexed at run time** read zeros on the SPIR-V road (and were
+  refused on the road). Both read and write the element through the bindless heap's texel buffers, at the slot the
+  per-draw table now holds for a bound texture buffer.
+- On the road: the translator's raw form of a kept buffer (stores guarded against offsets past 4 GiB, guarded the same
+  way) and kept arrays of structs of mixed scalar widths (each value as itself, 64-bit members whole).
+- Unchanged, with the reason: raster order groups stay unordered on both roads (NVK has no fragment shader interlock);
+  null textures and imageblocks stay refused.
+- Tests (`tools/air-nir`): `r_oob_misaligned` (Metal's data now), `r_dummy_rw`, `r_kept_mixed`, `r_kept_guarded`
+  (render), `tex_tbarray` (compute, on the road); `plugin_run` can dispatch a kernel before a draw.
+
+### What ran where
+
+On the RTX 5050 (2026-11-28, the development plugin and this tree's NVK and translator, 3.0.27 installed; the four
+fault counters 0 before and after every run): with the road on 122 tests pass twice and once warm (114 on the road), on
+the SPIR-V road 121 twice; with corrupted outputs every test that dispatches or draws fails; the new tests fail on both
+roads with 3.0.27's plugin, NVK and translator. The translator's tests: 2,599 pass, the same 26 fail as at 941c6185.
+Offline, the AIR cache 5,893 of 10,814 equal, 0 different; WindowServer 179 of 211.
+
+### The ways back
+
+| Way back | Kind | What it does |
+|---|---|---|
+| `NVMTL_AIR_NIR=0` | settings file | Every compute and render pipeline is made from the translator's SPIR-V, as in 3.0.20 |
+
+## 3.0.21 to 3.0.27
+
+AIR to NIR, phases 1 to 4 and rounds 6 to 10: packaged and signed for testing on the owner's RTX 5050, not released.
+3.0.28 and 3.0.29 carry all of it.
+
+### AIR to NIR, round 10: tessellation, raster order groups, dual-source blending, minimum-LOD clamps, kept buffers
+
+- **Post-tessellation vertex functions take the road** (NVK's AIR-to-NIR frontend, ABI version 8): the frontend makes
+  the tessellation evaluation stage the plugin's tessellation path makes of the translator's module (control points,
+  patch inputs, the instance and the patch id where the plugin's control stage writes them, the spacing and vertex
+  order it sets, the same reflection), and the plugin builds its control and vertex stages from what that stage reads.
+  All 223 of the AIR cache (SceneKit's) translate.
+- **Fixed on both roads: a sample's minimum-LOD clamp was dropped** unless the sample had gradients: `bias(b)` with
+  `min_lod_clamp(c)` read levels below c (D3DMetal's converted shaders carry one on every sample). With the device's
+  `shaderResourceMinLod`, now enabled, the translator and the frontend apply it (an implicit level's `MinLod`, an
+  explicit level raised to it).
+- Dual-source blending (`[[color(0), index(1)]]`), raster order groups on colour inputs, textures and buffers (bound as
+  the translator binds them, without interlock: WindowServer's `inplace_copy` fragments), bicubic samples (the
+  translator's sixteen-texel emulation), and stores and 64-bit values in the buffers the translator keeps bounds-checked
+  (in the form its module has them, read off the module), argument buffers so kept among them, take the road.
+- Still refused, with the reason: imageblocks (tile functions, the translator's cell staging), MPS's null textures,
+  `texture_buffer` arrays indexed at run time (which the SPIR-V road reads wrongly).
+- Tests (`tools/air-nir`): `r_tess_quad`, `r_tess_pow2`, `r_tess_fodd`, `r_tess_feven`, `r_tess_ccw`, `r_tess_tri`,
+  `r_rog`, `r_dual`, `r_minlod`, `r_kept`, `r_oob_misaligned` (render), `tex_bicubic`, `tex_tbarray` (compute); a test
+  can require the road (`road`, `MUST_ROAD`); `plugin_run` draws patches. The AIR-cache sweep: 5,893 functions
+  translate (5,636), every reflection equal to the translator's; WindowServer's functions on disk: 179 of 211 (177).
+
+### AIR to NIR, round 9: argument buffers, bounds-checked buffers, pixel-coordinate samples, written texture arrays
+
+- **Fixed: Terminal's GPU fault on 3.0.25** (Xid 31, one channel rebuilt): the helper invocations of QuartzCore's
+  glyph blit read bytes before its buffer on the AIR-to-NIR road, where the SPIR-V road's helper invocations return at
+  the entry. The frontend now returns them the same way, for the same fragments.
+- **Argument buffers take the road** (NVK's AIR-to-NIR frontend, ABI version 7), in kernels, vertex and fragment
+  functions: textures, samplers and buffers read from them as the translator reads them (the bindless heap by the
+  resource ID's slot, the per-draw slots of the fields it binds, the same reflection); the plugin binds the per-draw
+  slots the frontend names. Fixed on both roads: an argument buffer's `texture_buffer` was bound as an image, and
+  element 1 of a written texture array in an argument buffer was lost.
+- **A buffer the translator keeps bounds-checked is read through its descriptor on the road too**: a vertex or fragment
+  function that indexes a buffer with a value read from memory is asked for again with the buffers the translator's
+  module keeps as descriptors, which the road then reads with the same bounds checks (a read past the end gives 0).
+  Before, 30 functions of the AIR cache (Apple's GL programs) read such a buffer unchecked on the road.
+- **Pixel-coordinate samples** follow the translator exactly: its fetch emulation for every linear sample but a 2D
+  clamp-to-edge one at level 0 (a fragment's implicit level, depth textures, gathers and offsets no longer use the
+  hardware filter on the road), every address mode and dimension, refusals where the translator refuses.
+- **Fixed: written texture arrays lost every element but the first** (SPIR-V road, since round 8): each known element
+  is its own binding now, and one chosen at run time is read through the storage heap; the road does the same.
+- **Fixed on the SPIR-V road**: `fma` is fused as Metal's is; `asin` and `acos` are computed through `atan2`, not
+  GLSL's ~1e-4 approximations; a sample offset known only at run time is converted signed; the align guard sees the
+  buffers the lowering keeps as descriptors, and a kernel's SAFE build reads every buffer through its address. The
+  five tests that failed on the SPIR-V road since round 4 pass.
+- MPS's batch copy kernels with an `array_ref` of textures take the road.
+- **Fixed: an argument buffer's sampler could read another sampler's state** (both roads): when the last sampler
+  object of a state was released, its VkSampler was destroyed under the bindless heap slot that still named it, and a
+  sampler of another state made later at the same handle was given that slot. The heap now keeps each sampler it
+  places.
+- Tests (`tools/air-nir`): `ab_kernel`, `ab_encoder`, `oob_kernel`, `tex_pixmodes`, `tex_pixwrap`, `tex_pixborder`,
+  `tex_warrays`, `tex_aref`, `ib_refuse` (compute); `r_argbuf`, `r_argbuf_data`, `r_rleblit_helpers`,
+  `r_qcblit_helpers`, `r_oob2`, `r_oob_nospace`, `r_bsearch`, `r_pixfrag`, `r_fcin_missing`, `r_argbuf_reuse` (render). The AIR-cache
+  sweep: 5,636 functions translate (5,559), every reflection equal to the translator's; WindowServer's functions on
+  disk: 177 of 211 (173).
+
+### AIR to NIR, round 8: framebuffer fetch on the road, linked samplers, arrays of textures
+
+- **Framebuffer fetch takes the road** (NVK's AIR-to-NIR frontend, ABI version 6): a fragment function's `[[color(n)]]`
+  inputs are read as the translator reads them, an input attachment at set 3, binding 192 + n, read once at the entry,
+  and the road's pipeline gets the SPIR-V road's set 3 and fetch masks, so a draw binds the pass's colour views (the
+  dummy image's zeros with fetch off, WindowServer's default) and splits as before. Core Animation's and RenderBox's
+  fragments read their attachments: 161 of the 209 refusals the desktop's processes cached on 3.0.24. Fetch emulated by
+  copies (`NVMTL_FETCH_COPY=1`) stays on the SPIR-V road.
+- **Fixed: a fragment linked with a visible function sampled with the wrong constexpr sampler** (SPIR-V road): RenderBox's
+  `custom_effect_fragment` and the effect linked into it (`custom_fn`) each name their constexpr sampler
+  `@__air_sampler_state`, with different states; the translator's linker kept both definitions under one name and the
+  fragment sampled with the effect's (repeat for clamp-to-zero in `r_linksamp`), and a linked function's own constexpr
+  samplers were bound nowhere. The linker now renames a dependency's local global the module already defines
+  differently, and lists the dependency's constexpr samplers; a pipeline binds the samplers of the stages it is built
+  from. Those pipelines now also take the road (the frontend refused the text; it also drops the repeated function
+  declarations the linker leaves).
+- Arrays of textures (`array<texture2d<T>, N>`): an element by a known index is that texture's own binding, a sampled
+  one chosen at run time is read through the bindless heap as the translator reads it. Texture calls through a choice of
+  argument handles that known branches decide (Apple's GL `__main`, Minecraft's) take the road. Argument indices from
+  function constants already did with their values (`fc_argindex`). Argument buffers stay on the SPIR-V road.
+- Tests (`tools/air-nir`): `r_fetch`, `r_fetch_mrt`, `r_fetch_noatt`, `r_linksamp`, `r_handlechoice` (render),
+  `tex_arrays`, `fc_argindex` (compute). The AIR-cache sweep: 5,559 functions translate (5,517), every reflection equal
+  to the translator's; WindowServer's functions on disk: 173 of 211 (166).
+
+### AIR to NIR, round 7: Terminal's GPU fault, a per-process fallback, WindowServer on the road
+
+- **Fixed: Terminal's window stopped drawing on 3.0.21 to 3.0.23** (Xid 31, three channel rebuilds, then the device
+  lost). Its one pipeline on the road is QuartzCore's `buffer_image_blit_vert_lpf` / `buffer_image_blit_frag_lpf`,
+  whose fragment reads one byte at `int(x + offset + y * bpr)`. NVK's AIR-to-NIR frontend lowered float-to-integer
+  conversions to NIR's bare `f2i`/`f2u`, and NAK's F2I gives `0x80000000` for a NaN: the read went 2 GiB below the
+  buffer. Metal, and the translator (`finalize.rs` `metal_nan_to_zero_conversions`), give 0. Every `air.convert` from
+  a float and LLVM's `fptosi`/`fptoui` now select 0 for a NaN (`nvk/air/nvk_air_to_nir.c` `air_f2int`).
+- **The frontend matches the translator's other Metal rewrites**: `isnan`, `isinf` and `isfinite` keep NaN and
+  infinities (the builder's fast math let NIR fold `x != x` to false); precise `fmin`, `fmax`, `min`, `max`,
+  `clamp`, `fmin3`, `fmax3`, `fmedian3` and `llvm.minnum`/`maxnum` are NaN-aware (GLSL's NMin/NMax/NClamp); `round`
+  is Metal's (half away from zero by the truncation and its remainder: `sign(x) * floor(|x| + 0.5)` rounded
+  0.49999997 to 1); `pow` has C's special values (a negative base with an integer exponent, +-1 to an infinite power,
+  `x^0`); a float narrowed to a half is exact. A vertex or fragment function that indexes a buffer holding an array
+  with a value read from memory or a texture takes the SPIR-V road, where that buffer stays a bounds-checked
+  descriptor (a read past its end gives 0 there; through its address it would fault the GPU).
+- **A GPU fault turns the road off in the process that had it** (`plugin/NVMTLAirNir.m` `nvmtl_air_nir_gpu_fault`):
+  when a channel rebuild drops a command buffer, or the device is lost, in a process that made a pipeline on the road,
+  new pipelines and variants take the SPIR-V road, the road's render pipelines draw as their SPIR-V twins from their
+  next bind and its compute pipelines dispatch as theirs, and the process name goes on a list in the plugin's
+  shader-cache folder (`airnir-off-<build>.txt`), so its next launches start on the SPIR-V road while this driver
+  build is installed; a new build forgets the list. Said once in the system log (`AIR to NIR off in <process> from
+  now on`). `NVMTL_AIR_NIR=0` stays the one way out.
+- **WindowServer takes the road** (Isaac's choice of 2026-11-27, with automatic fallback): besides the per-process
+  fallback, its plugin sets a crash marker in its own cache folder before its first pipeline on the road and clears it
+  after a clean minute; a start that finds the marker puts WindowServer on the fallback list, so that start and the
+  rest of the driver build stay on the SPIR-V road.
+- Tests (`tools/air-nir`): `conv_edge`, `minmax_nan`, `round_edge`, `pow_edge`, `narrow_exact` (compute, both roads),
+  `r_rleblit`, `r_rleblit8`, `r_rleblit_nan`, `r_qcblit`, `r_qcblit8`, `r_qcblit8m` (the blit, QuartzCore's own AIR
+  with `PLUGIN_RUN_EXTRA_AIR`), `r_oob` (must take the SPIR-V road); `fallback` and `fallback_next` (a fault NVK's test
+  hook injects: `NVK_FAULT_INJECT=mmu:6:plugin_run`), `ws_marker`, `ws_marker_crash`, `ws_marker_next`
+  (`NVK_FAULT_INJECT=ws:2:plugin_run`, a development plugin only, runs WindowServer's marker logic in the harness).
+
+### AIR to NIR, round 6: the refusals real functions hit next
+
+- **NVK's AIR-to-NIR frontend takes more of what real processes make**: a buffer whose metadata names no address
+  space (the GL-to-Metal compiler's: the pointer type says it, as the translator reads it; 431 of the 475 such
+  functions of the AIR cache now translate, most of the rest sample through a phi of two texture handles), a stage input that
+  exists only under a function constant (the request's values say whether it does), a sample of an integer texture
+  (through a constexpr sampler, the translator's nearest fetch by address mode; through an argument sampler, the
+  hardware's), a multisampled texture read by sample with its size and sample count, `pack`/`unpack` of `unorm4x8`,
+  `snorm4x8`, `unorm2x16`, `snorm2x16` and `half2x16`, and `ldexp`.
+- A text module that defines a global twice with the same type and initializer (two linked modules'
+  `@__air_sampler_state`, 4 of the 3.0.22 boot's cached refusals) has the repeat dropped before LLVM parses it; one
+  defined twice differently is refused by name.
+- **Fixed**: a constexpr sampler whose state is one `i64` (an older module's) got the first word's low half as its
+  LOD bias in the frontend's reflection; its second word is 0, as the translator reads it.
+- The frontend gives no reflection for a function whose function-constant gate the static initializer computes where
+  the translator's text evaluation of it may differ (`is_function_constant_defined` of a given constant, a branch): the
+  plugin asks the translator for it.
+- Tests: `tex_intsample`, `pack`, `tex_ms`, `r_nospace` and `r_fcin` (`tools/air-nir`), on both roads. Over the AIR
+  cache the frontend translates 5,517 functions (5,001 in round 5), every reflection equal to the translator's.
+- WindowServer (its road stays off): of its 211 functions on disk (SkyLight's and QuartzCore's metallibs) run offline
+  in a normal process, 166 translate with reflections equal to the translator's; docs/AIR-TO-NIR.md has the refusals.
+
+### AIR to NIR, phase 4: functions made without the translator
+
+- **`newFunctionWithName:` (and its function-constant, completion-handler and descriptor variants) asks NVK's AIR-to-NIR
+  frontend first** (`plugin/NVMTLAirNir.m`, `nvmtl_air_nir_lazy`): a kernel, vertex or fragment function it translates
+  and reflects is made with the frontend's reflection and no SPIR-V, and the translator runs only the first time
+  something needs SPIR-V of it (a pipeline or variant that takes the SPIR-V road, a rewrite of that road's), then exactly
+  as `newFunctionWithName:` would have run it (`nvmtl_function_spirv`). Every other function is made as before, and so
+  is every function with `NVMTL_AIR_NIR=0`, in WindowServer, with an application profile and in the check run. Through
+  the plugin on the RTX 5050: a kernel's function and pipeline in 2.3 ms instead of 7.2 (median of 42), a render
+  pipeline's two functions and pipeline in 3.0 ms instead of 6.8 (median of 14); 75 of the tests' 80 functions skip the
+  translator, one is translated later. The count is logged once per process (`functions in <process>: ...`).
+- **The frontend gives the function's reflection** (request and result version 5, `NVMTL_AIR_NIR_REFLECT`): the
+  bindings, varyings, vertex attributes and default threadgroup size the plugin reads, in the translator's form, read
+  from the same metadata by the translator's rules. Every reader of the reflection (arguments, constexpr samplers,
+  embedded resources, the hazard model, the GL check, the varyings' link) takes the function's own. Kept in the shader
+  cache (stage `nrf1`). `NVMTL_AIR_NIR_REFL_CHECK=1` (development plugins only) makes every function as before and
+  compares the two reflections key by key in the log; equal for all 70 functions of the tests the frontend translates.
+  `tools/air-nir/airsweep.c --reflect` and `sweep.py --reflect` compare them over an AIR cache (vertex and fragment
+  functions too).
+- **Pixel-coordinate argument samplers stay on the road**: the state a dispatch or draw binds goes into the request
+  (`NVMTL_AIR_NIR_SAMPLER_STATES`), so their compute and render variants are the frontend's (`tex_argpixel`,
+  `r_argpixel`). NVK exports its frontend's version (`nvmtl_air_nir_version_v1`); with an older NVK the plugin keeps the
+  translator at `newFunctionWithName:` and those variants on the SPIR-V road, which an older NVK would sample wrongly.
+- **Fixed: the 3.0.21 render road crashed** (SIGSEGV in the frontend, inside `newRenderPipelineStateWithDescriptor:`)
+  on a fragment function that tests a texture for null through `ptrtoint` of its handle, as two SceneKit fragments of the
+  AIR cache do; a texture or sampler handle used as a plain value is refused now, and such a pipeline takes the SPIR-V
+  road.
+- The frontend now takes an output that exists only under a function constant (the request's values say whether it
+  does), a colour output whose index is an expression of function constants or has no index operand (`r_fcout`), and
+  the translator's linker no longer defines a global twice when a linked module defines it with the same line (LLVM,
+  which the frontend parses the text with, refused such a module; nothing the translator reads changes).
+
+- **Every render pipeline is asked of NVK's AIR-to-NIR frontend first** (`plugin/NVMTLAirNir.m`): both stages' AIR, their
+  function-constant values and their varyings' Locations go to the frontend, and the pipeline is made from the two NIR
+  shaders with the SPIR-V road's layout, render pass, vertex input and state (`nvmtl_vk_pipeline_create_nir`; the state
+  is now one function both roads call). The varyings take the Locations the translator's reflection gives them, a
+  fragment input's moved onto the vertex output of the same name by the remap the SPIR-V road applies to its module
+  (`nvmtl_varying_remap`, now shared). The SPIR-V road stays the fallback, exactly as before, for a pipeline with a
+  stage the frontend refuses, one with no fragment function or a stage without AIR, one that needs a SPIR-V rewrite of
+  its stages (A8 targets, vertex amplification, tessellation, the GL uniform buffer, framebuffer fetch, stencil
+  export, programmable sample positions, a stage-in rewrite, an application-profile edit, `NVMTL_BDA_PROBE_FILE`) and
+  one NVK will not make; the reason is logged once per pipeline, and the render roads are counted apart from compute.
+  Each stage is a `nir1` entry of the shader cache, keyed also by its stage, its varyings and the vertex descriptor.
+  `NVMTL_AIR_NIR=0` keeps render pipelines on the SPIR-V road too.
+- The frontend (request and result version 4) reads vertex and fragment functions: stage_in attributes at the vertex
+  descriptor's Locations, the vertex and instance builtins, position, point size, clip distances, layer and viewport
+  outputs, varyings by user semantic with their interpolation, the fragment builtins (position, front_facing,
+  point_coord, sample_id, sample mask), colour outputs of any type, depth with its qualifier, sample mask out,
+  `discard_fragment` (a demote), `[[early_fragment_tests]]`, sampling at the level the derivatives give, derivatives;
+  a fragment stage's resources in set 1. Post-tessellation, mesh and object functions, imageblocks, raster order
+  groups, framebuffer fetch inputs, stencil export, dual-source outputs, `[[primitive_id]]`, `[[barycentric_coord]]`
+  and vertex amplification are refused with a message.
+- **Proven through the plugin without installing it** (`tools/air-nir/metal-render`, `render_tests.h`, `plugin_run`):
+  14 vertex and fragment pairs drawn offscreen and checked per pixel on the RTX 5050. On the road 13 take it and pass
+  and the one the frontend must refuse (`[[primitive_id]]`) takes the SPIR-V road and passes; with `NVMTL_AIR_NIR=0`
+  all 14 pass; with corrupted read-backs all 14 fail. Pipeline creation median 2.7 ms on the road and 2.8 ms on the
+  SPIR-V road (whose translator runs when the functions are made, on either road), 1.9 ms from the shader cache; the
+  GPU time of a draw the same on both. The 46 compute tests give what they gave in round 3; the fault counters stayed
+  at 0. Details in `docs/AIR-TO-NIR.md`.
+- The align guard through the plugin (`align_misaligned`): with a kernel's float4 buffers at offsets 4 and 8 the road
+  runs the frontend's `ALIGN4` build and the result is exact. The SPIR-V road gives a wrong result for that dispatch,
+  as the plugin before round 3 did: its guard does not see that kernel's promise (not changed here). The constexpr
+  samplers' state words the frontend reads are the translator's reflection's for every test that has one; the plugin
+  logs the comparison once per function.
+- `tools/test_air_nir_plugin.py`: the render road's contract (asked first, after the multiview variants, the SPIR-V
+  road unchanged otherwise; no stage the SPIR-V road rewrites; robustness, `ALIGN4` and varyings in the requests and
+  the key; one remap for both roads; a fragment stage in set 1), each with a control; `.c`: the version-4 layout.
+
+### AIR to NIR, phase 2: the plugin makes compute pipelines from NIR
+
+- **Every compute pipeline is asked of NVK's AIR-to-NIR frontend first** (`plugin/NVMTLAirNir.m`): the kernel's AIR as
+  the plugin keeps it, its function-constant values, its default threadgroup size and the threadgroup-memory lengths
+  go to `nvmtl_air_to_nir_v1`, and the pipeline is made from the NIR with the layout every compute pipeline has and
+  the descriptor masks the result gives. The translator's SPIR-V stays the fallback, exactly as before, for a kernel
+  the frontend refuses (an incomplete function-constant set among them), one NVK will not make a pipeline of, one whose
+  constexpr samplers would not sit where the translator's reflection binds them, the translator's own rewrites (mesh,
+  object, tile and stage-in kernels), a dispatch with a pixel-coordinate argument sampler and a threadgroup size over
+  the per-dimension limit; the reason is logged once per function, and the count of pipelines on each road at every
+  power of two. Threadgroup-size variants are copies of the NIR, threadgroup-memory variants and the align guard's
+  build are translated again; the result and the serialized NIR are kept in the shader cache (stage `nir1`).
+- **`NVMTL_AIR_NIR=0`** (the environment or the settings file) keeps every compute pipeline on the SPIR-V road, as in
+  3.0.20 (`tools/switches.tsv`, `docs/SWITCHES.md`). The road is off in WindowServer for now, and with an NVK that
+  has no frontend or that the plugin reached through the loader.
+- The frontend (request version 3): text IR, the translator's default length for a threadgroup argument the request
+  leaves at 0, the robustness the plugin makes compute pipelines with, a build with no buffer access promising more
+  than 4 bytes, the largest promise in the result; exports to copy a shader for another threadgroup size and to
+  serialize and read one back. A refusal of a text module no longer frees its buffer twice.
+- **Proven through the plugin without installing it** (`tools/air-nir/plugin-run.sh`, `plugin_run.m`; the tests now in
+  `airrun_tests.h`, shared with `airrun.c`): a development build of the plugin, opened in a normal process with a build
+  of NVK, on the RTX 5050. All 42 tests that dispatch take the road and pass, the four the frontend must refuse take
+  the SPIR-V road; with `NVMTL_AIR_NIR=0` 38 pass, and the four that fail fail the same way with the plugin of the
+  commit before. Pipeline creation median 2.2 ms on the road and 6.9 ms on the SPIR-V road (translator included); the
+  dispatches' GPU time median 7.9 and 9.5 us; the fault counters stayed at 0. The function is still translated to
+  SPIR-V when it is made, so this phase does not yet save the translator's time. Details in `docs/AIR-TO-NIR.md`.
+- `tools/test_air_nir_plugin.py`, `.c` (new host tests): the switch, the masks, the sizes, the constexpr-sampler
+  check, the cache entry, the fallback and the exports, each with a control. `tools/switches.tsv` now also lists the
+  frontend's three diagnostics and `NVK_CRATE_CACHE`, which rounds 1 and 2 had left out.
+
+### AIR to NIR, phase 1: compute kernels without SPIR-V
+
+- **NVK reads Metal AIR itself** (`nvk/air/nvk_air_to_nir.c`, added to NVK's build by `nvk/nvk-air-nir.patch`, last
+  in the 3.0 chain). It exports `nvmtl_air_to_nir_v1`: given a compute kernel's bitcode, it opens the LLVM library the
+  request names (the plugin's `air-runtime`; NVK still links no LLVM), and builds the kernel's NIR directly, for the
+  plugin to pass to `vkCreateComputePipelines` in `VkPipelineShaderStageNirCreateInfoMESA`. The result binds its
+  buffers and grid as the translator's kernels do (`nvk/air/nvmtl_air_nir_abi.h`). What it translates and what it
+  refuses, and the later phases, are in `docs/AIR-TO-NIR.md`.
+- Nothing calls it yet: the plugin translates every kernel to SPIR-V as before, so the driver behaves as 3.0.20.
+- `tools/air-nir/run.sh` (new): the frontend and NAK on Linux, on Mesa's nouveau drm-shim as an RTX 5050. Of the 62
+  kernels it takes (its two fixtures and the translator's), 48 compile to shader model 120 code and 14 are refused
+  with a reason (ray tracing, a function pointer, a select between a constant table and a buffer); none fails.
+- **Run on the card** (`tools/air-nir/run-mac.sh`, `airrun.c`, kernels in `tools/air-nir/metal`): 29 tests of
+  Metal kernels compiled with Apple's compiler, translated by the frontend and dispatched on the RTX 5050 through a
+  build of NVK opened directly, each result compared with a reference computed on the CPU; all pass, and NVRM's fault
+  counters stayed at 0. It found two bugs the Linux test could not: `any()` of a bool vector was translated as
+  `all()`, and `hadd`/`rhadd` (and `isnormal`) reached NAK as operations it has no instruction for, a compiler panic.
+- The frontend now also translates SIMD-group and quad functions, structures and arrays held as values, calls
+  Apple's compiler left un-inlined (every callee is inlined), arguments guarded by a function constant, and the
+  second operand Apple's `air.clz`/`air.ctz` carry. `tools/air-nir/sweep.py` (`airsweep.c`) runs every compute kernel
+  of the plugin's AIR cache through it and NAK without dispatching: on this Mac 699 of 8273 give a
+  pipeline, none fails or crashes, the rest are refused with a reason (textures above all). It found that a kernel
+  reading a function constant was compiled as if the constant were 0 (the frontend took the placeholder global's
+  initializer for its value): such kernels are refused now, until the request carries the values.
+- **Function constants and textures** (round 2 on the card): the request (version 2) carries the function's
+  function-constant values as the plugin hands them to the translator, and the frontend folds them in, running the
+  module's static initializer itself; textures and samplers use the bands the translator's kernels bind (sampled
+  32 + n, storage 480 + n without a format, samplers 160 + n, constexpr samplers at the slots the translator's
+  reflection gives them, listed in the result with their state). 18 new tests (reads, writes, sampling with levels,
+  gradients, offsets, gathers, cube, array, 3D, texel buffers, depth compare, pixel-coordinate samplers, sizes,
+  fences; two value sets of one kernel) pass on the RTX 5050, 47 in all. Of the plugin's 8273 cached compute
+  kernels, 3481 now give a pipeline (699 after round 1); 4555 of the rest read function constants the cache holds no
+  values for, and the 13 sets the plugin recorded all compile.
+- `build/build_nvk.sh`: `NVK_CRATE_CACHE` names a folder of Rust crates an earlier build fetched, copied into the
+  fresh Mesa tree so meson downloads nothing (it still checks each against Mesa's wrap hashes).
+
 ## 3.0.20
 
 **Release 2 of this fork** (pre-release; release 1 was 3.0.2). On top of 3.0.19. In NVAccel, while a program reads a

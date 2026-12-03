@@ -953,7 +953,13 @@ static void nvmtl_gsub_ahead_pass1(void) {
             return YES;
         }
         uint64_t have = ((uint64_t(*)(id,SEL))objc_msgSend)(part->waitEvent,@selector(signaledValue));
-        if (have < part->value) { @synchronized ([NVMTLCommandBuffer class]) { part->claimed = NO; } return NO; }
+        if (have < part->value) {
+            @synchronized ([NVMTLCommandBuffer class]) { part->claimed = NO; }
+            // a shared event another process may signal: its listener pumps this process when the value comes
+            if ([part->waitEvent respondsToSelector:@selector(nvmtlWakeWhen:)])
+                ((void(*)(id,SEL,uint64_t))objc_msgSend)(part->waitEvent, @selector(nvmtlWakeWhen:), part->value);
+            return NO;
+        }
     }
     if (!ahead && part->commands.cb && !part->encoders && !part->resources.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
         [self nvmtlMarkScheduled];

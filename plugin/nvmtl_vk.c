@@ -164,6 +164,8 @@ static PFN_vkGetCalibratedTimestampsEXT pvkGetCalibratedTimestampsEXT;
 static nvmtl_gpu_clock g_gpu_clock;
 static char g_name[256];
 static VkPhysicalDeviceLimits g_lim;
+static uint32_t g_ssbo_align = 16;   /* the device's minStorageBufferOffsetAlignment (16, or 4 with NVK's nvk_ssbo_align_4b) */
+static int g_null_desc;              /* VK_EXT_robustness2 nullDescriptor enabled */
 static uint32_t g_sm_count;
 static _Atomic int g_state;
 /* device-loss bookkeeping (nvmtl_vk_note_loss) */
@@ -484,6 +486,7 @@ static int g_indep;
 static int g_a2one;
 static int g_depth_bounds;   /* the depthBounds feature: Metal's setDepthTestMinBound:maxBound: */
 static int g_dual;
+static int g_min_lod;   // shaderResourceMinLod: a sample's minimum-LOD clamp is applied (both roads)
 static int g_cap_f32_filter, g_cap_f32_msaa, g_cap_pull;   // MTLDevice capability answers decided from the bits queried at device creation (nvmtl_caps_query.h)
 static int g_wide;
 static PFN_vkCmdSetLineWidth pvkCmdSetLineWidth;
@@ -646,6 +649,9 @@ static int nvmtl_storage_view_needed(uint32_t format, int requested, int native_
     return requested && !native_storage && !a8 && !compressed && twin && nvmtl_vk_format_is_storage(twin);
 }
 
+/* VkPipelineShaderStageNirCreateInfoMESA (Mesa's vk_pipeline): a compute stage given as a NIR shader, which Mesa clones */
+#define NVMTL_STYPE_NIR_STAGE ((VkStructureType)1000290001)
+typedef struct { VkStructureType sType; const void *pNext; void *nir; } nvmtl_nir_stage_info;
 /* Every compute pipeline creation goes through here, so the no-bounds-check choice cannot miss a site. */
 static VkResult nvmtl_create_compute_pipeline(VkDevice dev, VkPipelineCache cache, const VkComputePipelineCreateInfo *info,
                                               const VkAllocationCallbacks *allocator, VkPipeline *out)
@@ -862,6 +868,15 @@ static int (*pnvk_reprio)(int, unsigned long);
 // Both NULL in an older NVK: no command buffer is ever taken for dropped, as before.
 static int (*pnvk_fence_dropped)(VkDevice, VkFence);
 static unsigned (*pnvk_rec_stats)(uint64_t *, unsigned);
+/* NVK's AIR-to-NIR frontend (nvk/air, docs/AIR-TO-NIR.md): looked up only when the plugin opens NVK directly, so the
+   VkDevice it is handed is NVK's own. An older NVK has none of them, and every compute pipeline takes the SPIR-V road. */
+#include "nvmtl_air_nir.h"
+static nvmtl_air_to_nir_v1_fn pnvk_air_to_nir;
+static nvmtl_air_nir_free_v1_fn pnvk_air_nir_free;
+static nvmtl_air_nir_clone_v1_fn pnvk_air_nir_clone;
+static nvmtl_air_nir_serialize_v1_fn pnvk_air_nir_serialize;
+static nvmtl_air_nir_deserialize_v1_fn pnvk_air_nir_deserialize;
+static nvmtl_air_nir_version_v1_fn pnvk_air_nir_version;   // since version 5; without it the NVK is version 4 or older
 static int nvmtl_drop_report_on(void)
 {
     static int on = -1;
@@ -1214,6 +1229,16 @@ static int nvmtl_vk_initialize(void)
             pnvk_reprio = (int (*)(int, unsigned long))dlsym(g_lib, "nvmtl_nvk_tsg_reprioritise_v1");
             pnvk_fence_dropped = (int (*)(VkDevice, VkFence))dlsym(g_lib, "nvmtl_nvk_fence_dropped_v1");
             pnvk_rec_stats = (unsigned (*)(uint64_t *, unsigned))dlsym(g_lib, "nvmtl_nvk_recover_stats_v1");
+            if (nvmtl_vk_vendor() == 0x10de) {
+                pnvk_air_to_nir = (nvmtl_air_to_nir_v1_fn)dlsym(g_lib, "nvmtl_air_to_nir_v1");
+                pnvk_air_nir_free = (nvmtl_air_nir_free_v1_fn)dlsym(g_lib, "nvmtl_air_nir_free_v1");
+                pnvk_air_nir_clone = (nvmtl_air_nir_clone_v1_fn)dlsym(g_lib, "nvmtl_air_nir_clone_v1");
+                pnvk_air_nir_serialize = (nvmtl_air_nir_serialize_v1_fn)dlsym(g_lib, "nvmtl_air_nir_serialize_v1");
+                pnvk_air_nir_deserialize = (nvmtl_air_nir_deserialize_v1_fn)dlsym(g_lib, "nvmtl_air_nir_deserialize_v1");
+                if (!pnvk_air_to_nir || !pnvk_air_nir_free || !pnvk_air_nir_clone || !pnvk_air_nir_serialize || !pnvk_air_nir_deserialize)
+                    pnvk_air_to_nir = NULL;   // all five or none: the road needs each of them
+                pnvk_air_nir_version = (nvmtl_air_nir_version_v1_fn)dlsym(g_lib, "nvmtl_air_nir_version_v1");
+            }
         }
         else { nvlog("vk: %s has no vkGetInstanceProcAddr", NVMTL_ICD_LIB); dlclose(g_lib); g_lib = NULL; }
     } else {
@@ -1254,6 +1279,13 @@ static int nvmtl_vk_initialize(void)
     }
     snprintf(g_name, sizeof g_name, "%s", pp.deviceName);
     g_lim = pp.limits;
+    {   /* NVK gives the plugin's instance (engine NVMTL) 4-byte storage-buffer offsets (nvk-air-nir.patch, drirc
+         * nvk_ssbo_align_4b): a buffer the translator keeps a storage-buffer descriptor is bound where Metal binds it.
+         * An older NVK says 16, and such a buffer at a 4-byte offset is not bound (as before). */
+        const VkDeviceSize a = g_lim.minStorageBufferOffsetAlignment;
+        g_ssbo_align = a == 4 || a == 8 || a == 16 ? (uint32_t)a : 16;
+        nvlog("vk: storage-buffer descriptors at %u-byte offsets (minStorageBufferOffsetAlignment %llu)", g_ssbo_align, (unsigned long long)a);
+    }
     { VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV };
       VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sm };
       pvkGetPhysicalDeviceProperties2(g_pdev, &p2); g_sm_count = sm.shaderSMCount;
@@ -1272,21 +1304,22 @@ static int nvmtl_vk_initialize(void)
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, g_qfam, 1, &prio };
 
-    static const char *kWant[17] = { "VK_EXT_extended_dynamic_state3", "VK_EXT_depth_clip_enable", "VK_EXT_memory_budget",
+    static const char *kWant[18] = { "VK_EXT_extended_dynamic_state3", "VK_EXT_depth_clip_enable", "VK_EXT_memory_budget",
                                     "VK_KHR_acceleration_structure", "VK_KHR_ray_query", "VK_KHR_deferred_host_operations",
                                     "VK_EXT_external_memory_host",
                                     "VK_EXT_image_drm_format_modifier",
                                     "VK_KHR_external_memory_fd",
                                     "VK_EXT_mutable_descriptor_type", "VK_KHR_cooperative_matrix", "VK_EXT_calibrated_timestamps", "VK_EXT_sample_locations", "VK_KHR_pipeline_executable_properties",
-                                    "VK_EXT_provoking_vertex", "VK_KHR_vertex_attribute_divisor", "VK_EXT_pipeline_robustness" };
-    const char *exts[20]; uint32_t next = 0; int have[17] = {0};   // 17 wanted + DLSS's three
+                                    "VK_EXT_provoking_vertex", "VK_KHR_vertex_attribute_divisor", "VK_EXT_pipeline_robustness",
+                                    "VK_EXT_robustness2" };
+    const char *exts[21]; uint32_t next = 0; int have[18] = {0};   // 18 wanted + DLSS's three
     uint32_t na = 0;
     if (pvkEnumerateDeviceExtensionProperties &&
         pvkEnumerateDeviceExtensionProperties(g_pdev, NULL, &na, NULL) == VK_SUCCESS && na) {
         VkExtensionProperties *props = calloc(na, sizeof *props);
         if (props && pvkEnumerateDeviceExtensionProperties(g_pdev, NULL, &na, props) == VK_SUCCESS)
             for (uint32_t i = 0; i < na; i++)
-                for (int w = 0; w < 17; w++)
+                for (int w = 0; w < 18; w++)
                     if (!have[w] && !strcmp(props[i].extensionName, kWant[w])) { have[w] = 1; exts[next++] = kWant[w]; }
         free(props);
     }
@@ -1355,6 +1388,22 @@ static int nvmtl_vk_initialize(void)
     if (g_mutable) { mdf = (VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT, v12.pNext, VK_TRUE }; v12.pNext = &mdf; }
     static VkPhysicalDevicePipelineRobustnessFeaturesEXT prf;
     if (g_compute_unchecked) { prf = (VkPhysicalDevicePipelineRobustnessFeaturesEXT){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT, v12.pNext, VK_TRUE }; v12.pNext = &prf; }
+    /* Null descriptors only (VK_EXT_robustness2's nullDescriptor; robustBufferAccess2 and robustImageAccess2 stay off): a
+     * storage buffer a bounds-checked pipeline declares and nothing usable is bound at (unbound, or at an offset no
+     * descriptor can hold) is a null descriptor, which reads 0 and drops its stores, instead of the plugin's dummy
+     * buffer, which every such binding shared: a draw that wrote through one changed what the next one read. */
+    static VkPhysicalDeviceRobustness2FeaturesEXT r2f;
+    if (have[17]) {
+        PFN_vkGetPhysicalDeviceFeatures2 gpf = (PFN_vkGetPhysicalDeviceFeatures2)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFeatures2");
+        VkPhysicalDeviceRobustness2FeaturesEXT q2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT };
+        VkPhysicalDeviceFeatures2 qf2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &q2 };
+        if (gpf) gpf(g_pdev, &qf2);
+        g_null_desc = q2.nullDescriptor == VK_TRUE;
+        if (g_null_desc) { r2f = (VkPhysicalDeviceRobustness2FeaturesEXT){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, v12.pNext, VK_FALSE, VK_FALSE, VK_TRUE }; v12.pNext = &r2f; }
+    }
+    nvlog("vk: null descriptors %s", g_null_desc ? "ON - an unusable storage-buffer binding of a bounds-checked pipeline reads 0 and drops its stores"
+                                                 : have[17] ? "OFF (nullDescriptor not supported) - such a binding is the write dummy"
+                                                            : "OFF (VK_EXT_robustness2 ABSENT) - such a binding is the write dummy");
     static VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pef;
     if (g_pstat) { pef = (VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR, v12.pNext, VK_TRUE }; v12.pNext = &pef; }
     VkPhysicalDeviceDepthClipEnableFeaturesEXT clipf = {
@@ -1553,6 +1602,8 @@ static int nvmtl_vk_initialize(void)
     }
     nvlog("vk: depthBounds %s", g_depth_bounds ? "AVAILABLE" : "ABSENT - setDepthTestMinBound:maxBound: is refused");
     enabled.dualSrcBlend = supported.dualSrcBlend; g_dual = supported.dualSrcBlend == VK_TRUE;
+    enabled.shaderResourceMinLod = supported.shaderResourceMinLod; g_min_lod = supported.shaderResourceMinLod == VK_TRUE;
+    nvlog("vk: shaderResourceMinLod %s", g_min_lod ? "AVAILABLE (a sample's min_lod_clamp is applied)" : "ABSENT - a min_lod_clamp of a sample without gradients is not applied");
     enabled.sampleRateShading = supported.sampleRateShading;
     {   // what the MTLDevice capability queries answer: the format features, sample counts and feature bits of this device
         PFN_vkGetPhysicalDeviceFormatProperties gfp = (PFN_vkGetPhysicalDeviceFormatProperties)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFormatProperties");
@@ -1723,10 +1774,13 @@ static void nvmtl_vk_stub_recording(void)
     if (pvkCmdBuildAccelerationStructuresKHR) pvkCmdBuildAccelerationStructuresKHR = (PFN_vkCmdBuildAccelerationStructuresKHR)nvmtl_noop_cmd;
     if (pvkCmdCopyAccelerationStructureKHR) pvkCmdCopyAccelerationStructureKHR = (PFN_vkCmdCopyAccelerationStructureKHR)nvmtl_noop_cmd;
 }
-/* Called once, by whichever thread first sees the device go: names the cause in the log and turns recording into no-ops. */
+void nvmtl_air_nir_gpu_fault(const char *what);   /* NVMTLAirNir.m: the road's per-process fallback */
+/* Called once, by whichever thread first sees the device go: names the cause in the log and turns recording into no-ops.
+   A device lost (VK_ERROR_DEVICE_LOST) is a GPU fault to the AIR-to-NIR road's per-process fallback. */
 static void nvmtl_vk_note_loss(const char *where, int vkresult, long waited_ms)
 {
     if (atomic_exchange(&g_lost_after_up, 1)) return;
+    if (vkresult == VK_ERROR_DEVICE_LOST) nvmtl_air_nir_gpu_fault("the device was lost");
     const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), up = atomic_load(&g_up_ns);
     char cause[512];
     nvmtl_loss_cause(cause, sizeof cause, where, vkresult, waited_ms, g_last_submit_who, up ? (long)((now - up) / 1000000000ull) : -1, getprogname());
@@ -3436,7 +3490,12 @@ int nvmtl_vk_image_create(uint32_t w, uint32_t h, nvk_image *out) { return nvmtl
 #define NVMTL_GL_UNIFORM_BINDING 641
 #define NVMTL_BINDING_NUMBER(i) ((i) == NVMTL_ADDRESS_BINDING ? NVMTL_ADDRESS_BINDING_NUMBER : \
                                  (i) >= NVMTL_STEX_BASE ? NVMTL_STEX_BINDING_NUMBER + ((i) - NVMTL_STEX_BASE) : (i))
-#define NVMTL_SSBO_ALIGN 16
+/* A buffer bound at off can be a storage-buffer descriptor there: off a multiple of the device's alignment (4 with
+ * NVK's nvk_ssbo_align_4b, else 16), and of 8 too for a buffer whose module reads 64-bit elements through it (kept8) */
+static inline int nvmtl_ssbo_offset_ok(size_t off, int kept8)
+{
+    return (off % g_ssbo_align) == 0 && (!kept8 || (off % 8) == 0);
+}
 #define NVMTL_NSTEX 128
 #define NVMTL_STEX_BASE (NVMTL_ADDRESS_BINDING + 1)
 #define NVMTL_STEX_BINDING_NUMBER 480
@@ -3446,6 +3505,8 @@ _Static_assert(NVMTL_STEX_BINDING_NUMBER == 480 && NVMTL_NSTEX == 128, "nvmtl_sp
 
 #define NVMTL_MAX_SETS 4096
 int nvmtl_vk_dual_src(void) { return g_dual; }
+// whether the device applies a minimum-LOD clamp (the translator's capability bit 4, NVMTL_AIR_NIR_MIN_LOD)
+int nvmtl_vk_min_lod(void) { return nvmtl_vk_init() == 0 && g_min_lod; }
 int nvmtl_spirv_has_index1(const void *p, size_t n)
 {
     const uint32_t *w = (const uint32_t *)p; size_t nw = n / 4;
@@ -3602,6 +3663,7 @@ typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
                  uint32_t lastdyn[2]; void *lasttab[2];
                  uint64_t lasttb[2][4];   /* the texel-buffer mask the last set was written with */
                  uint32_t lastgl[2]; VkBuffer lastubuf[2]; VkDeviceSize lasturange[2];
+                 uint32_t lastk8[2], lastsbn[2];   /* the last set's kept8 mask and null-descriptor choice (nvmtl_snapshot_set_c) */
                  /* samplers a shader brought itself, parked in sampler slots it leaves free, and what each displaced */
                  uint32_t park_mask[2]; uint8_t park_kind[2][NVMTL_NSAMP], park_saved_kind[2][NVMTL_NSAMP];
                  void *park_h[2][NVMTL_NSAMP], *park_saved[2][NVMTL_NSAMP];
@@ -3623,7 +3685,9 @@ static VkDescriptorPool      g_descPools[NVMTL_MAX_POOLS];
 static unsigned              g_ndescPools;
 static pthread_mutex_t       g_desc_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned              g_peak_sets, g_peak_fbs;
-static nvk_buffer            g_dummyBuf;
+static nvk_buffer            g_dummyBuf;    /* zeros: only read-only bindings hold it (a sampled texel buffer, the GL uniform buffer) */
+static nvk_buffer            g_sinkBuf;     /* the write dummy: storage buffers and written texel buffers with nothing bound */
+static void                 *g_sinkTexAlias, *g_sinkTexView;
 static nvk_image             g_dummyImg;
 #define NVMTL_BINDLESS_SLOTS      131072
 #define NVMTL_BINDLESS_QUARANTINE 1024
@@ -3648,6 +3712,13 @@ static int g_heap_typed_dummies;
 int nvmtl_typed_dummies_wanted(void) { static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_TYPED_DUMMIES"); on = !(e && e[0] == '0'); } return on; }
 int nvmtl_vk_heap_typed_dummies(void) { return g_heap_typed_dummies; }
 static VkSampler             g_dummySampler;
+/* Round 14: the heap's last sampler slot (NVMTL_AIR_NIR_READ_SAMPLER_SLOT, the translator's BINDLESS_READ_SAMPLER_SLOT)
+ * holds a read sampler, nearest filters, nearest level, clamp to edge, every level: a sampled texturecube read by texel
+ * is sampled through it at the texel's centre and the read's level on both roads (the translator's capability bit 5,
+ * NVMTL_AIR_NIR_CUBE_READ), which picks the texel a read picks in every format. Off with the heap's sampler binding
+ * (NVMTL_NO_ARGBUF_SAMPLERS=1). The slot is never given to an argument-buffer sampler. */
+static VkSampler             g_readSampler;
+int nvmtl_vk_read_sampler_wanted(void) { static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_NO_ARGBUF_SAMPLERS"); on = !(e && e[0] == '1'); } return on; }
 
 #define NVMTL_SAMPLER_INTERN_CAP 4096u
 #define NVMTL_SAMPLER_INTERN_BUCKETS 8192u
@@ -3759,6 +3830,20 @@ static VkResult nvmtl_sampler_acquire(const VkSamplerCreateInfo *info, VkSampler
     return VK_SUCCESS;
 }
 
+// One more reference on an interned sampler, for an owner that keeps its handle beyond the sampler object that
+// acquired it (the bindless sampler heap, nvmtl_vk_bindless_sampler_slot). 0 when the interner does not own the handle.
+static int nvmtl_sampler_retain(VkSampler handle)
+{
+    if (handle == VK_NULL_HANDLE) return 0;
+    pthread_mutex_lock(&g_sampler_intern_lock);
+    uint32_t i = g_sampler_handle_heads[nvmtl_sampler_handle_bucket(handle)];
+    while (i && g_sampler_entries[i].handle != handle) i = g_sampler_entries[i].handle_next;
+    const int ok = i && g_sampler_entries[i].refs != UINT64_MAX;
+    if (ok) ++g_sampler_entries[i].refs;
+    pthread_mutex_unlock(&g_sampler_intern_lock);
+    return ok;
+}
+
 static void nvmtl_sampler_release(VkSampler handle)
 {
     if (handle == VK_NULL_HANDLE) return;
@@ -3789,25 +3874,31 @@ static void nvmtl_sampler_release(VkSampler handle)
 }
 
 
+// Round 30: the table's form is the plugin's own choice, made without the translator's library (until round 29 the
+// translator was opened here to ask whether it exports nvmtl_lower_buffer_addresses_ex, which every translator this
+// plugin ships with does). The SPIR-V road's lowering reads the table in that form; a module that still declares a
+// storage-buffer table is moved or refused (nvmtl_address_shader_g_uncached), as before.
 static int nvmtl_table_ubo(void)
 {
     static int v = -1;
     if (v < 0) {
-        (void)nvmtl_xlate_ready();
         const char *e = getenv("NVMTL_TABLE_SSBO");
-        v = g_scalar_layout && xlate_lower_ex && !(e && e[0] == '1');
-        nvlog("G1: address table (binding 640) is %s (NVMTL_TABLE_SSBO=%s, scalarBlockLayout %d, translator lower_ex %s)",
+        v = g_scalar_layout && !(e && e[0] == '1');
+        nvlog("G1: address table (binding 640) is %s (NVMTL_TABLE_SSBO=%s, scalarBlockLayout %d)",
               v ? "a UNIFORM_BUFFER_DYNAMIC - an NVK constant bank, read with ldc" : "a STORAGE buffer (as before)", e ? e : "unset",
-              g_scalar_layout, xlate_lower_ex ? "yes" : "NO");
+              g_scalar_layout);
     }
     return v;
 }
+// Round 30: without the translator's nvmtl_promote_gl_uniform in the gate (it opened the translator at the set layout's
+// creation): the road's variant is the frontend's (nvmtl_vk_gl_uniform_nir_on), the SPIR-V road's asks the translator
+// when it is made (nvmtl_vk_pipeline_try_gl_uniform)
 static int nvmtl_uniform_cbuf_on(void)
 {
     const char *e = getenv("NVMTL_UNIFORM_CBUF");
     return !(e && e[0] == '0') && g_cbuf_limit >= 4 && g_cbuf_alignment
         && g_cbuf_dynamic_limit >= 4 && g_cbuf_stage_limit >= 4
-        && xlate_promote_uniform && nvmtl_table_ubo();
+        && nvmtl_table_ubo();
 }
 static nvk_pipeline *nvmtl_uniform_cbuf_pick(nvk_cmdbuf *c, nvk_pipeline *base)
 {
@@ -3943,6 +4034,7 @@ static int ensure_descriptors_locked(void)
     }
     if (nvmtl_desc_pool_open()) return -1;
     if (nvmtl_vk_buffer_create(256, 1, &g_dummyBuf)) return -1;
+    if (nvmtl_vk_buffer_create(256, 1, &g_sinkBuf)) return -1;
     if (nvmtl_vk_image_create_fmt(1, 1, 0, &g_dummyImg)) return -1;
     if (nvmtl_vk_image_create_ex2(1, 1, VK_FORMAT_R8G8B8A8_UNORM, 4, 0, 1, 1, &g_dummyStex) || !g_dummyStex.storage) {
         nvlog("vk: NO storage dummy image (RGBA8 storage refused) — a declared-but-unbound storage texture stays unwritten");
@@ -3971,12 +4063,23 @@ static int ensure_descriptors_locked(void)
     }
     if (g_mutable && nvmtl_vk_texel_view_create(&g_dummyBuf, 0, 256, VK_FORMAT_R8G8B8A8_UNORM, 1, &g_dummyTexAlias, &g_dummyTexView, NULL)) {
         nvlog("vk: par3 NO texel dummy — texture buffers are turned OFF for this process (the layout stays mutable)"); g_mutable = 0; }
+    // the written texel buffers' dummy is the write dummy's view (its own buffer): a draw writing through an unbound
+    // texture_buffer<access::write> no longer changes what an unbound one reads
+    if (g_mutable && nvmtl_vk_texel_view_create(&g_sinkBuf, 0, 256, VK_FORMAT_R8G8B8A8_UNORM, 1, &g_sinkTexAlias, &g_sinkTexView, NULL)) {
+        nvlog("vk: NO written texel dummy - unbound written texture buffers keep the texel dummy"); g_sinkTexView = g_dummyTexView; g_sinkTexAlias = NULL; }
     /* The sampler a shader gets at a slot nothing was bound to. A Metal constexpr sampler defaults to mip_filter::none,
      * so this one reads level 0 only: with maxLod unclamped it picked a mip level, and CoreAnimation's Dock badge digit (a
      * 108x108 texture with seven never-filled levels, drawn into 46 px) sampled an empty level and vanished (I-057, N-127). */
     VkSamplerCreateInfo sci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR; sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST; sci.maxLod = 0.25f;
     VKCK(nvmtl_sampler_acquire(&sci, &g_dummySampler), "sampler acquire (dummy)");
+    if (nvmtl_vk_read_sampler_wanted()) {
+        VkSamplerCreateInfo rci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+        rci.magFilter = rci.minFilter = VK_FILTER_NEAREST; rci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        rci.addressModeU = rci.addressModeV = rci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        rci.minLod = 0.0f; rci.maxLod = VK_LOD_CLAMP_NONE;
+        VKCK(nvmtl_sampler_acquire(&rci, &g_readSampler), "sampler acquire (read)");
+    }
     nvmtl_vk_zero_dummies();
     if (g_bindless) {
         VkDescriptorBindingFlags hf = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
@@ -4035,6 +4138,7 @@ static int ensure_descriptors_locked(void)
             static VkDescriptorImageInfo sfill[NVMTL_BINDLESS_SAMPLER_SLOTS];
             for (uint32_t k = 0; k < NVMTL_BINDLESS_SAMPLER_SLOTS; k++)
                 sfill[k] = (VkDescriptorImageInfo){ (VkSampler)g_dummySampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+            if (g_readSampler) sfill[NVMTL_BINDLESS_SAMPLER_SLOTS - 1].sampler = g_readSampler;   /* round 14 */
             VkWriteDescriptorSet sw = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, hset, 1, 0, NVMTL_BINDLESS_SAMPLER_SLOTS,
                                         VK_DESCRIPTOR_TYPE_SAMPLER, sfill, NULL, NULL };
             if (hnb >= 2) { pvkUpdateDescriptorSets(g_dev, 1, &sw, 0, NULL); g_heap_sampler_binding = 1; }
@@ -4052,8 +4156,10 @@ static int ensure_descriptors_locked(void)
                   VkBufferView *tf = g_dummyTexView ? (VkBufferView *)malloc(sizeof *tf * NVMTL_BINDLESS_SLOTS) : NULL;
                   if (tf) { for (uint32_t k = 0; k < NVMTL_BINDLESS_SLOTS; k++) tf[k] = (VkBufferView)g_dummyTexView;
                             VkWriteDescriptorSet w3 = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, hset, 3, 0, NVMTL_BINDLESS_SLOTS, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NULL, NULL, tf };
+                            pvkUpdateDescriptorSets(g_dev, 1, &w3, 0, NULL);
+                            for (uint32_t k = 0; k < NVMTL_BINDLESS_SLOTS; k++) tf[k] = (VkBufferView)g_sinkTexView;   /* written: the write dummy's */
                             VkWriteDescriptorSet w4 = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, hset, 4, 0, NVMTL_BINDLESS_SLOTS, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, NULL, NULL, tf };
-                            pvkUpdateDescriptorSets(g_dev, 1, &w3, 0, NULL); pvkUpdateDescriptorSets(g_dev, 1, &w4, 0, NULL); free(tf); }
+                            pvkUpdateDescriptorSets(g_dev, 1, &w4, 0, NULL); free(tf); }
                   nvlog("vk: BINDLESS heap prefilled - every slot holds the storage dummy at binding 2%s (NVMTL_HEAP_PREFILL=1)", tf ? " and the texel dummy at 3-4" : "; no texel dummy yet, 3-4 stay unwritten");
                   { const nvk_image *sd = g_dummyStexArray.view ? &g_dummyStexArray : &g_dummyStex;
                     nvlog("vk: the heap's storage dummy is image %p view %p: %ux%u, %u layer%s, vk format %u, metal type %u (%s)",
@@ -4061,7 +4167,7 @@ static int ensure_descriptors_locked(void)
                           sd == &g_dummyStexArray ? "a 2D array: the type the game's handle writes declare" : "2D only: the array dummy was not created"); }
                   pthread_mutex_lock(&g_sl_lock);
                   if (!nvmtl_sl_init(&g_sl, NVMTL_BINDLESS_SLOTS))
-                      for (uint32_t k = 0; k < NVMTL_BINDLESS_SLOTS; k++) { nvmtl_sl_write(&g_sl, k, 2, nvmtl_heap_storage_dummy(), 0); if (tf) { nvmtl_sl_write(&g_sl, k, 3, g_dummyTexView, 0); nvmtl_sl_write(&g_sl, k, 4, g_dummyTexView, 0); } }
+                      for (uint32_t k = 0; k < NVMTL_BINDLESS_SLOTS; k++) { nvmtl_sl_write(&g_sl, k, 2, nvmtl_heap_storage_dummy(), 0); if (tf) { nvmtl_sl_write(&g_sl, k, 3, g_dummyTexView, 0); nvmtl_sl_write(&g_sl, k, 4, g_sinkTexView, 0); } }
                   pthread_mutex_unlock(&g_sl_lock);
               } else if (hnb == 5) nvlog("vk: BINDLESS heap bindings 2-4 left unwritten for unfilled slots (%s)", prefill ? "no storage dummy" : "NVMTL_HEAP_PREFILL=0"); }
             if (nvmtl_typed_dummies_wanted() && hnb == 5) {
@@ -4143,6 +4249,10 @@ static void nvmtl_heap_write_locked(uint32_t slot, void *view)
 // A heap slot for a sampler an argument buffer carries (Metal argument buffers hold samplers by gpuResourceID). Samplers
 // come from nvmtl_sampler_acquire's cache, so one VkSampler per distinct state: slots are kept for the process and shared
 // by every sampler object with that state. 0 = no slot (no heap, or 2047 distinct states already placed).
+// The heap holds its own reference on each sampler it places (nvmtl_sampler_retain): before round 9 the last sampler
+// object of a state destroyed the VkSampler under its slot, the slot kept naming it, and a new sampler that came back
+// at the same handle with another state was given that slot and read whatever the old sampler's descriptor had become
+// (r_argbuf's samplers taken as nearest repeat, about one setup in ten when its resources are made again in one process)
 static void *g_heap_samplers[NVMTL_BINDLESS_SAMPLER_SLOTS]; static uint32_t g_heap_sampler_n = 1;
 uint32_t nvmtl_vk_bindless_sampler_slot(void *vksampler)
 {
@@ -4150,11 +4260,12 @@ uint32_t nvmtl_vk_bindless_sampler_slot(void *vksampler)
     uint32_t slot = 0;
     pthread_mutex_lock(&g_heap_lock);
     for (uint32_t k = 1; k < g_heap_sampler_n; k++) if (g_heap_samplers[k] == vksampler) { slot = k; break; }
-    if (!slot && g_heap_sampler_n < NVMTL_BINDLESS_SAMPLER_SLOTS) {
+    if (!slot && g_heap_sampler_n < NVMTL_BINDLESS_SAMPLER_SLOTS - (nvmtl_vk_read_sampler_wanted() ? 1u : 0u) &&
+        nvmtl_sampler_retain((VkSampler)vksampler)) {
         slot = g_heap_sampler_n++; g_heap_samplers[slot] = vksampler;
         VkDescriptorImageInfo ii = { (VkSampler)vksampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
         VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_heapSet, 1, slot, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &ii, NULL, NULL };
-        pvkUpdateDescriptorSets(g_dev, 1, &w, 0, NULL);
+        pvkUpdateDescriptorSets(g_dev, 1, &w, 0, NULL); nvmtl_heap_write_fence();
     }
     pthread_mutex_unlock(&g_heap_lock);
     if (!slot) { static int said; if (!said++) nvlog("vk: BINDLESS sampler heap FULL (%d states) - an argument-buffer sampler reads the default", NVMTL_BINDLESS_SAMPLER_SLOTS - 1); }
@@ -4189,6 +4300,53 @@ void nvmtl_vk_bindless_put_storage(uint32_t slot, void *view)
     pthread_mutex_unlock(&g_heap_lock);
     nvmtl_slots_write(slot, 2, v);
     { static int said; if (view && !said++) nvlog("vk: BINDLESS storage heap - first storage texture at slot %u", slot); }
+}
+// Round 20 (NVMTL_AIR_NIR_LEVEL_VIEWS, the translator's capability bit 6): a run of n contiguous heap slots whose
+// storage descriptors (binding 2) are views[0..n) - the levels after the first of a texture's storage view, which a
+// write at a level other than 0 reaches through the per-draw table's entry of the texture (its high word); their
+// sampled descriptors stay the dummy image. Taken from the heap's never-used end only (a recycled slot comes back
+// alone); 0: no run (no storage heap, or no room).
+uint32_t nvmtl_vk_bindless_put_storage_run(void *const *views, uint32_t n)
+{
+    if (!views || !n || ensure_descriptors() || !g_heapSet || !g_heap_storage_binding) return 0;
+    uint32_t first = 0;
+    pthread_mutex_lock(&g_heap_lock);
+    if (g_heap_next + n <= NVMTL_BINDLESS_SLOTS) { first = g_heap_next; g_heap_next += n; }
+    for (uint32_t k = 0; first && k < n; k++) {
+        const uint32_t slot = first + k;
+        nvmtl_slots_alloc(slot);
+        nvmtl_heap_write_locked(slot, g_dummyImg.view);
+        VkDescriptorImageInfo ii = { VK_NULL_HANDLE, (VkImageView)views[k], VK_IMAGE_LAYOUT_GENERAL };
+        VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_heapSet, 2, slot, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii, NULL, NULL };
+        pvkUpdateDescriptorSets(g_dev, 1, &w, 0, NULL); nvmtl_heap_write_fence();
+        nvmtl_slots_write(slot, 2, views[k]);
+        g_heap_live++;
+    }
+    pthread_mutex_unlock(&g_heap_lock);
+    if (!first) { static int said; if (!said++) nvlog("vk: BINDLESS heap has no run of %u free slots for a texture's level views - its writes at levels after the first are DROPPED (said once)", n); }
+    else { static int said; if (!said++) nvlog("vk: level views - a texture's levels after the first at heap slots %u..%u (writes at a level chosen at run time)", first, first + n - 1); }
+    return first;
+}
+// Whether the per-draw table's texture entries carry the level views (NVMTL_AIR_NIR_LEVEL_VIEWS, the translator's
+// capability bit 6): the heap's storage binding (off with the heap's switches NVMTL_NO_ARGBUF_SAMPLERS and
+// NVMTL_NO_HEAP_STORAGE: both roads then write the bound view at every level, the translator, or refuse, the frontend,
+// as before). The table's texture entries are the plugin's whatever the translator's development switch
+// NVMTL_NO_BINDLESS_ALL says, so both roads read the same level views with it too.
+// nvmtl_level_views_wanted reads the switches only (the translator's capability bit 6 and the cache tag are set while
+// the translator loads, before the heap exists); nvmtl_level_views_on also needs the heap made with its storage binding.
+int nvmtl_vk_bindless_heap_bindings(void);
+int nvmtl_level_views_wanted(void)
+{
+    static int env = -1;
+    if (env < 0) {
+        const char *nas = getenv("NVMTL_NO_ARGBUF_SAMPLERS"), *nhs = getenv("NVMTL_NO_HEAP_STORAGE");
+        env = !(nas && nas[0] == '1') && !(nhs && nhs[0] == '1');
+    }
+    return env;
+}
+int nvmtl_level_views_on(void)
+{
+    return nvmtl_level_views_wanted() && nvmtl_vk_bindless_heap_bindings() == 5;
 }
 // A texture buffer's heap slot: its VkBufferView at binding 3 (uniform texel, reads) and, when the view can be written,
 // binding 4 (storage texel, writes). The translator reads a texture-buffer handle from memory as that slot. 0 = no slot.
@@ -4243,6 +4401,30 @@ uint32_t nvmtl_bl_slot(void *view)
     { static unsigned said; if (said++ < 2) nvlog("vk: bindless-all - textures reach shaders as heap slots in the per-draw table (first slot %u)", s); }
     return s;
 }
+// A bound texture buffer's heap slot (nvmtl_vk_bindless_put_texel), one per buffer view as nvmtl_bl_slot keeps one per
+// image view, in the same map; dropped when the view is destroyed (nvmtl_vk_texel_view_destroy_now). 0: no slot.
+uint32_t nvmtl_bl_texel_slot(void *view, int storage)
+{
+    if (!view || !g_heapSet || !g_heap_storage_binding) return 0;
+    pthread_mutex_lock(&g_bl_lock);
+    if (!g_bl_key) { g_bl_key = (void **)calloc(NVMTL_BL_CAP, sizeof *g_bl_key); g_bl_val = (uint32_t *)calloc(NVMTL_BL_CAP, sizeof *g_bl_val);
+        if (!g_bl_key || !g_bl_val) { free(g_bl_key); free(g_bl_val); g_bl_key = NULL; g_bl_val = NULL; pthread_mutex_unlock(&g_bl_lock); return 0; } }
+    int at = nvmtl_bl_find_locked(view);
+    if (at >= 0) { uint32_t s = g_bl_val[at]; pthread_mutex_unlock(&g_bl_lock); return s; }
+    const int full = g_bl_n >= NVMTL_BL_CAP / 2;
+    pthread_mutex_unlock(&g_bl_lock);
+    if (full) { static int said; if (!said++) nvlog("vk: bindless-all map FULL - this texture buffer reads the texel dummy through the heap"); return 0; }
+    uint32_t s = nvmtl_vk_bindless_put_texel(view, storage);
+    if (!s) return 0;
+    pthread_mutex_lock(&g_bl_lock);
+    at = nvmtl_bl_find_locked(view);
+    if (at >= 0) { uint32_t won = g_bl_val[at]; pthread_mutex_unlock(&g_bl_lock); nvmtl_vk_bindless_drop(s); return won; }
+    uint32_t h = nvmtl_bl_hash(view); while (g_bl_key[h]) h = (h + 1) & (NVMTL_BL_CAP - 1);
+    g_bl_key[h] = view; g_bl_val[h] = s; g_bl_n++;
+    pthread_mutex_unlock(&g_bl_lock);
+    { static unsigned said; if (said++ < 2) nvlog("vk: bindless-all - texture buffers reach shaders as heap slots in the per-draw table too (first slot %u)", s); }
+    return s;
+}
 static void nvmtl_bl_forget(const void *view)
 {
     if (!view) return;
@@ -4295,6 +4477,8 @@ static void nvmtl_slot_drop_reap(void)
     while (due) { nvmtl_pl_node *e = due; due = e->cool; nvmtl_slot_drop *d = (nvmtl_slot_drop *)((char *)e - offsetof(nvmtl_slot_drop, life)); nvmtl_vk_bindless_drop_now(d->slot); free(d); }
     if (n && (g_sd.reaped & 0xFFF) < n) nvlog("vk: heap slots dropped after their submits completed: %llu so far, %llu waiting", (unsigned long long)g_sd.reaped, (unsigned long long)g_sd.ncool);
 }
+/* per heap slot, the storage view nvmtl_bl_storage last wrote at binding 2 */
+static void *_Atomic *_Atomic g_bl_stor;
 static void nvmtl_vk_bindless_drop_now(uint32_t slot)
 {
     pthread_mutex_lock(&g_heap_lock);
@@ -4305,16 +4489,17 @@ static void nvmtl_vk_bindless_drop_now(uint32_t slot)
     // image's memory - a page fault once that memory was freed (the first-scene fault with the five-binding heap on).
     if (g_heap_storage_binding) {
         VkDescriptorImageInfo si = { VK_NULL_HANDLE, (VkImageView)nvmtl_heap_storage_dummy(), VK_IMAGE_LAYOUT_GENERAL };
-        VkBufferView tv = (VkBufferView)g_dummyTexView;
+        VkBufferView tv = (VkBufferView)g_dummyTexView, sv = (VkBufferView)g_sinkTexView;
         VkWriteDescriptorSet w[3]; uint32_t n = 0;
         if (nvmtl_heap_storage_dummy()) w[n++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_heapSet, 2, slot, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &si, NULL, NULL };
         if (tv) { w[n++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_heapSet, 3, slot, 1, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NULL, NULL, &tv };
-                  w[n++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_heapSet, 4, slot, 1, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, NULL, NULL, &tv }; }
+                  w[n++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_heapSet, 4, slot, 1, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, NULL, NULL, &sv }; }
         if (n) { pvkUpdateDescriptorSets(g_dev, n, w, 0, NULL); nvmtl_heap_write_fence(); }
         if (nvmtl_heap_storage_dummy()) nvmtl_slots_write(slot, 2, nvmtl_heap_storage_dummy());
-        if (tv) { nvmtl_slots_write(slot, 3, tv); nvmtl_slots_write(slot, 4, tv); }
+        if (tv) { nvmtl_slots_write(slot, 3, tv); nvmtl_slots_write(slot, 4, sv); }
     }
     nvmtl_slots_drop(slot);
+    if (g_bl_stor) atomic_store(&g_bl_stor[slot], NULL);   /* binding 2 is the dummy again (nvmtl_bl_storage) */
     g_heap_fifo[(g_heap_fifo_head + g_heap_fifo_n) % NVMTL_BINDLESS_SLOTS] = slot; g_heap_fifo_n++;
     if (g_heap_live) g_heap_live--;
     pthread_mutex_unlock(&g_heap_lock);
@@ -4713,7 +4898,7 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
     // address is identical for every empty slot; querying it per slot costs a
     // Vulkan call for each of the many unbound buffers in small WebGL draws.
     uint64_t addresses[2 * NVMTL_NBUF + NVMTL_NTEX];
-    const uint64_t dummy = nvmtl_vk_buffer_address(&g_dummyBuf);
+    const uint64_t dummy = nvmtl_vk_buffer_address(&g_sinkBuf);   /* an unbound buffer's address can be written: the write dummy */
     nvmtl_bindtable *t = c->table;
     for (unsigned i = 0; i < NVMTL_NBUF; ++i) {
         nvmtl_slot *s = t ? &t->s[which][i] : NULL;
@@ -4725,7 +4910,10 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
     for (unsigned i = 0; i < NVMTL_NBUF; ++i) addresses[NVMTL_NBUF + i] = self ? self + i * sizeof(uint64_t) : 0;
     for (unsigned i = 0; i < NVMTL_NTEX; ++i) {
         const nvmtl_slot *s = t ? &t->s[which][NVMTL_NBUF + i] : NULL;
-        addresses[2 * NVMTL_NBUF + i] = (s && s->kind == NVMTL_SLOT_TEX && s->h) ? (uint64_t)s->size : 0;
+        addresses[2 * NVMTL_NBUF + i] = (s && (s->kind == NVMTL_SLOT_TEX || s->kind == NVMTL_SLOT_TEXBUF) && s->h) ? (uint64_t)s->size : 0;
+        /* round 20: the level views of the storage texture bound at i, in the high word (nvmtl_vk_bind_storage_levels) */
+        const nvmtl_slot *st = t && i < NVMTL_NSTEX ? &t->s[which][NVMTL_STEX_BASE + i] : NULL;
+        if (st && st->kind == NVMTL_SLOT_TEX && st->h && st->off) addresses[2 * NVMTL_NBUF + i] |= (uint64_t)(uint32_t)st->off << 32;
     }
     memcpy((uint8_t *)page->buffer.map + slot * NVMTL_TABLE_BYTES, addresses, sizeof addresses);
     *out = (VkDescriptorBufferInfo){ page->buffer.buf, slot * NVMTL_TABLE_BYTES, NVMTL_TABLE_BYTES };
@@ -4793,12 +4981,14 @@ static VkDescriptorSet nvmtl_snapshot_set_t(nvk_cmdbuf *c, uint32_t which, uint3
 }
 #define NVMTL_E78_HAS(m, i) (!(m) || (((m)[(i) >> 6] >> ((i) & 63)) & 1))
 static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,
-                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform);
+                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform,
+                                             uint32_t kept8, int sb_null);
 static VkDescriptorSet nvmtl_snapshot_set_m(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb)
-{ return nvmtl_snapshot_set_md(c, which, stex_hi, mask, tb, VK_NULL_HANDLE, NULL, NULL); }
+{ return nvmtl_snapshot_set_md(c, which, stex_hi, mask, tb, VK_NULL_HANDLE, NULL, NULL, 0, !g_compute_unchecked); }
 #define NVMTL_COPY_HAS(m, i) ((m) && (((m)[(i) >> 6] >> ((i) & 63)) & 1))
 static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,
-                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform)
+                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform,
+                                             uint32_t kept8, int sb_null)
 {
     VkDescriptorSet set = VK_NULL_HANDLE; VkDescriptorPool pool = VK_NULL_HANDLE;
     VkResult r = VK_ERROR_OUT_OF_POOL_MEMORY;
@@ -4884,7 +5074,11 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
         if (nvmtl_table_ubo()) { dyn = (uint32_t)addressInfo.offset; tab = (void *)addressInfo.buffer; addressInfo.offset = 0; }
     }
     if (which < 2) { c->dyn_out[which] = dyn; c->tab_out[which] = tab; }
-    VkDescriptorBufferInfo dummyB = { (VkBuffer)g_dummyBuf.buf, 0, VK_WHOLE_SIZE };
+    /* A storage buffer the shader declares and nothing usable is bound at: a null descriptor where the pipeline checks
+     * buffer bounds (it reads 0 and drops its stores), else the write dummy, never the zero dummy the read-only bindings
+     * share (a draw that wrote through such a binding changed what later draws read there) */
+    VkDescriptorBufferInfo dummyB = sb_null && g_null_desc ? (VkDescriptorBufferInfo){ VK_NULL_HANDLE, 0, VK_WHOLE_SIZE }
+                                                           : (VkDescriptorBufferInfo){ (VkBuffer)g_sinkBuf.buf, 0, VK_WHOLE_SIZE };
     VkDescriptorImageInfo  dummyI = { VK_NULL_HANDLE, (VkImageView)g_dummyImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo  dummyS = { g_dummySampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
@@ -4896,10 +5090,18 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
         const VkDescriptorBufferInfo *pb = NULL; const VkDescriptorImageInfo *pi = NULL;
         if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
             if (i == NVMTL_ADDRESS_BINDING) pb = &addressInfo;
-            else if (sl && sl->kind == NVMTL_SLOT_BUF && (sl->off % NVMTL_SSBO_ALIGN) == 0) {
+            else if (sl && sl->kind == NVMTL_SLOT_BUF && nvmtl_ssbo_offset_ok(sl->off, i < 32 && (kept8 >> i & 1))) {
+                // where Metal binds it: the device's storage-buffer offset alignment is 4 with NVK's nvk_ssbo_align_4b
                 bi[i] = (VkDescriptorBufferInfo){ (VkBuffer)sl->h, sl->off, VK_WHOLE_SIZE }; pb = &bi[i];
             } else {
-                if (sl && sl->kind == NVMTL_SLOT_BUF) { static int said; if (!said++) nvlog("vk: buffer slot %u is bound at offset %zu, not a multiple of %d — reachable only through the address table", i, sl->off, NVMTL_SSBO_ALIGN); }
+                if (sl && sl->kind == NVMTL_SLOT_BUF) {
+                    static _Atomic int said;
+                    if (said++ < 8) nvlog("vk: buffer %u is bound at offset %zu, not a multiple of %u%s - its storage-buffer descriptor "
+                                          "is %s on both roads (said up to 8 times)", i, sl->off,
+                                          (i < 32 && (kept8 >> i & 1)) ? (g_ssbo_align > 8 ? g_ssbo_align : 8u) : g_ssbo_align,
+                                          (i < 32 && (kept8 >> i & 1)) ? " (its module reads 64-bit elements there)" : "",
+                                          pb == NULL && sb_null && g_null_desc ? "null (reads 0, drops stores)" : "the write dummy");
+                }
                 pb = &dummyB;
             }
         } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
@@ -4934,7 +5136,7 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
         uint32_t i = NVMTL_STEX_BASE + j;
         const nvmtl_slot *sl = nvmtl_slot_checked(t ? &t->s[which][i] : NULL, which, i);
         if (tb && ((tb[2 + (j >> 6)] >> (j & 63)) & 1)) {
-            tv[i] = (VkBufferView)(sl && sl->kind == NVMTL_SLOT_TEXBUF && sl->h ? sl->h : g_dummyTexView);
+            tv[i] = (VkBufferView)(sl && sl->kind == NVMTL_SLOT_TEXBUF && sl->h ? sl->h : g_sinkTexView);   /* written: the write dummy's */
             w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, NULL, NULL, &tv[i] };
             continue;
         }
@@ -4981,7 +5183,7 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     }
     if (!t || !nvmtl_enc78_on(NVMTL_E78_H3))
         return nvmtl_snapshot_set_md(c, which, p->stex_hi[which], p->gmask_ok ? p->gmask[which] : NULL,
-            p->tbany ? p->tbm[which] : NULL, VK_NULL_HANDLE, NULL, uniform);
+            p->tbany ? p->tbm[which] : NULL, VK_NULL_HANDLE, NULL, uniform, p->kept8[which], !p->sb_unchecked);
     const uint64_t all[4] = { ~0ull, ~0ull, ~0ull, ~0ull };
     // The masks without the framebuffer-fetch set when they exist; otherwise the masks that count it, which are a
     // superset and so always safe. Falling straight to "all" would write every descriptor on every draw of a pipeline
@@ -4997,8 +5199,10 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     static const uint64_t notb[4] = { 0, 0, 0, 0 };
     const uint64_t *tb = p->tbany ? p->tbm[which] : notb;
     const uint32_t glkey = p->gl_uniform_layout ? p->gl_uniform_slot[which] + 1u : 0;
+    // a buffer at an offset only some pipelines' modules may be bound at (kept8), and the null or write dummy elsewhere
+    const uint32_t k8 = p->kept8[which], sbn = !p->sb_unchecked;
     const int sametb = !memcmp(t->lasttb[which], tb, sizeof notb)
-        && t->lastgl[which] == glkey
+        && t->lastgl[which] == glkey && t->lastk8[which] == k8 && t->lastsbn[which] == sbn
         && (!uniform || (t->lastubuf[which] == uniform->buffer && t->lasturange[which] == uniform->range));
     int live = sametb && t->last[which] && !t->dirty[which] && t->last_idx[which] < c->nsets
                && (VkDescriptorSet)c->sets[t->last_idx[which]].set == t->last[which];
@@ -5051,8 +5255,9 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
         }
         for (int k = 0; k < 4; k++) cm[k] &= ~t->chg[which][k];
     }
-    VkDescriptorSet s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL, uniform);
+    VkDescriptorSet s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL, uniform, k8, (int)sbn);
     if (!s) return s;
+    t->lastk8[which] = k8; t->lastsbn[which] = sbn;
     t->last[which] = s; t->last_idx[which] = c->nsets - 1; t->last_hi[which] = hi; t->dirty[which] = 0;
     memcpy(t->lasttb[which], tb, sizeof notb);
     t->lastgl[which] = glkey;
@@ -5233,8 +5438,11 @@ static int nvmtl_fetch_layouts_locked(void)
 }
 static void nvmtl_fetch_barrier(nvk_cmdbuf *c)
 {
-    // what the earlier draws (or triangles) of this pass wrote is what the next one reads (the pass's self-dependency)
-    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT };
+    // what the earlier draws (or triangles) of this pass wrote is what the next one reads (the pass's self-dependency);
+    // a direct read (fetch_draw 2) reads the attachment as a sampled image: a shader read (NVK invalidates the texture
+    // cache for it exactly as for an input attachment read)
+    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                           c->fetch_draw == 2 ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_INPUT_ATTACHMENT_READ_BIT };
     pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                           VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, NULL, 0, NULL);
 }
@@ -5315,6 +5523,36 @@ static int nvmtl_fetch_copy_on(void)
     }
     return on && !nvmtl_fbfetch_on();
 }
+/* the AIR-to-NIR road leaves a colour-reading fragment shader to the SPIR-V road while fetch is emulated by copies */
+int nvmtl_vk_fetch_copy_active(void) { return nvmtl_fetch_copy_on(); }
+/* Framebuffer fetch read directly (3.0.49). With framebuffer fetch off (WindowServer's default; NVMTL_NO_FBFETCH=1
+   elsewhere) and copies off, a pipeline whose fragment shader reads [[color(n)]] reads the open pass's own colour
+   attachment: its module is the one fetch-by-copies makes (nvmtl_spirv_fetch_to_texture on the SPIR-V road,
+   NVMTL_AIR_NIR_FETCH_COPY on the AIR-to-NIR road: a texel fetch of a sampled 2D image at set 3, binding 192+n, at the
+   pixel), and at its draw set 3 names the pass's colour views (nvmtl_fdirect_set) behind the by-region barrier the
+   fetch-on passes use, with a shader read as its destination access; its small triangle lists are drawn one triangle at
+   a time as fetch-on's are (nvmtl_fetch_split). A colour attachment NVK would draw through a hidden tiled shadow (a
+   linear one in a mixed pass) is read through the pass's own tiled stand-in (nvmtl_vk_cmd_begin_pass), a pass begun by
+   a pipeline that does not read being begun again with stand-ins when a reading one joins it (the encoder,
+   nvmtlFetchStandIn). Every pass and every pipeline that does not read is exactly as with fetch off: no input attachment
+   is declared, no layout or usage changes. Layouts: the view is named in GENERAL; the pass keeps its colour attachment
+   layout. NVK offers VK_EXT_attachment_feedback_loop_layout, but its colour layout and pipeline flag change nothing in
+   NVK (only the depth/stencil feedback-loop flag is read, nvk_shader.c; image layouts of colour images are read by
+   neither the descriptor writes nor rendering), so a pass that does not read keeps its layout. Without this
+   (NVMTL_FETCH_DIRECT=0, as in 3.0.48) those reads see the zeroed dummy image: Core Animation's in-place functions
+   (InPlaceSover, InPlaceAlphaUnpremultiply, InPlaceColorOrClampEDR), edr_scale, path_blit's mask and inplace_copy read
+   every pixel that way. */
+static int nvmtl_fetch_direct_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_FETCH_DIRECT");
+        on = !(e && e[0] == '0');
+        if (!on) nvlog("vk: framebuffer fetch off: [[color(n)]] reads see zeros (NVMTL_FETCH_DIRECT=0, as in 3.0.48)");
+    }
+    return on && !nvmtl_fbfetch_on() && !nvmtl_fetch_copy_on();
+}
+int nvmtl_vk_fetch_texture_active(void) { return nvmtl_fetch_copy_on() || nvmtl_fetch_direct_on(); }
 static VkDescriptorSetLayout g_fcopyLayout;
 static VkDescriptorPool g_fcopyPools[64]; static unsigned g_nfcopyPools;
 static int nvmtl_fcopy_layout_locked(void)
@@ -5430,7 +5668,10 @@ int nvmtl_vk_fetch_copy(nvk_cmdbuf *c, const nvk_pass *ps, uint32_t mask)
     }
     return 0;
 }
-static VkDescriptorSet nvmtl_fcopy_set(nvk_cmdbuf *c, uint32_t mask)
+static VkDescriptorSet nvmtl_fcopy_set_l(nvk_cmdbuf *c, uint32_t mask, uint32_t general);
+static VkDescriptorSet nvmtl_fcopy_set(nvk_cmdbuf *c, uint32_t mask) { return nvmtl_fcopy_set_l(c, mask, 0); }
+/* general: the bindings whose view is named in GENERAL (a direct read of the open pass's own attachment) */
+static VkDescriptorSet nvmtl_fcopy_set_l(nvk_cmdbuf *c, uint32_t mask, uint32_t general)
 {
     VkDescriptorSet set = VK_NULL_HANDLE; VkDescriptorPool pool = VK_NULL_HANDLE;
     pthread_mutex_lock(&g_desc_lock);
@@ -5461,12 +5702,37 @@ static VkDescriptorSet nvmtl_fcopy_set(nvk_cmdbuf *c, uint32_t mask)
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
         if (!(mask & (1u << i))) continue;
         if (!c->fcopyview[i]) return VK_NULL_HANDLE;
-        ii[nw] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, (VkImageView)c->fcopyview[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        ii[nw] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, (VkImageView)c->fcopyview[i],
+                                          (general & (1u << i)) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         w[nw] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_FETCH_BINDING + i, 0, 1,
                                         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii[nw], NULL, NULL };
         nw++;
     }
     if (nw) pvkUpdateDescriptorSets(g_dev, nw, w, 0, NULL);
+    return set;
+}
+
+/* A direct read's set 3 (nvmtl_fetch_direct_on): binding 192+n names the open pass's colour view n as a sampled image in
+   GENERAL, or the zeroed dummy image where the pass has no such attachment or its view cannot be read so (multisampled,
+   layered, no sampled usage: c->fetchok). One set per pass, views and mask, as nvmtl_fetch_set keeps one. */
+static VkDescriptorSet nvmtl_fdirect_set(nvk_cmdbuf *c, uint32_t mask)
+{
+    if (c->fdirect_last_set && c->fdirect_last_mask == mask && c->fdirect_last_ok == c->fetchok &&
+        !memcmp(c->fdirect_last_view, c->fetchview, sizeof c->fetchview))
+        return (VkDescriptorSet)c->fdirect_last_set;
+    void *keep[NVMTL_NCOL]; memcpy(keep, c->fcopyview, sizeof keep);
+    for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
+        const int own = c->fetchview[i] && (c->fetchok & (1u << i));
+        c->fcopyview[i] = own ? c->fetchview[i] : g_dummyImg.view;
+    }
+    if (!g_dummyImg.view) { memcpy(c->fcopyview, keep, sizeof keep); return VK_NULL_HANDLE; }
+    const uint32_t own = c->fetchok;
+    VkDescriptorSet set = nvmtl_fcopy_set_l(c, mask, own);
+    memcpy(c->fcopyview, keep, sizeof keep);
+    if (!set) return VK_NULL_HANDLE;
+    c->fdirect_last_set = (void *)set; c->fdirect_last_mask = mask; c->fdirect_last_ok = c->fetchok;
+    memcpy(c->fdirect_last_view, c->fetchview, sizeof c->fetchview);
+    { static int said; if (said++ < 4) nvlog("vk: framebuffer fetch read directly: colour 0x%x from the pass's own views (0x%x readable)", mask, own & mask); }
     return set;
 }
 
@@ -5558,8 +5824,15 @@ void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p)
         VkDescriptorSet fs = nvmtl_fetch_set(c, p->fetch_mask);
         if (!fs) { static int said; if (said++ < 4) nvlog("vk: framebuffer fetch set could not be made (mask 0x%x) - this draw is skipped", p->fetch_mask); c->nobind = 1; return; }
         pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipelineLayout)p->layout, NVMTL_FETCH_SET, 1, &fs, 0, NULL);
-        nvmtl_fetch_barrier(c);
         c->fetch_draw = 1;
+        nvmtl_fetch_barrier(c);
+    }
+    if (p->fetch_direct && c->in_rp) {   /* read directly: the pass's own views, behind the by-region barrier */
+        VkDescriptorSet ds = nvmtl_fdirect_set(c, p->fetch_direct);
+        if (!ds) { static int said; if (said++ < 4) nvlog("vk: framebuffer fetch direct-read set could not be made (mask 0x%x) - this draw is skipped", p->fetch_direct); c->nobind = 1; return; }
+        pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipelineLayout)p->layout, NVMTL_FETCH_SET, 1, &ds, 0, NULL);
+        c->fetch_draw = 2;
+        nvmtl_fetch_barrier(c);
     }
 }
 
@@ -5644,8 +5917,8 @@ static NSData *nvmtl_safe_physical_shader(const void *data, size_t len) {
 static int nvmtl_align_guard_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_NO_ALIGN_GUARD"); on = !(e && e[0] == '1');
-        nvlog("align guard: %s (NVMTL_NO_ALIGN_GUARD=%s, translator %s)", on ? "ON - a misaligned binding runs the SAFE module, as Apple runs it" : "OFF",
-              e ? e : "unset", xlate_lower_ex ? "reports promises" : "has NO nvmtl_lower_buffer_addresses_ex - guard inert"); }
+        nvlog("align guard: %s (NVMTL_NO_ALIGN_GUARD=%s)", on ? "ON - a misaligned binding runs the SAFE module, as Apple runs it" : "OFF",
+              e ? e : "unset"); }
     return on;
 }
 static _Atomic unsigned long long g_ag_render_safe, g_ag_untraceable, g_ag_guarded, g_ag_switched;
@@ -5694,8 +5967,8 @@ static NSData *nvmtl_address_shader_g_uncached(const void *data, size_t len, uin
         // storage buffer. The descriptor path serves such a module as it did before the table became a Uniform block;
         // only the table has to move with it.
         uint8_t *out = NULL; size_t n = 0; char err[512] = {0};
-        if (xlate_to_uniform && !xlate_to_uniform(d.bytes, d.length, &out, &n, err, sizeof err)) {
-            NSData *moved = [NSData dataWithBytes:out length:n]; xlate_free(out, n);
+        if (xlate_to_uniform && !xl_to_uniform(d.bytes, d.length, &out, &n, err, sizeof err)) {
+            NSData *moved = [NSData dataWithBytes:out length:n]; xl_free(out, n);
             if (!nvmtl_spirv_ssbo_table(moved.bytes, moved.length)) {
                 const unsigned long long k = atomic_fetch_add(&g_g1_descriptors, 1) + 1;
                 if (k <= 16 || !(k & (k - 1))) nvlog("G1: a module address lowering refused keeps its buffer descriptors; its table at 640 moved to a Uniform block (%llu so far)", k);
@@ -5709,25 +5982,34 @@ static NSData *nvmtl_address_shader_g_uncached(const void *data, size_t len, uin
     }
     return d;
 }
+// Round 26: whether this thread's last address lowering kept its module as it was (the translator's lowering refused it,
+// or there is none): the module the descriptor retry then reads is not the lowered one, so it says nothing of what the
+// lowering keeps (NVMTLAirNir.m, the experimental mode's "no oracle")
+_Thread_local int g_nvmtl_lowering_refused;
 static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t flags, uint32_t *info) {
     if (info) memset(info, 0, 4 * sizeof *info);
+    g_nvmtl_lowering_refused = 0;
+    // round 29: the measure (NVMTL_AIR_NIR_NO_TRANSLATOR=1, development plugins): the translator lowers no module
+    if (nvmtl_ntx_blocked(NVMTL_NTX_LOWER, nil, nil, @"a SPIR-V module's buffer addresses (the plugin's own SPIR-V, or a module the translator made)", nil)) return nil;
     __attribute__((objc_precise_lifetime)) NSData *prepared = nvmtl_preserve_readonly_metadata([NSData dataWithBytes:data length:len]);
     data = prepared.bytes; len = prepared.length;
     static unsigned said;
     if (!nvmtl_xlate_ready() || !xlate_lower || !xlate_free) {
         if (said++ < 40) nvlog("address lowering UNAVAILABLE (translator exports no nvmtl_lower_buffer_addresses): shader kept as-is");
+        g_nvmtl_lowering_refused = 1;
         return nvmtl_safe_physical_shader(data, len);
     }
     uint8_t *out = NULL; size_t n = 0; char err[512] = {0};
     const int ubo = nvmtl_table_ubo();
     const int ex = xlate_lower_ex && (nvmtl_align_guard_on() || ubo);
-    if (ex ? xlate_lower_ex(data, len, flags | (ubo ? 2u : 0u), &out, &n, info, err, sizeof err) : xlate_lower(data, len, &out, &n, err, sizeof err)) {
+    if (ex ? xl_lower_ex(data, len, flags | (ubo ? 2u : 0u), &out, &n, info, err, sizeof err) : xl_lower(data, len, &out, &n, err, sizeof err)) {
         if (info) memset(info, 0, 4 * sizeof *info);
         if (said++ < 40) nvlog("address lowering REFUSED, shader kept as-is: %s", err);
+        g_nvmtl_lowering_refused = 1;
         return nvmtl_safe_physical_shader(data, len);
     }
     if (info && !nvmtl_align_guard_on()) memset(info, 0, 4 * sizeof *info);
-    NSData *result = nvmtl_safe_physical_shader(out, n); xlate_free(out, n); return result;
+    NSData *result = nvmtl_safe_physical_shader(out, n); xl_free(out, n); return result;
 }
 static NSData *nvmtl_address_shader(const void *data, size_t len) {
     uint32_t info[4];
@@ -5739,6 +6021,47 @@ static NSData *nvmtl_address_shader(const void *data, size_t len) {
         d = nvmtl_address_shader_g(data, len, 1, NULL);
     }
     return d;
+}
+// The kept buffers of a lowered module (nvmtl_air_nir_kept_buffers) whose runtime array's elements are not all 8, 16 or
+// 32 bits wide (nvmtl_air_nir_kept_forms: 64-bit, or widths mixed): an access there may promise 8 bytes, so such a buffer
+// is bound only at an offset that is a multiple of 8 (nvmtl_ssbo_offset_ok). 0 for a module this does not read.
+static uint32_t nvmtl_kept8_of(const void *spv, size_t n)
+{
+    uint32_t mask = 0, guarded = 0, k8 = 0; uint8_t bits[32];
+    if (!spv || n < 20 || nvmtl_air_nir_kept_buffers((const uint32_t *)spv, n / 4, &mask) || !mask ||
+        nvmtl_air_nir_kept_forms((const uint32_t *)spv, n / 4, bits, &guarded)) return 0;
+    for (uint32_t b = 0; b < 32; b++)
+        if ((mask >> b & 1) && bits[b] != 8 && bits[b] != 16 && bits[b] != 32) k8 |= 1u << b;
+    return k8;
+}
+uint32_t nvmtl_vk_kept8_of(const uint8_t bits[32], uint32_t mask)
+{
+    uint32_t k8 = 0;
+    for (uint32_t b = 0; b < 32; b++)
+        if ((mask >> b & 1) && bits[b] != 8 && bits[b] != 16 && bits[b] != 32) k8 |= 1u << b;
+    return k8;
+}
+// The buffers the SPIR-V road's pipeline of this module reads through storage-buffer descriptors: the module lowered as
+// that pipeline lowers it (nvmtl_address_shader for a render stage, nvmtl_address_shader_g for a kernel), its set-0
+// StorageBuffer bindings below 32 (nvmtl_air_nir_kept_buffers). The AIR-to-NIR road reads exactly these through their
+// descriptors (NVMTL_AIR_NIR_DESCRIPTORS). -1: that pipeline would not be made, or a buffer has another form.
+int nvmtl_vk_descriptor_buffers(const void *spv, size_t n, int render, uint32_t *mask)
+{
+    *mask = 0;
+    if (!spv || n < 20) return -1;
+    NSData *d = render ? nvmtl_address_shader(spv, n) : nvmtl_address_shader_g(spv, n, 0, NULL);
+    if (!d) return -1;
+    return nvmtl_air_nir_kept_buffers((const uint32_t *)d.bytes, d.length / 4, mask);
+}
+// ... and how that module reads and writes each of them (round 10, nvmtl_air_nir_kept_forms)
+int nvmtl_vk_descriptor_forms(const void *spv, size_t n, int render, uint32_t *mask, uint8_t bits[32], uint32_t *guarded)
+{
+    *mask = 0; memset(bits, 0, 32); *guarded = 0;
+    if (!spv || n < 20) return -1;
+    NSData *d = render ? nvmtl_address_shader(spv, n) : nvmtl_address_shader_g(spv, n, 0, NULL);
+    if (!d) return -1;
+    if (nvmtl_air_nir_kept_buffers((const uint32_t *)d.bytes, d.length / 4, mask)) return -1;
+    return nvmtl_air_nir_kept_forms((const uint32_t *)d.bytes, d.length / 4, bits, guarded);
 }
 int nvmtl_vk_pipeline_create_ex2(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, nvk_pipeline *out)
 {
@@ -5809,12 +6132,13 @@ static VkFormat nvmtl_vertex_vkformat(uint32_t mtl, int kind)
     }
     return v;
 }
-static int nvmtl_vertex_input_build(const nvk_vertex_input *vin, const void *vs, size_t vn, VkVertexInputBindingDescription *vib, uint32_t *nvib,
+// kind[n]: what the vertex stage reads at Location n (0 nothing, 1 float, 2 signed, 3 unsigned integer): a SPIR-V module's
+// from nvmtl_spv_input_kinds, an AIR-to-NIR stage's from its result
+static int nvmtl_vertex_input_build(const nvk_vertex_input *vin, const uint8_t kind[32], VkVertexInputBindingDescription *vib, uint32_t *nvib,
                                     VkVertexInputAttributeDescription *via, uint32_t *nvia, VkVertexInputBindingDivisorDescriptionKHR *vdiv,
                                     uint32_t *ndiv, uint32_t *mask, uint32_t *dyn, uint32_t stv[32])
 {
     *nvib = *nvia = *ndiv = *mask = *dyn = 0; memset(stv, 0, 32 * sizeof *stv);
-    uint8_t kind[32]; nvmtl_spv_input_kinds(vs, vn, kind);
     uint32_t described = 0;
     for (uint32_t k = 0; vin && k < vin->nattr && k < NVMTL_NVIN; k++) {
         uint32_t loc = vin->attr[k].location, buf = vin->attr[k].buffer;
@@ -6284,10 +6608,12 @@ _Static_assert(sizeof(((nvk_pipeline *)0)->tess_vb) / sizeof(uint32_t) == NVMTL_
 _Static_assert(NVMTL_LOAD_ALL == (1u << (NVMTL_NCOL + 2)) - 1u, "NVMTL_LOAD_ALL must be every load bit: NVMTL_NCOL colour + depth + stencil");
 _Static_assert(NVMTL_RPX_MAX == (1u << (NVMTL_NCOL + 2)) - 4u, "NVMTL_RPX_MAX must be every nonzero load key minus the 3 that rpv[] holds");
 
+static void nvmtl_air_nir_release(nvk_pipeline *p);
 static void nvmtl_failed_pipeline(nvk_pipeline *pipeline)
 {
     if (pipeline->pipe) pvkDestroyPipeline(g_dev, (VkPipeline)pipeline->pipe, NULL);
     if (pipeline->mod) pvkDestroyShaderModule(g_dev, (VkShaderModule)pipeline->mod, NULL);
+    nvmtl_air_nir_release(pipeline);
     if (pipeline->layout) pvkDestroyPipelineLayout(g_dev, (VkPipelineLayout)pipeline->layout, NULL);
     if (pipeline->rp) pvkDestroyRenderPass(g_dev, (VkRenderPass)pipeline->rp, NULL);
     free(pipeline->ag_src);
@@ -6333,6 +6659,7 @@ void nvmtl_vk_pipeline_try_gl_uniform(const void *vs, size_t vn, const void *fs,
 {
     if ((vi >= 32 && fi >= 32) || !base || !base->pipe || base->gl_uniform_alt
         || !nvmtl_uniform_cbuf_on() || !g_glUniformLayout) return;
+    if (!nvmtl_xlate_ready() || !xlate_promote_uniform) return;   // round 30: the SPIR-V road's promotion is the translator's
     base->gl_uniform_tracked = 1;
     if (g_cbuf_stats) atomic_fetch_add_explicit(&g_cbuf_pipeline_attempts, 1, memory_order_relaxed);
     NSData *original[2] = { [NSData dataWithBytes:vs length:vn], [NSData dataWithBytes:fs length:fn] };
@@ -6341,11 +6668,12 @@ void nvmtl_vk_pipeline_try_gl_uniform(const void *vs, size_t vn, const void *fs,
     uint32_t extents[2] = { 0, 0 }, slots[2] = { 0, 0 };
     for (unsigned stage = 0; stage < 2; stage++) {
         if (index[stage] >= 32) continue;
+        if (nvmtl_ntx_blocked(NVMTL_NTX_LOWER, nil, nil, @"a GL program's uniform buffer promoted in its SPIR-V", nil)) continue;
         NSData *prepared = nvmtl_preserve_readonly_metadata(original[stage]);
         uint8_t *bytes = NULL; size_t size = 0; char error[256] = {0};
-        if (!xlate_promote_uniform(prepared.bytes, prepared.length, index[stage], g_cbuf_limit,
+        if (!xl_promote_uniform(prepared.bytes, prepared.length, index[stage], g_cbuf_limit,
                                   &bytes, &size, &extents[stage], error, sizeof error)) {
-            modules[stage] = [NSData dataWithBytes:bytes length:size]; xlate_free(bytes, size);
+            modules[stage] = [NSData dataWithBytes:bytes length:size]; xl_free(bytes, size);
             slots[stage] = index[stage] + 1;
         } else {
             nvlog("uniform-cbuf: %s slot %u stays physical: %s", stage ? "fragment" : "vertex", index[stage], error);
@@ -6372,147 +6700,14 @@ void nvmtl_vk_pipeline_try_gl_uniform(const void *vs, size_t vn, const void *fs,
         syslog(LOG_NOTICE, "NullMoth: uniform-cbuf: GL pipeline ready (vertex slot %u, %u B; fragment slot %u, %u B); original retained",
                vi, extents[0], fi, extents[1]);
 }
-static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend_,
-                                         const void *vin_, uint32_t samples, const nvk_tess_desc *td, const nvk_rt *rt, void *out_, int uniform_layout)
+// The fixed and dynamic state every render pipeline is made with, and the pipeline: the SPIR-V road's stages
+// (nvmtl_vk_pipeline_create_impl_lifetime_body) and the AIR-to-NIR road's (nvmtl_vk_pipeline_create_nir) alike.
+static VkResult nvmtl_graphics_pipeline_make(nvk_pipeline *out, const VkPipelineShaderStageCreateInfo *stages, uint32_t nstages,
+                                             const VkVertexInputBindingDescription *vib, uint32_t nvib,
+                                             const VkVertexInputAttributeDescription *via, uint32_t nvia,
+                                             const VkVertexInputBindingDivisorDescriptionKHR *vdiv, uint32_t ndiv,
+                                             const nvk_tess_desc *td, const nvk_rt *rt, uint32_t samples, int hasDepth)
 {
-    if (nvmtl_heap_binding_refused(vs, vn, "vertex") || nvmtl_heap_binding_refused(fs, fn, "fragment")) return -1;
-    const nvk_blend_state *blend = (const nvk_blend_state *)blend_; const nvk_vertex_input *vin = (const nvk_vertex_input *)vin_; nvk_pipeline *out = (nvk_pipeline *)out_;
-    nvk_rt lrt;
-    if (!rt) {
-        memset(&lrt, 0, sizeof lrt); lrt.ncol = vkfmt ? 1u : 0u; lrt.cfmt[0] = vkfmt; lrt.dfmt = depthfmt;
-        lrt.blend[0] = blend ? *blend : (nvk_blend_state){ VK_FALSE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
-                                                           VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, 0xf };
-        rt = &lrt;
-    }
-    if (samples != 1 && samples != 2 && samples != 4 && samples != 8) { nvlog("pipeline: rasterSampleCount %u is not carried (1, 2, 4, 8)", samples); return -1; }
-    // A8 colour attachments are attached through identity views (nvmtl_vk_cmd_attachment_view): their framebuffer-fetch
-    // reads are given Metal's (0,0,0,r) in the shader instead (nvmtl_a8_fetch.h)
-    NSData *a8data = nil;
-    if (rt->a8_mask && nvmtl_fbfetch_on()) {
-        uint32_t *patched = NULL; size_t patched_bytes = 0;
-        const int remapped = nvmtl_spirv_a8_fetch(fs, fn, rt->a8_mask, &patched, &patched_bytes);
-        if (remapped < 0) { nvlog("pipeline: the A8 framebuffer-fetch remap cannot read this fragment shader - pipeline REFUSED"); return -1; }
-        if (remapped) { a8data = [NSData dataWithBytesNoCopy:patched length:patched_bytes freeWhenDone:YES]; fs = a8data.bytes; fn = a8data.length; }
-    }
-    NSData *vdata = nvmtl_address_shader(vs, vn), *fdata = nvmtl_address_shader(fs, fn);
-    if (!vdata || !fdata) return -1;
-    vs = vdata.bytes; vn = vdata.length; fs = fdata.bytes; fn = fdata.length;
-    if (nvmtl_vk_init()) return -1;
-    memset(out, 0, sizeof *out);
-    out->gl_uniform_layout = (uint32_t)uniform_layout;
-    NSData *tvsd = nil, *ttcd = nil;
-    if (td) {
-        if (!g_tess) { nvlog("tess pipeline REFUSED: this device reports no tessellationShader"); return -1; }
-        nvt_tese t0;
-        if (nvt_scan_tese((const uint32_t *)vs, vn / 4, &t0) || t0.model != 2) { nvlog("tess pipeline REFUSED: the vertex module is not a TessellationEvaluation module after address lowering"); return -1; }
-        uint32_t spacing = td->partition == 2 ? 3 : td->partition == 3 ? 2 : 1;
-        const char *flip = getenv("NVMTL_TESS_ORDER_FLIP"); int fl = flip && *flip == '1';
-        uint32_t order = ((td->winding == 0) != fl) ? 5 : 4;
-        size_t ten = 0, tcn = 0, gvn = 0; uint32_t pidloc = ~0u, nvb = 0; const char *why = NULL; char why2[256] = "";
-        uint32_t *te = nvmtl_tess_patch_tese((const uint32_t *)vs, vn / 4, spacing, order, &ten, &pidloc, &why);
-        if (!te) { nvlog("tess pipeline REFUSED: %s", why ? why : "?"); return -1; }
-        uint32_t *tc = nvmtl_tess_make_tcs(&t0, td, vin, pidloc, out->tess_vb, &nvb, &tcn, why2, sizeof why2);
-        uint32_t *gv = tc ? nvmtl_tess_make_vs(&gvn) : NULL;
-        if (!tc || !gv) { nvlog("tess pipeline REFUSED: %s", tc ? "out of memory building the tessellation vertex stage" : why2); free(te); free(tc); return -1; }
-        vdata = [NSData dataWithBytesNoCopy:te length:ten * 4 freeWhenDone:YES];
-        ttcd = [NSData dataWithBytesNoCopy:tc length:tcn * 4 freeWhenDone:YES];
-        tvsd = [NSData dataWithBytesNoCopy:gv length:gvn * 4 freeWhenDone:YES];
-        vs = vdata.bytes; vn = vdata.length;
-        out->tess = 1; out->tess_n = td->n; out->tess_cpidx = td->cpidx; out->tess_nvb = nvb;
-        nvlog("tess pipeline: %s patch, %u control points, partition %u, winding %u%s, factor step %u, scale %u, cp index %u, max %.0f, "
-              "%u vertex buffer(s) pulled, patch_id at Location %d, instance_id Location %d",
-              td->patch_type == 2 ? "quad" : "triangle", td->n, td->partition, td->winding, fl ? " (vertex order STRAIGHT by NVMTL_TESS_ORDER_FLIP - the negative control)" : "",
-              td->stepfn, td->scale_en, td->cpidx, (double)td->maxf, nvb, (int)pidloc, (int)td->inst_loc);
-    }
-    VkVertexInputBindingDescription vib[NVMTL_NVIN]; VkVertexInputAttributeDescription via[NVMTL_NVIN]; uint32_t nvib = 0, nvia = 0;
-    VkVertexInputBindingDivisorDescriptionKHR vdiv[NVMTL_NVIN]; uint32_t ndiv = 0;
-    out->vin_dyn = 0;
-    if (!td && nvmtl_vertex_input_build(vin, vs, vn, vib, &nvib, via, &nvia, vdiv, &ndiv, &out->vin_mask, &out->vin_dyn, out->vin_stride)) return -1;
-    if (out->vin_dyn && !pvkCmdBindVertexBuffers2) { nvlog("apps-dyn pipeline: layout(s) %#x are MTLBufferLayoutStrideDynamic and "
-        "vkCmdBindVertexBuffers2 is not loaded — REFUSED", out->vin_dyn); return -1; }
-    int hasDepth = rt->dfmt != 0;
-    out->has_depth = hasDepth; out->dfmt = rt->dfmt; out->cfmt = rt->ncol ? rt->cfmt[0] : 0u; out->samples = samples;
-    out->ncol = rt->ncol; memcpy(out->cfmts, rt->cfmt, sizeof out->cfmts);
-    out->has_stencil = rt->dfmt >= VK_FORMAT_S8_UINT && rt->dfmt <= VK_FORMAT_D32_SFLOAT_S8_UINT;
-    out->view_mask = g_mv_views ? rt->view_mask : 0u;
-    for (uint32_t i = 0; samples > 1 && i < rt->ncol; i++) if (rt->cfmt[i]) out->rmask |= 1u << i;
-    out->stex_hi[0] = nvmtl_spirv_stex_hi(vs, vn); out->stex_hi[1] = nvmtl_spirv_stex_hi(fs, fn);
-    nvmtl_spirv_texel_mask(vs, vn, out->tbm[0]); nvmtl_spirv_texel_mask(fs, fn, out->tbm[1]);
-    out->tbany = 0; for (int k = 0; k < 4; k++) out->tbany |= (out->tbm[0][k] | out->tbm[1][k]) != 0;
-    (void)vkfmt;
-    VkRenderPass pass = VK_NULL_HANDLE;
-    VKCK(nvmtl_make_render_pass(out, 0, &pass), "vkCreateRenderPass");
-    out->rp = pass;
-
-    if (!nvmtl_spirv_ok(vs, vn, "vertex module") || !nvmtl_spirv_ok(fs, fn, "fragment module")) return -1;
-    if (!td) out->gmask_ok = (uint32_t)(nvmtl_spirv_bmask(vs, vn, out->gmask[0]) && nvmtl_spirv_bmask(fs, fn, out->gmask[1]));
-    if (!td) out->gmask2_ok = (uint32_t)(nvmtl_spirv_bmask_x(vs, vn, out->gmask2[0], 1) && nvmtl_spirv_bmask_x(fs, fn, out->gmask2[1], 1));
-    VkShaderModuleCreateInfo vsm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, vn, (const uint32_t *)vs };
-    uint32_t *fcopy = (uint32_t *)malloc(fn);
-    if (!fcopy) { nvlog("vk: out of memory copying the fragment module"); return -1; }
-    memcpy(fcopy, fs, fn);
-    if (ensure_descriptors()) { free(fcopy); return -1; }
-    if (!g_heapSet && (nvmtl_spirv_uses_set(vs, vn / 4, 2) || nvmtl_spirv_uses_set(fs, fn / 4, 2))) {
-        free(fcopy); nvlog("vk: render pipeline REFUSED - a shader indexes the bindless heap (set 2) and this device has none"); return -1; }
-    nvmtl_spirv_retarget_set(fcopy, fn / 4, 1);
-    size_t fbytes = fn; uint32_t fetch_copy_mask = 0;
-    if (!nvmtl_fbfetch_on() && nvmtl_fetch_copy_on()) {   /* a colour-reading fragment shader: its reads become texel fetches of copies */
-        const uint32_t m = nvmtl_spirv_fetch_mask(fs, fn);
-        size_t nw2 = 0; uint32_t *rw = m ? nvmtl_spirv_fetch_to_texture(fcopy, fn / 4, &nw2) : NULL;
-        if (rw) { free(fcopy); fcopy = rw; fbytes = nw2 * 4; fetch_copy_mask = m;
-                  static int said; if (said++ < 8) nvlog("vk: fragment shader reads colour 0x%x through copies", m); }
-        else if (m) { static int said; if (said++ < 8) nvlog("vk: could not rewrite a colour-reading fragment shader - it keeps the dummy image"); }
-    }
-    VkShaderModuleCreateInfo fsm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, fbytes, fcopy };
-    VkShaderModule vmod = VK_NULL_HANDLE, fmod = VK_NULL_HANDLE, tvm = VK_NULL_HANDLE, tcm = VK_NULL_HANDLE;
-    NVMTL_PIPELINE_STAGE(pvkCreateShaderModule(g_dev, &vsm, NULL, &vmod), "vkCreateShaderModule(vertex)");
-    NVMTL_PIPELINE_STAGE(pvkCreateShaderModule(g_dev, &fsm, NULL, &fmod), "vkCreateShaderModule(fragment)");
-    VkPipelineShaderStageCreateInfo stages[4] = {
-        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, td ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT, vmod, "main", NULL },
-        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fmod, "main", NULL } };
-    uint32_t nstages = 2;
-    if (td) {
-        VkShaderModuleCreateInfo tvi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, tvsd.length, (const uint32_t *)tvsd.bytes };
-        VkShaderModuleCreateInfo tci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, ttcd.length, (const uint32_t *)ttcd.bytes };
-        NVMTL_PIPELINE_STAGE(pvkCreateShaderModule(g_dev, &tvi, NULL, &tvm), "vkCreateShaderModule(tessellation vertex)");
-        NVMTL_PIPELINE_STAGE(pvkCreateShaderModule(g_dev, &tci, NULL, &tcm), "vkCreateShaderModule(tessellation control)");
-        stages[nstages++] = (VkPipelineShaderStageCreateInfo){ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, tvm, "main", NULL };
-        stages[nstages++] = (VkPipelineShaderStageCreateInfo){ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tcm, "main", NULL };
-    }
-
-    if (ensure_descriptors()) goto pipeline_failed;
-    VkDescriptorSetLayout resourceLayout = uniform_layout ? g_glUniformLayout : g_setLayout;
-    VkDescriptorSetLayout sl2[4] = { resourceLayout, resourceLayout, g_heapLayout, VK_NULL_HANDLE };
-    uint32_t nsl = g_heapSet ? 3 : 2;
-    out->fetch_mask = nvmtl_fbfetch_on() ? nvmtl_spirv_fetch_mask(fs, fn) : 0;
-    out->fetch_zero = nvmtl_fbfetch_on() ? 0 : nvmtl_spirv_fetch_mask(fs, fn);
-    out->fetch_copy = fetch_copy_mask;   /* decided before the module was made: the rewrite changes the module */
-    if (out->fetch_copy) out->fetch_zero = 0;
-    if (out->fetch_copy) {
-        pthread_mutex_lock(&g_desc_lock); const int fl = nvmtl_fcopy_layout_locked(); pthread_mutex_unlock(&g_desc_lock);
-        if (fl) { nvlog("vk: fetch copy layout could not be made - pipeline refused"); return -1; }
-        if (!g_heapSet) sl2[2] = g_emptyLayout;
-        sl2[3] = g_fcopyLayout; nsl = 4;
-    } else if (out->fetch_mask || out->fetch_zero) {
-        pthread_mutex_lock(&g_desc_lock); const int fl = nvmtl_fetch_layouts_locked(); pthread_mutex_unlock(&g_desc_lock);
-        if (fl) { nvlog("vk: framebuffer fetch layouts could not be made - pipeline refused"); return -1; }
-        if (!g_heapSet) sl2[2] = g_emptyLayout;
-        sl2[3] = g_fetchLayout; nsl = 4;
-    }
-    VkPushConstantRange pc[2]; uint32_t npc = 0;
-    if (td) pc[npc++] = (VkPushConstantRange){ VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, NVMTL_TESS_PC_BYTES };
-    out->stencil_emu = nvmtl_spirv_stencil_emu(fs, fn);
-    // NVMTL_SKIP_FS=<hex>[,<hex>...]: draws with a fragment shader of that FNV-1a hash (the trace's "fs %08x") are skipped,
-    // to find which shader hangs the GPU. A diagnostic only; unset, nothing is skipped.
-    { const char *sk = getenv("NVMTL_SKIP_FS"); out->skip_draws = 0;
-      if (sk && *sk) { uint32_t hh = 2166136261u; const uint8_t *bb = (const uint8_t *)fs; for (size_t i = 0; i < fn; i++) { hh ^= bb[i]; hh *= 16777619u; }
-          char want[16]; snprintf(want, sizeof want, "%08x", hh); if (strstr(sk, want)) { out->skip_draws = 1; nvlog("NVMTL_SKIP_FS: fragment shader %s - its draws are skipped", want); } } }
-    if (g_sample_locations) pc[npc++] = (VkPushConstantRange){ VK_SHADER_STAGE_FRAGMENT_BIT, NVMTL_SAMPLE_POSITION_OFFSET,
-        out->stencil_emu ? NVMTL_STENCIL_EMU_OFFSET + 4u - NVMTL_SAMPLE_POSITION_OFFSET : NVMTL_SAMPLE_POSITION_BYTES };
-    else if (out->stencil_emu) pc[npc++] = (VkPushConstantRange){ VK_SHADER_STAGE_FRAGMENT_BIT, NVMTL_STENCIL_EMU_OFFSET, 4u };
-    VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, nsl, sl2, npc, npc ? pc : NULL };
-    NVMTL_PIPELINE_STAGE(nvmtl_opaque_CreatePipelineLayout(g_dev, &plci, NULL, &out->layout), "vkCreatePipelineLayout");
-
     VkPipelineVertexInputDivisorStateCreateInfoKHR vdi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_KHR, NULL, ndiv, vdiv };
     VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, ndiv ? &vdi : NULL, 0, nvib, vib, nvia, via };
     VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0,
@@ -6545,7 +6740,7 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     // path disabled rather than making every pipeline use depth bias, and reset it for every new Metal encoder.
     VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, NULL, 0,
         VK_FALSE, rt->discard ? VK_TRUE : VK_FALSE, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0, 0, 0, 1.0f };
-    if (rt->a2one && !g_a2one) { nvlog("pipeline REFUSED: alphaToOneEnabled and this device has no alphaToOne feature"); goto pipeline_failed; }
+    if (rt->a2one && !g_a2one) { nvlog("pipeline REFUSED: alphaToOneEnabled and this device has no alphaToOne feature"); return VK_ERROR_FEATURE_NOT_PRESENT; }
     VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0,
         (VkSampleCountFlagBits)(samples > 1 ? samples : 1), VK_FALSE, 0, NULL,
         rt->a2c ? VK_TRUE : VK_FALSE, rt->a2one ? VK_TRUE : VK_FALSE };
@@ -6553,7 +6748,7 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     VkSampleLocationEXT default_vk[8];
     VkPipelineSampleLocationsStateCreateInfoEXT sample_state = { VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT };
     if (g_sample_locations && samples > 1) {
-        if (nvmtl_sample_default(samples > 1 ? samples : 1, &default_sample)) goto pipeline_failed;
+        if (nvmtl_sample_default(samples > 1 ? samples : 1, &default_sample)) return VK_ERROR_INITIALIZATION_FAILED;
         sample_state.sampleLocationsEnable = VK_TRUE;
         sample_state.sampleLocationsInfo = nvmtl_sample_info(&default_sample, default_vk);
         ms.pNext = &sample_state;
@@ -6572,7 +6767,154 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
         VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_FALSE, VK_FALSE, { 0 }, { 0 }, 0.0f, 1.0f };
     VkGraphicsPipelineCreateInfo gp = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, NULL, 0, nstages, stages,
         &vi, &ia, td ? &tss : NULL, &vps, &rs, &ms, hasDepth ? &ds : NULL, &cb, &dsci, out->layout, out->rp, 0, VK_NULL_HANDLE, -1 };
-    NVMTL_PIPELINE_STAGE(nvmtl_opaque_CreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &gp, NULL, &out->pipe), "vkCreateGraphicsPipelines");
+    return nvmtl_opaque_CreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &gp, NULL, &out->pipe);
+}
+static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend_,
+                                         const void *vin_, uint32_t samples, const nvk_tess_desc *td, const nvk_rt *rt, void *out_, int uniform_layout)
+{
+    if (nvmtl_heap_binding_refused(vs, vn, "vertex") || nvmtl_heap_binding_refused(fs, fn, "fragment")) return -1;
+    const nvk_blend_state *blend = (const nvk_blend_state *)blend_; const nvk_vertex_input *vin = (const nvk_vertex_input *)vin_; nvk_pipeline *out = (nvk_pipeline *)out_;
+    nvk_rt lrt;
+    if (!rt) {
+        memset(&lrt, 0, sizeof lrt); lrt.ncol = vkfmt ? 1u : 0u; lrt.cfmt[0] = vkfmt; lrt.dfmt = depthfmt;
+        lrt.blend[0] = blend ? *blend : (nvk_blend_state){ VK_FALSE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+                                                           VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, 0xf };
+        rt = &lrt;
+    }
+    if (samples != 1 && samples != 2 && samples != 4 && samples != 8) { nvlog("pipeline: rasterSampleCount %u is not carried (1, 2, 4, 8)", samples); return -1; }
+    // A8 colour attachments are attached through identity views (nvmtl_vk_cmd_attachment_view): their framebuffer-fetch
+    // reads are given Metal's (0,0,0,r) in the shader instead (nvmtl_a8_fetch.h)
+    NSData *a8data = nil;
+    if (rt->a8_mask && nvmtl_fbfetch_on()) {
+        uint32_t *patched = NULL; size_t patched_bytes = 0;
+        const int remapped = nvmtl_spirv_a8_fetch(fs, fn, rt->a8_mask, &patched, &patched_bytes);
+        if (remapped < 0) { nvlog("pipeline: the A8 framebuffer-fetch remap cannot read this fragment shader - pipeline REFUSED"); return -1; }
+        if (remapped) { a8data = [NSData dataWithBytesNoCopy:patched length:patched_bytes freeWhenDone:YES]; fs = a8data.bytes; fn = a8data.length; }
+    }
+    NSData *vdata = nvmtl_address_shader(vs, vn), *fdata = nvmtl_address_shader(fs, fn);
+    if (!vdata || !fdata) return -1;
+    vs = vdata.bytes; vn = vdata.length; fs = fdata.bytes; fn = fdata.length;
+    if (nvmtl_vk_init()) return -1;
+    memset(out, 0, sizeof *out);
+    out->kept8[0] = nvmtl_kept8_of(vs, vn); out->kept8[1] = nvmtl_kept8_of(fs, fn);
+    out->gl_uniform_layout = (uint32_t)uniform_layout;
+    NSData *tvsd = nil, *ttcd = nil;
+    if (td) {
+        if (!g_tess) { nvlog("tess pipeline REFUSED: this device reports no tessellationShader"); return -1; }
+        nvt_tese t0;
+        if (nvt_scan_tese((const uint32_t *)vs, vn / 4, &t0) || t0.model != 2) { nvlog("tess pipeline REFUSED: the vertex module is not a TessellationEvaluation module after address lowering"); return -1; }
+        uint32_t spacing = td->partition == 2 ? 3 : td->partition == 3 ? 2 : 1;
+        const char *flip = getenv("NVMTL_TESS_ORDER_FLIP"); int fl = flip && *flip == '1';
+        uint32_t order = ((td->winding == 0) != fl) ? 5 : 4;
+        size_t ten = 0, tcn = 0, gvn = 0; uint32_t pidloc = ~0u, nvb = 0; const char *why = NULL; char why2[256] = "";
+        uint32_t *te = nvmtl_tess_patch_tese((const uint32_t *)vs, vn / 4, spacing, order, &ten, &pidloc, &why);
+        if (!te) { nvlog("tess pipeline REFUSED: %s", why ? why : "?"); return -1; }
+        uint32_t *tc = nvmtl_tess_make_tcs(&t0, td, vin, pidloc, out->tess_vb, &nvb, &tcn, why2, sizeof why2);
+        uint32_t *gv = tc ? nvmtl_tess_make_vs(&gvn) : NULL;
+        if (!tc || !gv) { nvlog("tess pipeline REFUSED: %s", tc ? "out of memory building the tessellation vertex stage" : why2); free(te); free(tc); return -1; }
+        vdata = [NSData dataWithBytesNoCopy:te length:ten * 4 freeWhenDone:YES];
+        ttcd = [NSData dataWithBytesNoCopy:tc length:tcn * 4 freeWhenDone:YES];
+        tvsd = [NSData dataWithBytesNoCopy:gv length:gvn * 4 freeWhenDone:YES];
+        vs = vdata.bytes; vn = vdata.length;
+        out->tess = 1; out->tess_n = td->n; out->tess_cpidx = td->cpidx; out->tess_nvb = nvb;
+        nvlog("tess pipeline: %s patch, %u control points, partition %u, winding %u%s, factor step %u, scale %u, cp index %u, max %.0f, "
+              "%u vertex buffer(s) pulled, patch_id at Location %d, instance_id Location %d",
+              td->patch_type == 2 ? "quad" : "triangle", td->n, td->partition, td->winding, fl ? " (vertex order STRAIGHT by NVMTL_TESS_ORDER_FLIP - the negative control)" : "",
+              td->stepfn, td->scale_en, td->cpidx, (double)td->maxf, nvb, (int)pidloc, (int)td->inst_loc);
+    }
+    VkVertexInputBindingDescription vib[NVMTL_NVIN]; VkVertexInputAttributeDescription via[NVMTL_NVIN]; uint32_t nvib = 0, nvia = 0;
+    VkVertexInputBindingDivisorDescriptionKHR vdiv[NVMTL_NVIN]; uint32_t ndiv = 0;
+    out->vin_dyn = 0;
+    uint8_t vkind[32]; nvmtl_spv_input_kinds(vs, vn, vkind);
+    if (!td && nvmtl_vertex_input_build(vin, vkind, vib, &nvib, via, &nvia, vdiv, &ndiv, &out->vin_mask, &out->vin_dyn, out->vin_stride)) return -1;
+    if (out->vin_dyn && !pvkCmdBindVertexBuffers2) { nvlog("apps-dyn pipeline: layout(s) %#x are MTLBufferLayoutStrideDynamic and "
+        "vkCmdBindVertexBuffers2 is not loaded — REFUSED", out->vin_dyn); return -1; }
+    int hasDepth = rt->dfmt != 0;
+    out->has_depth = hasDepth; out->dfmt = rt->dfmt; out->cfmt = rt->ncol ? rt->cfmt[0] : 0u; out->samples = samples;
+    out->ncol = rt->ncol; memcpy(out->cfmts, rt->cfmt, sizeof out->cfmts);
+    out->has_stencil = rt->dfmt >= VK_FORMAT_S8_UINT && rt->dfmt <= VK_FORMAT_D32_SFLOAT_S8_UINT;
+    out->view_mask = g_mv_views ? rt->view_mask : 0u;
+    for (uint32_t i = 0; samples > 1 && i < rt->ncol; i++) if (rt->cfmt[i]) out->rmask |= 1u << i;
+    out->stex_hi[0] = nvmtl_spirv_stex_hi(vs, vn); out->stex_hi[1] = nvmtl_spirv_stex_hi(fs, fn);
+    nvmtl_spirv_texel_mask(vs, vn, out->tbm[0]); nvmtl_spirv_texel_mask(fs, fn, out->tbm[1]);
+    out->tbany = 0; for (int k = 0; k < 4; k++) out->tbany |= (out->tbm[0][k] | out->tbm[1][k]) != 0;
+    (void)vkfmt;
+    VkRenderPass pass = VK_NULL_HANDLE;
+    VKCK(nvmtl_make_render_pass(out, 0, &pass), "vkCreateRenderPass");
+    out->rp = pass;
+
+    if (!nvmtl_spirv_ok(vs, vn, "vertex module") || !nvmtl_spirv_ok(fs, fn, "fragment module")) return -1;
+    if (!td) out->gmask_ok = (uint32_t)(nvmtl_spirv_bmask(vs, vn, out->gmask[0]) && nvmtl_spirv_bmask(fs, fn, out->gmask[1]));
+    if (!td) out->gmask2_ok = (uint32_t)(nvmtl_spirv_bmask_x(vs, vn, out->gmask2[0], 1) && nvmtl_spirv_bmask_x(fs, fn, out->gmask2[1], 1));
+    VkShaderModuleCreateInfo vsm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, vn, (const uint32_t *)vs };
+    uint32_t *fcopy = (uint32_t *)malloc(fn);
+    if (!fcopy) { nvlog("vk: out of memory copying the fragment module"); return -1; }
+    memcpy(fcopy, fs, fn);
+    if (ensure_descriptors()) { free(fcopy); return -1; }
+    if (!g_heapSet && (nvmtl_spirv_uses_set(vs, vn / 4, 2) || nvmtl_spirv_uses_set(fs, fn / 4, 2))) {
+        free(fcopy); nvlog("vk: render pipeline REFUSED - a shader indexes the bindless heap (set 2) and this device has none"); return -1; }
+    nvmtl_spirv_retarget_set(fcopy, fn / 4, 1);
+    size_t fbytes = fn; uint32_t fetch_copy_mask = 0;
+    const int fdirect = nvmtl_fetch_direct_on();
+    if (!nvmtl_fbfetch_on() && (nvmtl_fetch_copy_on() || fdirect)) {   /* a colour-reading fragment shader: its reads become texel fetches */
+        const uint32_t m = nvmtl_spirv_fetch_mask(fs, fn);
+        size_t nw2 = 0; uint32_t *rw = m ? nvmtl_spirv_fetch_to_texture(fcopy, fn / 4, &nw2) : NULL;
+        if (rw) { free(fcopy); fcopy = rw; fbytes = nw2 * 4; fetch_copy_mask = m;
+                  static int said; if (said++ < 8) nvlog("vk: fragment shader reads colour 0x%x %s", m, fdirect ? "directly (the pass's own views)" : "through copies"); }
+        else if (m) { static int said; if (said++ < 8) nvlog("vk: could not rewrite a colour-reading fragment shader - it keeps the dummy image"); }
+    }
+    VkShaderModuleCreateInfo fsm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, fbytes, fcopy };
+    VkShaderModule vmod = VK_NULL_HANDLE, fmod = VK_NULL_HANDLE, tvm = VK_NULL_HANDLE, tcm = VK_NULL_HANDLE;
+    NVMTL_PIPELINE_STAGE(pvkCreateShaderModule(g_dev, &vsm, NULL, &vmod), "vkCreateShaderModule(vertex)");
+    NVMTL_PIPELINE_STAGE(pvkCreateShaderModule(g_dev, &fsm, NULL, &fmod), "vkCreateShaderModule(fragment)");
+    VkPipelineShaderStageCreateInfo stages[4] = {
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, td ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT, vmod, "main", NULL },
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fmod, "main", NULL } };
+    uint32_t nstages = 2;
+    if (td) {
+        VkShaderModuleCreateInfo tvi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, tvsd.length, (const uint32_t *)tvsd.bytes };
+        VkShaderModuleCreateInfo tci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, ttcd.length, (const uint32_t *)ttcd.bytes };
+        NVMTL_PIPELINE_STAGE(pvkCreateShaderModule(g_dev, &tvi, NULL, &tvm), "vkCreateShaderModule(tessellation vertex)");
+        NVMTL_PIPELINE_STAGE(pvkCreateShaderModule(g_dev, &tci, NULL, &tcm), "vkCreateShaderModule(tessellation control)");
+        stages[nstages++] = (VkPipelineShaderStageCreateInfo){ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, tvm, "main", NULL };
+        stages[nstages++] = (VkPipelineShaderStageCreateInfo){ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tcm, "main", NULL };
+    }
+
+    if (ensure_descriptors()) goto pipeline_failed;
+    VkDescriptorSetLayout resourceLayout = uniform_layout ? g_glUniformLayout : g_setLayout;
+    VkDescriptorSetLayout sl2[4] = { resourceLayout, resourceLayout, g_heapLayout, VK_NULL_HANDLE };
+    uint32_t nsl = g_heapSet ? 3 : 2;
+    out->fetch_mask = nvmtl_fbfetch_on() ? nvmtl_spirv_fetch_mask(fs, fn) : 0;
+    out->fetch_zero = nvmtl_fbfetch_on() ? 0 : nvmtl_spirv_fetch_mask(fs, fn);
+    out->fetch_copy = fdirect ? 0 : fetch_copy_mask;   /* decided before the module was made: the rewrite changes the module */
+    out->fetch_direct = fdirect ? fetch_copy_mask : 0;
+    if (out->fetch_copy || out->fetch_direct) out->fetch_zero = 0;
+    if (out->fetch_copy || out->fetch_direct) {
+        pthread_mutex_lock(&g_desc_lock); const int fl = nvmtl_fcopy_layout_locked(); pthread_mutex_unlock(&g_desc_lock);
+        if (fl) { nvlog("vk: fetch copy layout could not be made - pipeline refused"); return -1; }
+        if (!g_heapSet) sl2[2] = g_emptyLayout;
+        sl2[3] = g_fcopyLayout; nsl = 4;
+    } else if (out->fetch_mask || out->fetch_zero) {
+        pthread_mutex_lock(&g_desc_lock); const int fl = nvmtl_fetch_layouts_locked(); pthread_mutex_unlock(&g_desc_lock);
+        if (fl) { nvlog("vk: framebuffer fetch layouts could not be made - pipeline refused"); return -1; }
+        if (!g_heapSet) sl2[2] = g_emptyLayout;
+        sl2[3] = g_fetchLayout; nsl = 4;
+    }
+    VkPushConstantRange pc[2]; uint32_t npc = 0;
+    if (td) pc[npc++] = (VkPushConstantRange){ VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, NVMTL_TESS_PC_BYTES };
+    out->stencil_emu = nvmtl_spirv_stencil_emu(fs, fn);
+    // NVMTL_SKIP_FS=<hex>[,<hex>...]: draws with a fragment shader of that FNV-1a hash (the trace's "fs %08x") are skipped,
+    // to find which shader hangs the GPU. A diagnostic only; unset, nothing is skipped.
+    { const char *sk = getenv("NVMTL_SKIP_FS"); out->skip_draws = 0;
+      if (sk && *sk) { uint32_t hh = 2166136261u; const uint8_t *bb = (const uint8_t *)fs; for (size_t i = 0; i < fn; i++) { hh ^= bb[i]; hh *= 16777619u; }
+          char want[16]; snprintf(want, sizeof want, "%08x", hh); if (strstr(sk, want)) { out->skip_draws = 1; nvlog("NVMTL_SKIP_FS: fragment shader %s - its draws are skipped", want); } } }
+    if (g_sample_locations) pc[npc++] = (VkPushConstantRange){ VK_SHADER_STAGE_FRAGMENT_BIT, NVMTL_SAMPLE_POSITION_OFFSET,
+        out->stencil_emu ? NVMTL_STENCIL_EMU_OFFSET + 4u - NVMTL_SAMPLE_POSITION_OFFSET : NVMTL_SAMPLE_POSITION_BYTES };
+    else if (out->stencil_emu) pc[npc++] = (VkPushConstantRange){ VK_SHADER_STAGE_FRAGMENT_BIT, NVMTL_STENCIL_EMU_OFFSET, 4u };
+    VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, nsl, sl2, npc, npc ? pc : NULL };
+    NVMTL_PIPELINE_STAGE(nvmtl_opaque_CreatePipelineLayout(g_dev, &plci, NULL, &out->layout), "vkCreatePipelineLayout");
+
+    NVMTL_PIPELINE_STAGE(nvmtl_graphics_pipeline_make(out, stages, nstages, vib, nvib, via, nvia, vdiv, ndiv, td, rt, samples, hasDepth), "vkCreateGraphicsPipelines");
     if (tcm) pvkDestroyShaderModule(g_dev, tcm, NULL);
     if (tvm) pvkDestroyShaderModule(g_dev, tvm, NULL);
     pvkDestroyShaderModule(g_dev, fmod, NULL);
@@ -6704,6 +7046,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     if (!g_heapSet && nvmtl_spirv_uses_set(cs, n / 4, 2)) {
         nvlog("vk: compute pipeline REFUSED - the kernel indexes the bindless heap (set 2) and this device has none"); return -1; }
     memset(out, 0, sizeof *out);
+    out->kept8[0] = nvmtl_kept8_of(cs, n); out->sb_unchecked = (uint32_t)g_compute_unchecked;
     if (!(flags & 1) && ag[0]) {
         if (!(out->ag_src = malloc(ag_srcn))) { nvlog("align guard: out of memory keeping a module's source - pipeline REFUSED"); return -1; }
         memcpy(out->ag_src, ag_src, ag_srcn); out->ag_srcn = ag_srcn; out->ag_mask = ag[0]; out->ag_req = ag[1] >= 8 ? ag[1] : 8;
@@ -6746,6 +7089,285 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     return 0;
 }
 
+// A compute kernel the AIR-to-NIR frontend translated (NVMTLAirNir.m). It gets the pipeline layout every compute
+// pipeline has (both stage sets and the heap, 48 bytes of push constants: the same as the SPIR-V road's, so a set bound
+// for one is compatible with the other), its descriptor masks from the result instead of a module, the align guard when
+// a buffer access promises more than 4 bytes (any misaligned buffer the kernel reads then runs a build that promises
+// none), and the pipeline compiled for local is kept as that size's variant. NVK's pipeline cache keeps its binary as it
+// keeps the SPIR-V road's (Mesa hashes the NIR it is given).
+static void nvmtl_air_nir_release(nvk_pipeline *p)
+{
+    if (p->air_nir && pnvk_air_nir_free) pnvk_air_nir_free(p->air_nir);
+    if (p->nir_owner) CFRelease((CFTypeRef)p->nir_owner);
+    p->air_nir = NULL; p->nir_owner = NULL;
+}
+int nvmtl_vk_air_nir_exports(void) { return pnvk_air_to_nir != NULL && g_dev != VK_NULL_HANDLE; }
+// the request and result version the NVK's frontend reads and writes: 4 for one without the version export, 0 for none
+int nvmtl_vk_air_nir_version(void) { return !pnvk_air_to_nir ? 0 : pnvk_air_nir_version ? pnvk_air_nir_version() : 4; }
+/* the bindless heap is set 2 of every pipeline layout (both roads): the road may read texture-array elements there */
+int nvmtl_vk_bindless_heap(void) { return !ensure_descriptors() && g_heapSet != VK_NULL_HANDLE; }
+// the heap's bindings (1, 2 or 5: sampled images, samplers, storage images, uniform and storage texel buffers), 0 for none
+int nvmtl_vk_bindless_heap_bindings(void) { return nvmtl_vk_bindless_heap() ? (int)g_heap_nbind : 0; }
+int nvmtl_vk_air_nir_size_ok(const nvk_pipeline *p, const uint32_t l[3])
+{
+    return !p || !p->air_nir || nvmtl_air_nir_size_ok(l, g_lim.maxComputeWorkGroupSize, g_lim.maxComputeWorkGroupInvocations);
+}
+int nvmtl_vk_compute_pipeline_create_nir(void *nir, const struct nvmtl_air_nir_result *res, const uint32_t local[3], nvk_pipeline *out)
+{
+    if (!nir || !res || !local || !pnvk_air_to_nir) return -1;
+    if (nvmtl_vk_init() || ensure_descriptors()) return -1;
+    if (!nvmtl_air_nir_size_ok(local, g_lim.maxComputeWorkGroupSize, g_lim.maxComputeWorkGroupInvocations)) return -1;
+    memset(out, 0, sizeof *out);
+    out->sb_unchecked = (uint32_t)g_compute_unchecked;   /* kept8 is the caller's (NVMTLAirNir.m) */
+    if (nvmtl_air_nir_masks(res, out->bmask, &out->stex_hi[0], out->tbm[0])) { nvlog("vk: AIR-to-NIR result names a texel buffer that is no texture - not used"); return -1; }
+    memcpy(out->bmask2, out->bmask, sizeof out->bmask2);
+    out->bmask_ok = out->bmask2_ok = 1;
+    out->tbany = (out->tbm[0][0] | out->tbm[0][1] | out->tbm[0][2] | out->tbm[0][3]) != 0;
+    VkDescriptorSetLayout sl2c[3] = { g_setLayout, g_setLayout, g_heapLayout };
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, NVMTL_DISPATCH_PC_BYTES };
+    VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, g_heapSet ? 3 : 2, sl2c, 1, &pcr };
+    void *layout = NULL;
+    if (nvmtl_opaque_CreatePipelineLayout(g_dev, &plci, NULL, &layout) != VK_SUCCESS) { nvlog("vk: vkCreatePipelineLayout(AIR-to-NIR compute) FAILED"); return -1; }
+    nvmtl_nir_stage_info ni = { NVMTL_STYPE_NIR_STAGE, NULL, nir };
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &ni, 0, VK_SHADER_STAGE_COMPUTE_BIT, VK_NULL_HANDLE, "main", NULL },
+        (VkPipelineLayout)layout, VK_NULL_HANDLE, -1 };
+    void *pipe = NULL;
+    VkResult r = nvmtl_opaque_CreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &pipe);
+    if (r != VK_SUCCESS || !pipe) { pvkDestroyPipelineLayout(g_dev, (VkPipelineLayout)layout, NULL); return -1; }
+    out->layout = layout; out->pipe = pipe;
+    // the buffers read through their addresses and, since round 11, those read through storage-buffer descriptors at
+    // 4-byte offsets (nvk_ssbo_align_4b): an access to either promising more than 4 bytes needs the SAFE build there
+    const uint32_t dm = res->size >= offsetof(struct nvmtl_air_nir_result, descriptor_mask) + sizeof res->descriptor_mask ? res->descriptor_mask : 0;
+    if (res->size >= NVMTL_AIR_NIR_RESULT_V2_SIZE + sizeof res->global_align && res->global_align > 4 && (res->buffer_mask | dm) && nvmtl_align_guard_on()) {
+        out->ag_mask = res->buffer_mask | dm; out->ag_req = res->global_align;
+        atomic_fetch_add(&g_ag_guarded, 1);
+    }
+    // last, after every step that can fail (as the SPIR-V road's creation does)
+    if ((out->var = calloc(NVMTL_NVAR, sizeof *out->var))) {
+        out->capvar = NVMTL_NVAR; memcpy(out->var[0].l, local, sizeof out->var[0].l); out->var[0].pipe = out->pipe; out->nvar = 1;
+    }
+    memcpy(out->nir_local, local, sizeof out->nir_local);
+    out->air_nir = nir;
+    return 0;
+}
+
+// A render pipeline whose two stages the AIR-to-NIR frontend translated (NVMTLAirNir.m): the layout, render pass, vertex
+// input and fixed and dynamic state of the SPIR-V road's (set 0 the vertex stage's, set 1 the fragment stage's, set 2 the
+// heap; the fragment stage's push range of the sample positions when the device has them, which the draw pushes), so a
+// draw binds what it binds for any pipeline. The descriptor masks come from the results, the vertex attributes' formats
+// from the component kinds the vertex result names. NVK clones both shaders; they stay the caller's. A fragment stage
+// that reads [[color(n)]] (framebuffer fetch, result.color_inputs) gets what the SPIR-V road gives its module: set 3
+// holds its input attachments (the pass's colour views behind the by-region barrier with fetch on, the dummy image with
+// it off), set 2 the heap or an empty layout, and the same fetch masks drive the draw. None of the SPIR-V road's
+// rewrites applies: the plugin sends a pipeline that needs one (A8 targets, framebuffer fetch by copies, stencil export,
+// multiview, tessellation, the GL uniform buffer) down that road instead.
+// A post-tessellation stage's inputs as the frontend lists them (result.tess_*), in the form nvt_scan_tese reads the
+// translator's module into: what nvmtl_tess_make_tcs writes. 0, or -1 and why when the result has none or its patch id is
+// not at the Location after every other input (where nvmtl_tess_patch_tese puts it).
+static int nvmtl_air_nir_tese(const struct nvmtl_air_nir_result *r, nvt_tese *t, const char **why)
+{
+    memset(t, 0, sizeof *t);
+    if (r->size < offsetof(struct nvmtl_air_nir_result, tess_inputs) + sizeof r->tess_inputs || !r->tess_domain || r->tess_domain > 2 ||
+        r->tess_input_count > NVMTL_AIR_NIR_TESS_INPUTS) { *why = "the frontend's result describes no tessellation inputs"; return -1; }
+    _Static_assert(NVMTL_AIR_NIR_TESS_INPUTS == sizeof t->in / sizeof t->in[0], "a result lists as many inputs as nvt_tese holds");
+    t->model = 2; t->domain = r->tess_domain == 2 ? 24 : 22; t->pid_kind = NVT_U;
+    for (uint32_t i = 0; i < r->tess_input_count; i++) {
+        const uint32_t k = r->tess_inputs[i].kind, c = r->tess_inputs[i].components;
+        if (k < 1 || k > 3 || c < 1 || c > 4) { *why = "a tessellation input of the frontend's result has no kind the control stage writes"; return -1; }
+        nvt_in *e = &t->in[t->nin++];
+        e->loc = r->tess_inputs[i].location; e->patch = r->tess_inputs[i].patch != 0; e->comps = c;
+        e->kind = k == 1 ? NVT_F : k == 2 ? NVT_I : NVT_U; e->arrlen = e->patch ? 0 : r->tess_inputs[i].array_length;
+        if (!t->has_loc || e->loc > t->maxloc) t->maxloc = e->loc;
+        t->has_loc = 1;
+    }
+    if (r->tess_patch_id_location != ~0u && r->tess_patch_id_location != (t->has_loc ? t->maxloc + 1 : 0)) {
+        *why = "the frontend's patch id is not at the Location after every other input"; return -1; }
+    return 0;
+}
+
+static int nvmtl_vk_pipeline_create_nir_layout(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir,
+                                               const struct nvmtl_air_nir_result *fres, const nvk_rt *rt,
+                                               const nvk_vertex_input *vin, uint32_t samples, const nvk_tess_desc *td,
+                                               nvk_pipeline *out_, int uniform_layout);
+int nvmtl_vk_pipeline_create_nir(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir, const struct nvmtl_air_nir_result *fres,
+                                 const nvk_rt *rt, const nvk_vertex_input *vin, uint32_t samples, const nvk_tess_desc *td,
+                                 nvk_pipeline *out_)
+{
+    return nvmtl_vk_pipeline_create_nir_layout(vnir, vres, fnir, fres, rt, vin, samples, td, out_, 0);
+}
+
+// Round 13: the AIR-to-NIR road's GL uniform-buffer variant, as nvmtl_vk_pipeline_try_gl_uniform makes the SPIR-V road's
+// (the stages the frontend made with NVMTL_AIR_NIR_GL_UNIFORM read slot[s] - 1 from binding 641 of their set, extent[s]
+// bytes; a stage with slot 0 is the base's). Whether to ask the frontend for it at all: the promotion on, as the SPIR-V
+// road's, with the frontend's limit the device's.
+int nvmtl_vk_gl_uniform_nir_on(void)
+{
+    return nvmtl_uniform_cbuf_on() && g_glUniformLayout && g_cbuf_limit == NVMTL_AIR_NIR_GL_UNIFORM_LIMIT;
+}
+void nvmtl_vk_pipeline_gl_uniform_nir(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir,
+                                      const struct nvmtl_air_nir_result *fres, const uint32_t slot[2], const uint32_t extent[2],
+                                      const nvk_rt *rt, const nvk_vertex_input *vin, uint32_t samples, nvk_pipeline *base)
+{
+    if (!base || !base->pipe || base->gl_uniform_alt || !nvmtl_vk_gl_uniform_nir_on()) return;
+    base->gl_uniform_tracked = 1;
+    if (g_cbuf_stats) atomic_fetch_add_explicit(&g_cbuf_pipeline_attempts, 1, memory_order_relaxed);
+    if (!slot[0] && !slot[1]) return;
+    nvk_pipeline *candidate = calloc(1, sizeof *candidate);
+    if (!candidate) return;
+    if (nvmtl_vk_pipeline_create_nir_layout(vnir, vres, fnir, fres, rt, vin, samples, NULL, candidate, 1)) {
+        free(candidate);
+        if (g_cbuf_stats) syslog(LOG_NOTICE, "NullMoth: uniform-cbuf: optimized pipeline compilation refused on the AIR-to-NIR road; original kept");
+        nvlog("uniform-cbuf: optimized GL pipeline refused on the AIR-to-NIR road; original kept"); return;
+    }
+    memcpy(candidate->gl_uniform_slot, slot, sizeof candidate->gl_uniform_slot);
+    memcpy(candidate->gl_uniform_range, extent, sizeof candidate->gl_uniform_range);
+    base->gl_uniform_alt = candidate;
+    if (g_cbuf_stats) atomic_fetch_add_explicit(&g_cbuf_pipeline_promoted, 1, memory_order_relaxed);
+    nvlog("uniform-cbuf: GL pipeline ready on the AIR-to-NIR road (vertex slot %d, %u B; fragment slot %d, %u B); original retained",
+          (int)slot[0] - 1, extent[0], (int)slot[1] - 1, extent[1]);
+    static _Atomic unsigned reported;
+    if (atomic_fetch_add_explicit(&reported, 1, memory_order_relaxed) < 4 || g_cbuf_stats)
+        syslog(LOG_NOTICE, "NullMoth: uniform-cbuf: GL pipeline ready on the AIR-to-NIR road (vertex slot %d, %u B; fragment slot %d, %u B); original retained",
+               (int)slot[0] - 1, extent[0], (int)slot[1] - 1, extent[1]);
+}
+
+// round 14: the empty fragment module's words (NVMTLDevice.m nvmtl_empty_fragment hands them over once)
+static const uint32_t *g_empty_frag_words; static uint32_t g_empty_frag_n;
+void nvmtl_vk_empty_fragment_spirv(const uint32_t *w, uint32_t n) { if (!g_empty_frag_words && w && n) { g_empty_frag_words = w; g_empty_frag_n = n; } }
+static int nvmtl_vk_pipeline_create_nir_layout(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir,
+                                               const struct nvmtl_air_nir_result *fres, const nvk_rt *rt,
+                                               const nvk_vertex_input *vin, uint32_t samples, const nvk_tess_desc *td,
+                                               nvk_pipeline *out_, int uniform_layout)
+{
+    // round 14: fnir NULL, a pipeline with no fragment function: the SPIR-V road's empty fragment module stands in for
+    // it on the road too (nvmtl_vk_empty_fragment_spirv, the words of NVMTLDevice.m nvmtl_empty_fragment), fres all 0
+    if (!vnir || !vres || !fres || !rt || !out_ || !pnvk_air_to_nir || rt->ncol > NVMTL_NCOL) return -1;
+    if (!fnir && (!g_empty_frag_words || fres->color_outputs || fres->fragment_flags || fres->color_inputs)) return -1;
+    if (nvmtl_vk_init() || ensure_descriptors()) return -1;
+    if (samples != 1 && samples != 2 && samples != 4 && samples != 8) return -1;
+    uint32_t f0 = 0; while (f0 < rt->ncol && !rt->cfmt[f0]) f0++;
+    for (uint32_t i = f0 + 1; !g_indep && i < rt->ncol; i++)
+        if (rt->cfmt[i] && memcmp(&rt->blend[i], &rt->blend[f0], sizeof rt->blend[i])) return -1;
+    nvk_pipeline pending; memset(&pending, 0, sizeof pending);
+    nvk_pipeline *out = &pending;
+    uint8_t kind[32];
+    for (uint32_t l = 0; l < 32; l++) kind[l] = ((vres->vertex_inputs >> l) & 1u) ? vres->vertex_input_kind[l] : 0;
+    VkVertexInputBindingDescription vib[NVMTL_NVIN]; VkVertexInputAttributeDescription via[NVMTL_NVIN]; uint32_t nvib = 0, nvia = 0;
+    VkVertexInputBindingDivisorDescriptionKHR vdiv[NVMTL_NVIN]; uint32_t ndiv = 0;
+    // a tessellation pipeline has no vertex input: its control stage pulls the vertex buffers (as on the SPIR-V road)
+    if (!td && nvmtl_vertex_input_build(vin, kind, vib, &nvib, via, &nvia, vdiv, &ndiv, &out->vin_mask, &out->vin_dyn, out->vin_stride)) return -1;
+    if (out->vin_dyn && !pvkCmdBindVertexBuffers2) return -1;
+    uint32_t *tcs = NULL, *tvs = NULL; size_t tcn = 0, tvn = 0;
+    if (td) {
+        // the SPIR-V road's control and vertex stages (nvmtl_vk_pipeline_create_impl_lifetime_body), from the inputs the
+        // frontend's evaluation stage declares instead of those nvt_scan_tese reads of the translator's module
+        if (!g_tess) { nvlog("tess pipeline REFUSED: this device reports no tessellationShader"); return -1; }
+        nvt_tese t0; const char *why = NULL; char why2[256] = ""; uint32_t nvb = 0;
+        if (nvmtl_air_nir_tese(vres, &t0, &why)) { nvlog("tess pipeline (AIR to NIR) not made: %s", why); return -1; }
+        const uint32_t pidloc = vres->tess_patch_id_location;
+        tcs = nvmtl_tess_make_tcs(&t0, td, vin, pidloc, out->tess_vb, &nvb, &tcn, why2, sizeof why2);
+        tvs = tcs ? nvmtl_tess_make_vs(&tvn) : NULL;
+        if (!tcs || !tvs) { nvlog("tess pipeline REFUSED: %s", tcs ? "out of memory building the tessellation vertex stage" : why2); free(tcs); return -1; }
+        out->tess = 1; out->tess_n = td->n; out->tess_cpidx = td->cpidx; out->tess_nvb = nvb;
+        nvlog("tess pipeline (AIR to NIR): %s patch, %u control points, partition %u, winding %u, factor step %u, scale %u, cp index %u, "
+              "max %.0f, %u vertex buffer(s) pulled, patch_id at Location %d, instance_id Location %d",
+              td->patch_type == 2 ? "quad" : "triangle", td->n, td->partition, td->winding, td->stepfn, td->scale_en, td->cpidx,
+              (double)td->maxf, nvb, (int)pidloc, (int)td->inst_loc);
+    }
+    const int hasDepth = rt->dfmt != 0;
+    out->has_depth = hasDepth; out->dfmt = rt->dfmt; out->cfmt = rt->ncol ? rt->cfmt[0] : 0u; out->samples = samples;
+    out->ncol = rt->ncol; memcpy(out->cfmts, rt->cfmt, sizeof out->cfmts);
+    out->has_stencil = rt->dfmt >= VK_FORMAT_S8_UINT && rt->dfmt <= VK_FORMAT_D32_SFLOAT_S8_UINT;
+    out->view_mask = g_mv_views ? rt->view_mask : 0u;   /* round 19: an amplified pipeline's views, as the SPIR-V road's */
+    for (uint32_t i = 0; samples > 1 && i < rt->ncol; i++) if (rt->cfmt[i]) out->rmask |= 1u << i;
+    if (nvmtl_air_nir_masks(vres, out->gmask[0], &out->stex_hi[0], out->tbm[0]) ||
+        nvmtl_air_nir_masks(fres, out->gmask[1], &out->stex_hi[1], out->tbm[1])) {
+        nvlog("vk: AIR-to-NIR result names a texel buffer that is no texture - not used"); free(tcs); free(tvs); return -1; }
+    memcpy(out->gmask2, out->gmask, sizeof out->gmask2);
+    out->gmask_ok = out->gmask2_ok = 1;
+    out->tbany = 0; for (int k = 0; k < 4; k++) out->tbany |= (out->tbm[0][k] | out->tbm[1][k]) != 0;
+    // [[color(n)]] inputs: the fetch masks and set 3 as the SPIR-V road makes them of its module's bindings 192 + n
+    const uint32_t cin = fres->size >= offsetof(struct nvmtl_air_nir_result, resource_flags) ? fres->color_inputs & ((1u << NVMTL_NCOL) - 1u) : 0;
+    // round 19 (version 13): with fetch emulated by copies the frontend read them as nvmtl_fetch_copy.h rewrites the SPIR-V
+    // road's module (NVMTL_AIR_NIR_FETCH_COPY), so the pipeline reads the copies at set 3 as that road's does
+    // plan-2: read directly (fetch off and copies off) the same module is made (version 13) and set 3 names the pass's views
+    if (cin && nvmtl_vk_fetch_texture_active() && nvmtl_vk_air_nir_version() < 13) { nvlog("vk: AIR-to-NIR fragment reads [[color(n)]] as a sampled image (fetch off) and this NVK is older than version 13 - not used"); free(tcs); free(tvs); return -1; }
+    out->fetch_mask = nvmtl_fbfetch_on() ? cin : 0;
+    out->fetch_zero = nvmtl_fbfetch_on() ? 0 : cin;
+    out->fetch_copy = nvmtl_fetch_copy_on() ? cin : 0;
+    out->fetch_direct = nvmtl_fetch_direct_on() ? cin : 0;
+    if (out->fetch_copy || out->fetch_direct) out->fetch_zero = 0;
+    // a GL uniform-buffer variant's stage sets have binding 641 (g_glUniformLayout), as the SPIR-V road's variant's
+    const VkDescriptorSetLayout resourceLayout = uniform_layout ? g_glUniformLayout : g_setLayout;
+    if (uniform_layout && !g_glUniformLayout) { free(tcs); free(tvs); return -1; }
+    out->gl_uniform_layout = (uint32_t)uniform_layout;
+    VkDescriptorSetLayout sl2[4] = { resourceLayout, resourceLayout, g_heapLayout, VK_NULL_HANDLE };
+    uint32_t nsl = g_heapSet ? 3 : 2;
+    if (out->fetch_copy || out->fetch_direct) {
+        pthread_mutex_lock(&g_desc_lock); const int fl = nvmtl_fcopy_layout_locked(); pthread_mutex_unlock(&g_desc_lock);
+        if (fl) { nvlog("vk: fetch copy layout could not be made - AIR-to-NIR pipeline not used"); free(tcs); free(tvs); return -1; }
+        if (!g_heapSet) sl2[2] = g_emptyLayout;
+        sl2[3] = g_fcopyLayout; nsl = 4;
+    } else if (cin) {
+        pthread_mutex_lock(&g_desc_lock); const int fl = nvmtl_fetch_layouts_locked(); pthread_mutex_unlock(&g_desc_lock);
+        if (fl) { nvlog("vk: framebuffer fetch layouts could not be made - AIR-to-NIR pipeline not used"); free(tcs); free(tvs); return -1; }
+        if (!g_heapSet) sl2[2] = g_emptyLayout;
+        sl2[3] = g_fetchLayout; nsl = 4;
+    }
+    VkRenderPass pass = VK_NULL_HANDLE;
+    VkResult r = nvmtl_make_render_pass(out, 0, &pass);
+    if (r != VK_SUCCESS) { nvlog("vk: vkCreateRenderPass(AIR-to-NIR) -> %d", r); free(tcs); free(tvs); return -1; }
+    out->rp = pass;
+    // the control stage's push range (factors, control-point index and patch index addresses, the vertex buffers) before
+    // the fragment stage's sample positions, as the SPIR-V road's layout has them
+    VkPushConstantRange pc[2]; uint32_t npc = 0;
+    if (td) pc[npc++] = (VkPushConstantRange){ VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, NVMTL_TESS_PC_BYTES };
+    // round 13 (version 11): a fragment stage that exports [[stencil]] reads the bit at 160, its draws replayed per bit
+    // (NVMTL_SEMU_DRAW), with the range the SPIR-V road's layout of the translator's lowered module has
+    out->stencil_emu = (fres->fragment_flags & NVMTL_AIR_NIR_FS_STENCIL_EMU) ? 1u : 0u;
+    if (g_sample_locations) pc[npc++] = (VkPushConstantRange){ VK_SHADER_STAGE_FRAGMENT_BIT, NVMTL_SAMPLE_POSITION_OFFSET,
+        out->stencil_emu ? NVMTL_STENCIL_EMU_OFFSET + 4u - NVMTL_SAMPLE_POSITION_OFFSET : NVMTL_SAMPLE_POSITION_BYTES };
+    else if (out->stencil_emu) pc[npc++] = (VkPushConstantRange){ VK_SHADER_STAGE_FRAGMENT_BIT, NVMTL_STENCIL_EMU_OFFSET, 4u };
+    VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, nsl, sl2, npc, npc ? pc : NULL };
+    VkShaderModule tvm = VK_NULL_HANDLE, tcm = VK_NULL_HANDLE;
+    r = nvmtl_opaque_CreatePipelineLayout(g_dev, &plci, NULL, &out->layout);
+    if (r == VK_SUCCESS && td) {
+        VkShaderModuleCreateInfo tvi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, tvn * 4, tvs };
+        VkShaderModuleCreateInfo tci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, tcn * 4, tcs };
+        r = pvkCreateShaderModule(g_dev, &tvi, NULL, &tvm);
+        if (r == VK_SUCCESS) r = pvkCreateShaderModule(g_dev, &tci, NULL, &tcm);
+        if (r != VK_SUCCESS) nvlog("vk: vkCreateShaderModule(tessellation, AIR to NIR) -> %d", r);
+    }
+    void *efm = NULL;   /* round 14: the empty fragment module of a pipeline with no fragment function */
+    if (r == VK_SUCCESS && !fnir) {
+        VkShaderModuleCreateInfo eci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, g_empty_frag_n * 4, g_empty_frag_words };
+        r = pvkCreateShaderModule(g_dev, &eci, NULL, (VkShaderModule *)&efm);
+        if (r != VK_SUCCESS) nvlog("vk: vkCreateShaderModule(empty fragment, AIR to NIR) -> %d", r);
+    }
+    if (r == VK_SUCCESS) {
+        nvmtl_nir_stage_info vi = { NVMTL_STYPE_NIR_STAGE, NULL, vnir }, fi = { NVMTL_STYPE_NIR_STAGE, NULL, fnir };
+        VkPipelineShaderStageCreateInfo stages[4] = {
+            { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &vi, 0, td ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT,
+              VK_NULL_HANDLE, "main", NULL },
+            { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, fnir ? (const void *)&fi : NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
+              fnir ? VK_NULL_HANDLE : (VkShaderModule)efm, "main", NULL },
+            { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, tvm, "main", NULL },
+            { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tcm, "main", NULL } };
+        r = nvmtl_graphics_pipeline_make(out, stages, td ? 4 : 2, vib, nvib, via, nvia, vdiv, ndiv, td, rt, samples, hasDepth);
+    }
+    if (tcm) pvkDestroyShaderModule(g_dev, tcm, NULL);
+    if (tvm) pvkDestroyShaderModule(g_dev, tvm, NULL);
+    if (efm) pvkDestroyShaderModule(g_dev, (VkShaderModule)efm, NULL);
+    free(tcs); free(tvs);
+    if (r != VK_SUCCESS || !out->pipe) {
+        nvlog("vk: vkCreateGraphicsPipelines(AIR-to-NIR) -> %d", r);
+        nvmtl_failed_pipeline(&pending); memset(out_, 0, sizeof *out_); return -1;
+    }
+    *out_ = pending;
+    return 0;
+}
+
 int nvmtl_vk_tg_reject(const uint32_t l[3], const uint32_t *t, const char *kernel, uint32_t lin)
 {
     static _Atomic unsigned zero_n, over_n, lin_n;
@@ -6784,6 +7406,7 @@ static int nvmtl_cvar_parallel_on(void) {
     return on;
 }
 static pthread_mutex_t g_ag_lock = PTHREAD_MUTEX_INITIALIZER;
+int nvmtl_air_nir_safe_build(const nvk_pipeline *base, nvk_pipeline *out);   // NVMTLAirNir.m
 static nvk_pipeline *nvmtl_align_guard_pick(nvk_cmdbuf *c, nvk_pipeline *p)
 {
     if (!p->ag_mask) return p;
@@ -6798,9 +7421,13 @@ static nvk_pipeline *nvmtl_align_guard_pick(nvk_cmdbuf *c, nvk_pipeline *p)
     if (bad < 0) return p;
     pthread_mutex_lock(&g_ag_lock);
     nvk_pipeline *sp = (nvk_pipeline *)p->ag_safe;
-    if (!sp && p->ag_src) {
+    if (!sp && (p->ag_src || p->air_nir)) {
         sp = calloc(1, sizeof *sp);
-        if (sp && nvmtl_vk_compute_pipeline_create_g(p->ag_src, p->ag_srcn, 1, sp)) { free(sp); sp = NULL; }
+        // a kernel on the AIR-to-NIR road is translated again with no buffer access promising more than 4 bytes
+        // and a SPIR-V road kernel without buffer robustness lowers every buffer to its address too (flag 8): a buffer
+        // its lowering kept a descriptor cannot be bound at an offset nvmtl_ssbo_offset_ok refuses (null or the dummy)
+        if (sp && (p->air_nir ? nvmtl_air_nir_safe_build(p, sp)
+                              : nvmtl_vk_compute_pipeline_create_g(p->ag_src, p->ag_srcn, 1u | (g_compute_unchecked ? 8u : 0u), sp))) { free(sp); sp = NULL; }
         p->ag_safe = sp;
         nvlog("align guard: buffer %d bound at GPU address %#llx is not %u-aligned - %s", bad, (unsigned long long)at, p->ag_req,
               sp ? "this kernel now runs its SAFE module on such bindings (Apple runs a broken alignment promise exactly)" : "SAFE module FAILED - such dispatches are SKIPPED");
@@ -6813,7 +7440,7 @@ static nvk_pipeline *nvmtl_align_guard_pick(nvk_cmdbuf *c, nvk_pipeline *p)
 static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
 {
     if (nvmtl_vk_tg_reject(l, NULL, "(variant)", p->lin)) return VK_NULL_HANDLE;
-    if (!p->mod) return (VkPipeline)p->pipe;
+    if (!p->mod && !p->air_nir) return (VkPipeline)p->pipe;
     // p->mod, p->layout and p->lin are written once when the pipeline is created, so only the table needs the lock.
     const int parallel = nvmtl_cvar_parallel_on();
     VkPipeline found = VK_NULL_HANDLE; void *winner = NULL;
@@ -6829,7 +7456,11 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
         VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
             { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, (VkShaderModule)p->mod, "main", &si },
             (VkPipelineLayout)p->layout, VK_NULL_HANDLE, -1 };
-        VkResult r = nvmtl_create_compute_pipeline(g_dev, VK_NULL_HANDLE, &cpi, NULL, &found);
+        // A kernel on the AIR-to-NIR road has no module: its variant is a copy of its NIR with the size changed.
+        nvmtl_nir_stage_info ni = { NVMTL_STYPE_NIR_STAGE, NULL, p->air_nir ? pnvk_air_nir_clone(p->air_nir, l) : NULL };
+        if (p->air_nir) { cpi.stage.pNext = &ni; cpi.stage.module = VK_NULL_HANDLE; cpi.stage.pSpecializationInfo = NULL; }
+        VkResult r = (p->air_nir && !ni.nir) ? VK_ERROR_OUT_OF_HOST_MEMORY : nvmtl_create_compute_pipeline(g_dev, VK_NULL_HANDLE, &cpi, NULL, &found);
+        if (ni.nir) pnvk_air_nir_free(ni.nir);
         if (parallel) pthread_mutex_lock(&g_var_lock);
         if (r != VK_SUCCESS) {
             if (found) pvkDestroyPipeline(g_dev, found, NULL);
@@ -7025,7 +7656,7 @@ static int nvmtl_fault_resolve(nvk_cmdbuf *c, uint64_t a, char *out, size_t cap)
 {
     int lk;
     if (!a) return snprintf(out, cap, "0");
-    if (a == nvmtl_vk_buffer_address(&g_dummyBuf)) return snprintf(out, cap, "-");
+    if (a == nvmtl_vk_buffer_address(&g_dummyBuf) || a == nvmtl_vk_buffer_address(&g_sinkBuf)) return snprintf(out, cap, "-");
     for (nvmtl_address_page *pg = c->address_pages; pg; pg = pg->next) {
         const uint64_t lo = nvmtl_vk_buffer_address(&pg->buffer);
         if (a >= lo && a < lo + (uint64_t)NVMTL_TABLES_PER_PAGE * NVMTL_TABLE_BYTES) return snprintf(out, cap, "0x%llx=P", (unsigned long long)a);
@@ -7343,7 +7974,7 @@ static void nvmtl_fault_slot_report(uint64_t ptr, FILE *f)
                              (unsigned long long)ptr, (unsigned long long)handle, handle & (1ull << 62) ? "SET" : "clear", handle & (1ull << 63) ? "set" : "clear", handle & (1ull << 61) ? "set" : "clear",
                              (uint32_t)handle, slot, handle & (1ull << 62) ? "" : " (NOT a heap token: a no-slot texture, sampler, pipeline or foreign value aliasing the slot)");
     nvmtl_fx_emit_both(f, line);
-    const nvmtl_sl_dummies d = { { g_dummyImg.view, NULL, nvmtl_heap_storage_dummy(), g_dummyTexView, g_dummyTexView } };   // the heap's storage dummy (2D array when it exists)
+    const nvmtl_sl_dummies d = { { g_dummyImg.view, NULL, nvmtl_heap_storage_dummy(), g_dummyTexView, g_sinkTexView } };   // the heap's storage dummy (2D array when it exists)
     lk = nvmtl_loss_mutex_lock(&g_sl_lock, "g_sl_lock");
     { const int lm = nvmtl_loss_mutex_lock(&g_mm_lock, "g_mm_lock"); nvmtl_sl_report(&g_sl, &g_im, &g_vw, slot, &d, owner, &g_mm, nvmtl_fx_emit_both, f); if (lm) pthread_mutex_unlock(&g_mm_lock); }
     const void *v2 = g_sl.s && slot < g_sl.n ? g_sl.s[slot].b[2].view : NULL, *v0 = g_sl.s && slot < g_sl.n ? g_sl.s[slot].b[0].view : NULL;
@@ -7438,7 +8069,7 @@ static void nvmtl_fault_file_write(nvk_cmdbuf *c)
                           snprintf(hs, sizeof hs, "fault context: dispatch %u was encoded against heap set %p (GPU 0x%llx); the heap set now is %p: %s", c->fx.total - nd + j + 1, d->heap_set, (unsigned long long)sa, (void *)g_heapSet, d->heap_set == g_heapSet ? "SAME object" : "MISMATCH - another set");
                           nvmtl_fx_emit_both(f, hs); }
             for (unsigned i = 0; i < NVMTL_NBUF && o < (int)sizeof line - 120; i++) {
-                if (!tbl[i] || tbl[i] == nvmtl_vk_buffer_address(&g_dummyBuf)) continue;
+                if (!tbl[i] || tbl[i] == nvmtl_vk_buffer_address(&g_dummyBuf) || tbl[i] == nvmtl_vk_buffer_address(&g_sinkBuf)) continue;
                 char r[160]; nvmtl_fault_resolve(c, tbl[i], r, sizeof r);
                 o += snprintf(line + o, sizeof line - (size_t)o, " b%u=%s", i, r);
                 fprintf(f, "root dispatch %u b%u 0x%llx %s\n", c->fx.total - nd + j + 1, i, (unsigned long long)tbl[i], r);
@@ -7465,7 +8096,7 @@ static void nvmtl_fault_file_write(nvk_cmdbuf *c)
                 nvmtl_fx_writers(&g_fx, &c->fx, c->cb, c->fx_seq, d->ordinal, d->root[r].idx, d->root[r].lo, d->root[r].hi, nvmtl_fx_emit_both, f);
             // a root with no host view: its first 64 bytes as the newest copy into it left them in the copy's source
             for (unsigned i = 0; i < NVMTL_NBUF; i++) {
-                if (!tbl[i] || tbl[i] == nvmtl_vk_buffer_address(&g_dummyBuf)) continue;
+                if (!tbl[i] || tbl[i] == nvmtl_vk_buffer_address(&g_dummyBuf) || tbl[i] == nvmtl_vk_buffer_address(&g_sinkBuf)) continue;
                 lk = nvmtl_loss_mutex_lock(&g_lv_lock, "g_lv_lock"); const nvmtl_lv_entry *e = nvmtl_lv_find(&g_lv, tbl[i]); const int hasmap = e && e->map; if (lk) pthread_mutex_unlock(&g_lv_lock);
                 if (hasmap) continue;
                 lk = nvmtl_loss_mutex_lock(&g_fx_lock, "g_fx_lock"); const nvmtl_fx_copy *cp = nvmtl_fx_copy_covering(&g_fx, tbl[i], tbl[i] + 64); const nvmtl_fx_copy cc = cp ? *cp : (nvmtl_fx_copy){0}; if (lk) pthread_mutex_unlock(&g_fx_lock);
@@ -7525,7 +8156,7 @@ static void nvmtl_fault_file_write(nvk_cmdbuf *c)
     if (lk) pthread_mutex_unlock(&g_keep_lock);
     nvmtl_loss_section(f, "address pages");
     {   // every heap slot's health, and every image this process made, with its lifetime
-        const nvmtl_sl_dummies d = { { g_dummyImg.view, NULL, nvmtl_heap_storage_dummy(), g_dummyTexView, g_dummyTexView } };   // the heap's storage dummy (2D array when it exists)
+        const nvmtl_sl_dummies d = { { g_dummyImg.view, NULL, nvmtl_heap_storage_dummy(), g_dummyTexView, g_sinkTexView } };   // the heap's storage dummy (2D array when it exists)
         lk = nvmtl_loss_mutex_lock(&g_sl_lock, "g_sl_lock");
         nvmtl_sl_census(&g_sl, &g_im, &g_vw, &d, nvmtl_fx_emit_both, f);
         if (lk) pthread_mutex_unlock(&g_sl_lock);
@@ -8041,6 +8672,18 @@ typedef struct nvmtl_render_shadow {
     nvk_image *target;
 } nvmtl_render_shadow;
 static int nvmtl_vk_cmd_begin_pass_body(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p);
+uint32_t nvmtl_vk_pass_linear_mixed(const nvk_pass *ps)
+{
+    int mixed = ps->dsview != NULL;
+    uint32_t linear = 0;
+    for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
+        const nvk_image *image = ps->col[i];
+        if (!image) continue;
+        if (image->linear) { linear |= 1u << i; if (image->linear > 1) mixed = 1; }
+        else mixed = 1;
+    }
+    return mixed ? linear : 0;
+}
 int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
 {
     c->gfx_epoch++;
@@ -8052,7 +8695,8 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
         if (image->linear) { linear |= 1u << i; if (image->linear > 1) mixed = 1; }
         else mixed = 1;
     }
-    if (!linear || !mixed || !nvmtl_fbfetch_on()) return nvmtl_vk_cmd_begin_pass_body(c, ps, p);
+    // fetch on: every such pass (any pipeline may read); a direct read (fetch off): only a pass a reading pipeline begins
+    if (!linear || !mixed || !(nvmtl_fbfetch_on() || p->fetch_direct)) return nvmtl_vk_cmd_begin_pass_body(c, ps, p);
     if (c->in_rp || c->active_render_shadows) { nvlog("begin_render: a linear attachment's tiled stand-in while a pass is open - pass REFUSED"); return -1; }
     nvk_pass optimal = *ps;
     nvmtl_render_shadow *active = NULL;
@@ -8078,7 +8722,7 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
     const int result = nvmtl_vk_cmd_begin_pass_body(c, &optimal, p);
     if (!result) {
         c->active_render_shadows = active;
-        static unsigned said; if (said++ < 4) nvlog("begin_render: %u linear attachment(s) beside a tiled, unaligned or depth attachment drawn through tiled stand-ins (framebuffer fetch on)", (unsigned)__builtin_popcount(linear));
+        static unsigned said; if (said++ < 4) nvlog("begin_render: %u linear attachment(s) beside a tiled, unaligned or depth attachment drawn through tiled stand-ins (framebuffer fetch %s)", (unsigned)__builtin_popcount(linear), p->fetch_direct ? "read directly" : "on");
     }
     return result;
 }
@@ -8120,7 +8764,7 @@ static int nvmtl_vk_cmd_begin_pass_body(nvk_cmdbuf *c, const nvk_pass *ps, nvk_p
     // earlier encoder touched needs no wait (nvmtl_hz_clean_src).
     hz_state *hzs = NULL; int hz_nodep = 0;
     if (nvmtl_hz_mode() > 0 && !c->in_rp && (hzs = hz_get(c->cb, 1))) {
-        const int elig = nvmtl_hz_dyn_ready() && p->samples <= 1 && ps->layers <= 1 && !p->view_mask && !p->fetch_mask && !c->hz_force_full && pattern.count <= 1;
+        const int elig = nvmtl_hz_dyn_ready() && p->samples <= 1 && ps->layers <= 1 && !p->view_mask && !p->fetch_mask && !p->fetch_direct && !c->hz_force_full && pattern.count <= 1;
         hz_nodep = hz_pass_decide(c, hzs, ps, p, ncol, cf, elig);
     }
     if (p->has_depth && ps->ds) {
@@ -8273,6 +8917,13 @@ static int nvmtl_vk_cmd_begin_pass_body(nvk_cmdbuf *c, const nvk_pass *ps, nvk_p
     else pvkCmdBeginRenderPass(c->cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     c->in_rp = 1;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) c->fetchview[i] = (i < ncol && cf[i]) ? ps->colview[i] : NULL;
+    c->fetchok = 0;   // a direct read names a view only where a 2D sampled read of it is what the module does
+    for (uint32_t i = 0; i < ncol; i++) {
+        const nvk_image *img = ps->col[i];
+        if (!c->fetchview[i] || !img || img->samples > 1 || ps->layers > 1 || p->view_mask || img->mtl_type == 7) continue;
+        if (img->usage && !(img->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) continue;
+        c->fetchok |= 1u << i;
+    }
     if (p->pipe) nvmtl_vk_cmd_bind_pipeline(c, p);
     VkViewport vp = { 0, (float)ps->h, (float)ps->w, -(float)ps->h, 0, 1 }; VkRect2D sc = { { 0, 0 }, { ps->w, ps->h } };
     pvkCmdSetViewport(c->cb, 0, 1, &vp); pvkCmdSetScissor(c->cb, 0, 1, &sc);
@@ -9232,11 +9883,13 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     f->fence = fence;
     return 0;
 }
+void nvmtl_air_nir_gpu_fault(const char *what);   /* NVMTLAirNir.m: the road's per-process fallback */
 /* A submission NVK dropped in a channel rebuild: counted, logged (the first and every 256th), and on the first one the
    fault-context rings are written out so that the work that faulted is on record. Not the device-loss file and not
-   nvmtl_vk_note_loss: the device is up. */
+   nvmtl_vk_note_loss: the device is up. The AIR-to-NIR road is told (its per-process fallback). */
 static void nvmtl_vk_note_dropped(long waited_ms)
 {
+    nvmtl_air_nir_gpu_fault("a channel rebuild dropped a command buffer");
     static _Atomic unsigned long long dropped;
     const unsigned long long n = atomic_fetch_add(&dropped, 1) + 1;
     if (!nvmtl_drop_log_due(n)) return;
@@ -11259,16 +11912,23 @@ void nvmtl_vk_texel_view_destroy(void *alias, void *view)
     }
     nvmtl_vk_texel_view_destroy_now(alias, view);
 }
+static void nvmtl_bl_forget(const void *view);
 static void nvmtl_vk_texel_view_destroy_now(void *alias, void *view)
 {
+    if (view) nvmtl_bl_forget(view);   /* its heap slot from a per-draw binding (nvmtl_bl_texel_slot), if it had one */
     if (view && pvkDestroyBufferView) pvkDestroyBufferView(g_dev, (VkBufferView)view, NULL);
     if (alias) pvkDestroyBuffer(g_dev, (VkBuffer)alias, NULL);
 }
 int nvmtl_vk_bind_texel_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view, int storage)
 {
     if (index >= NVMTL_NTEX) { nvlog("bind texel view: index %u is outside [0,%d)", index, NVMTL_NTEX); return -1; }
+    const nvmtl_slot *was = (c->table && set < 2) ? &((nvmtl_bindtable *)c->table)->s[set][NVMTL_NBUF + index] : NULL;
+    const int same = was && was->kind == NVMTL_SLOT_TEXBUF && was->h == view;
     int rc = nvmtl_bind_slot(c, set, NVMTL_NBUF + index, NVMTL_SLOT_TEXBUF, view, 0);
     if (index < NVMTL_NSTEX) nvmtl_bind_slot(c, set, NVMTL_STEX_BASE + index, storage && view ? NVMTL_SLOT_TEXBUF : NVMTL_SLOT_NONE, storage ? view : NULL, 0);
+    // round 11: its heap slot (the view at binding 3, and 4 when it can be written) in the per-draw table, where an
+    // element of an array of texture_buffers chosen at run time is read and written (both roads)
+    if (!rc && !same && c->table && set < 2) ((nvmtl_bindtable *)c->table)->s[set][NVMTL_NBUF + index].size = view ? nvmtl_bl_texel_slot(view, storage) : 0;
     return rc;
 }
 static void nvmtl_spirv_texel_mask(const void *p, size_t n, uint64_t out[4])
@@ -11305,11 +11965,53 @@ int nvmtl_vk_bind_texture_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void
     if (!r && !same && c->table && set < 2) { extern uint32_t nvmtl_bl_slot(void *); ((nvmtl_bindtable *)c->table)->s[set][NVMTL_NBUF + index].size = view ? nvmtl_bl_slot(view) : 0; }
     return r;
 }
+// The storage view of a texture bound at [[texture(n)]] also goes to binding 2 of the heap slot the per-draw table holds
+// for texture n (nvmtl_bl_slot gave that slot the sampled view, binding 0): an element of a written array of textures
+// chosen at run time is written through it (the translator's split_storage_texture_arrays, the frontend's written
+// arrays). Once per slot and view; a dropped slot's binding 2 goes back to the storage dummy (nvmtl_vk_bindless_drop_now).
+static void nvmtl_bl_storage(uint32_t slot, void *view)
+{
+    if (!slot || slot >= NVMTL_BINDLESS_SLOTS || !g_heap_storage_binding) return;
+    if (!g_bl_stor) {
+        void *_Atomic *fresh = (void *_Atomic *)calloc(NVMTL_BINDLESS_SLOTS, sizeof *fresh), *_Atomic *none = NULL;
+        /* the first binder publishes the record; another's is freed */
+        if (!fresh) return;
+        if (!atomic_compare_exchange_strong(&g_bl_stor, &none, fresh)) free(fresh);
+    }
+    if (atomic_load(&g_bl_stor[slot]) == view) return;
+    nvmtl_vk_bindless_put_storage(slot, view);
+    atomic_store(&g_bl_stor[slot], view);
+    { static int said; if (!said++) nvlog("vk: bindless-all - a bound storage texture's view at binding 2 of its table slot %u "
+                                          "(written texture arrays indexed at run time)", slot); }
+}
 int nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view)
 {
     if (index >= NVMTL_NSTEX) return -1;
     nvmtl_fx_bind_storage(&c->fx, index, view);
-    return nvmtl_bind_slot(c, set, NVMTL_STEX_BASE + index, view ? NVMTL_SLOT_TEX : NVMTL_SLOT_NONE, view, 0);
+    const int r = nvmtl_bind_slot(c, set, NVMTL_STEX_BASE + index, view ? NVMTL_SLOT_TEX : NVMTL_SLOT_NONE, view, 0);
+    if (!r && view && c->table && set < 2 && index < NVMTL_NTEX) {
+        const nvmtl_slot *tx = &((nvmtl_bindtable *)c->table)->s[set][NVMTL_NBUF + index];
+        if (tx->kind == NVMTL_SLOT_TEX && tx->size) nvmtl_bl_storage((uint32_t)tx->size, view);
+    }
+    return r;
+}
+
+// Round 20: the level views of the storage texture bound at index n (nvmtl_vk_bindless_put_storage_run's first slot
+// and how many, word = first | count << 24) go to the high word of the table's entry of texture n
+// (nvmtl_address_snapshot); held in the storage slot's offset, which a new storage view at n resets to 0
+int nvmtl_vk_bind_storage_levels(nvk_cmdbuf *c, uint32_t set, uint32_t index, uint32_t word)
+{
+    if (index >= NVMTL_NSTEX || set > 1 || !c->table) return -1;
+    nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
+    const uint32_t binding = NVMTL_STEX_BASE + index;
+    nvmtl_slot *sl = &t->s[set][binding];
+    if (sl->kind != NVMTL_SLOT_TEX || !sl->h) return -1;
+    if (sl->off != word) {
+        t->dirty[set] = 1;
+        t->chg[set][binding >> 6] |= 1ull << (binding & 63);
+        sl->off = word;
+    }
+    return 0;
 }
 
 int nvmtl_vk_have_polygon_mode(void) { return g_dyn3; }
@@ -12019,36 +12721,42 @@ int nvmtl_vk_cmd_copy_image_to_buffer_level_layer(nvk_cmdbuf *c, nvk_image *img,
     return 0;
 }
 
+// Every slice has its own chain: an array's layers (a cube's six faces, a cube array's six per cube) are blitted level
+// by level together, and a 3D texture's levels halve its depth as well as its width and height. Only layer 0 was
+// blitted before, so every other layer kept whatever its levels held (MetalTest texture_array_mipmaps: a 2D array's
+// layer 1 read 0 at level 1 where the oracle wants 193).
 int nvmtl_vk_cmd_image_gen_mipmaps(nvk_cmdbuf *c, nvk_image *img)
 {
     if (!img->mips || img->mips < 2) { nvlog("generateMipmaps: texture has %u level(s); nothing to generate", img->mips); return 0; }
+    const int vol = img->mtl_type == 7;
+    const uint32_t nl = vol ? 1u : (img->layers ? img->layers : 1u);
     nvmtl_vk_cmd_barrier(c);
     img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    int32_t mw = (int32_t)img->w, mh = (int32_t)img->h;
+    int32_t mw = (int32_t)img->w, mh = (int32_t)img->h, md = vol ? (int32_t)(img->layers ? img->layers : 1u) : 1;
     for (uint32_t i = 1; i < img->mips; i++) {
-        VkImageSubresourceRange src = { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 1, 0, 1 };
+        VkImageSubresourceRange src = { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 1, 0, nl };
         VkImageMemoryBarrier toSrc = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, src };
         pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toSrc);
-        int32_t nw = mw > 1 ? mw / 2 : 1, nh = mh > 1 ? mh / 2 : 1;
-        VkImageBlit b = { { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, 1 }, { { 0, 0, 0 }, { mw, mh, 1 } },
-                          { VK_IMAGE_ASPECT_COLOR_BIT, i,     0, 1 }, { { 0, 0, 0 }, { nw, nh, 1 } } };
+        int32_t nw = mw > 1 ? mw / 2 : 1, nh = mh > 1 ? mh / 2 : 1, nd = md > 1 ? md / 2 : 1;
+        VkImageBlit b = { { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, nl }, { { 0, 0, 0 }, { mw, mh, md } },
+                          { VK_IMAGE_ASPECT_COLOR_BIT, i,     0, nl }, { { 0, 0, 0 }, { nw, nh, nd } } };
         pvkCmdBlitImage(c->cb, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
-        mw = nw; mh = nh;
+        mw = nw; mh = nh; md = nd;
     }
     VkImageMemoryBarrier fin[2] = {
         { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
           VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img,
-          { VK_IMAGE_ASPECT_COLOR_BIT, 0, img->mips - 1, 0, 1 } },
+          { VK_IMAGE_ASPECT_COLOR_BIT, 0, img->mips - 1, 0, nl } },
         { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
           VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img,
-          { VK_IMAGE_ASPECT_COLOR_BIT, img->mips - 1, 1, 0, 1 } },
+          { VK_IMAGE_ASPECT_COLOR_BIT, img->mips - 1, 1, 0, nl } },
     };
     pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 2, fin);
     img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -13248,6 +13956,7 @@ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p)
     pthread_mutex_unlock(&g_rpv_lock);
     if (p->rp) pvkDestroyRenderPass(g_dev, (VkRenderPass)p->rp, NULL);
     if (p->mod) pvkDestroyShaderModule(g_dev, (VkShaderModule)p->mod, NULL);
+    nvmtl_air_nir_release(p);
     if (p->layout) pvkDestroyPipelineLayout(g_dev, (VkPipelineLayout)p->layout, NULL);
     free(p->ag_src);
     memset(p, 0, sizeof *p);

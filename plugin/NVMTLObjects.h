@@ -174,7 +174,12 @@ extern id gNVMTLMainDevice;
 @interface NVMTLFence : NSObject <MTLFence> { @public id<MTLDevice> _dev; NSString *_label; } @end
 @interface NVMTLResidencySet : NSObject <MTLResidencySet> { @public id<MTLDevice> _dev; NSString *_label; NSMutableArray *_allocs; } @end
 @interface NVMTLEvent : NSObject <MTLEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; } @end
-@interface NVMTLSharedEvent : NSObject <MTLSharedEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; NSMutableArray *_notifications; } @end
+// _shared: the IOSurfaceSharedEvent behind a cross-process event (unless NVMTL_SHARED_EVENT_HANDLES=0): made when the first
+// handle is handed out, or the one a handle names (newSharedEventWithHandle:); nil for an event of this process only.
+// _wakeAt: the highest value a command buffer of this process waits for on it (a listener there pumps them).
+@interface NVMTLSharedEvent : NSObject <MTLSharedEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; NSMutableArray *_notifications;
+  id _shared; uint64_t _wakeAt; } @end
+id<MTLSharedEvent> nvmtl_shared_event_import(id<MTLDevice> dev, MTLSharedEventHandle *h);   /* NVMTLObjects.m */
 @interface NVMTLHeap : NSObject <MTLHeap> {
   @public id<MTLDevice> _dev; NSUInteger _size; NSUInteger _used;
   MTLStorageMode _storage; MTLCPUCacheMode _cache; NSString *_label;
@@ -314,7 +319,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLLibrary () { @public NSString *_label; } @end
 @interface NVMTLCommandQueue () { @public NSString *_label; } @end
 @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
-@interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; } @end
+@interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; NSSet *_tileAttach; } @end
 @interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; } @end
 @interface NVMTLDepthStencilState () { @public NSString *_label; } @end
 @interface NVMTLSamplerState () { @public NSString *_label; } @end
@@ -322,7 +327,39 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLComputePipelineState () { @public uint64_t _resid; NSUInteger _attrT, _askT; } @end
 // _sassKernel: machine code that runs before the Vulkan pipeline; _sassOnly: there is no Vulkan pipeline
 @interface NVMTLComputePipelineState () { @public id _sassKernel; BOOL _sassOnly; } @end
+// The road the pipeline's kernel took (NVMTLAirNir.m): _road 1 AIR to NIR, 0 the translator's SPIR-V. On the AIR-to-NIR
+// road, _nirTg is the threadgroup-memory lengths it was translated with (nil for none) and _spvTwin the same kernel on
+// the SPIR-V road, made the first time a dispatch asks for a threadgroup size the road does not run, or the first
+// dispatch after a GPU fault turned the road off in the process (nvmtl_air_nir_gpu_fault).
+@interface NVMTLComputePipelineState () { @public uint8_t _road; NSDictionary *_nirTg; id _spvTwin; } @end
+// round 24: a SPIR-V pipeline the road refused only for a void threadgroup argument with no length: its threadgroup-memory
+// variants are asked of the road (nvmtl_air_nir_variant_sized)
+@interface NVMTLComputePipelineState () { @public BOOL _roadTg; } @end
+// A function whose AIR is the translator's own rewrite (a mesh or object stage's kernel, a tile function's, a kernel with
+// a stage-in layout): its compute pipeline takes the SPIR-V road only.
+@interface NVMTLFunction () { @public BOOL _spirvOnly; } @end
+// Phase 4 of AIR to NIR (NVMTLAirNir.m): _spirvLazy, newFunctionWithName: left the translator out because the frontend
+// translates the function and gave its reflection (_nrefl, also in _refl); its SPIR-V is made the first time something
+// needs it (nvmtl_function_spirv), exactly as newFunctionWithName: would have made it. _samplerStates: the AIR state words of
+// the pixel-coordinate argument samplers a sampler variant on the road is translated for (slot to [word0, word1]);
+// _roadOnly: such a variant's stage, which never takes the SPIR-V road (the variant falls back to the translator's then).
+@interface NVMTLFunction () { @public BOOL _spirvLazy, _roadOnly; NSDictionary *_nrefl, *_samplerStates;
+  NSData *_stageInWords; /* round 13: a kernel's stage-input layout (nvmtl_stage_in_words), for the road and its SPIR-V */
+  BOOL _linkedAir;       /* round 13: _air is nvmtl_link_stage's linked text, whose SPIR-V is nvmtl_translate_link_cached's */
+  BOOL _linkTranslator;  /* round 20: ... linked by the translator (a visible function table, or a text nvmtl_link_refs.h declines) */
+  BOOL _tileText;        /* round 19: _air is a tile function's rewrite (nvmtl_tile_compute_pipeline), whose SPIR-V is
+                          * nvmtl_tile_kernel_spirv's */
+  BOOL _meshText;        /* round 20: _air is a mesh or object stage's lowering (nvmtlMeshVariant: a kernel, or the generated
+                          * vertex function), whose SPIR-V is nvmtl_mesh_translate(_fc)'s */ } @end
+NSData *nvmtl_function_spirv(NVMTLFunction *f, const char *why);
+static inline BOOL nvmtl_function_has_spirv(NVMTLFunction *f) { return f && (f->_spirv.length || f->_spirvLazy || f->_roadOnly); }
+BOOL nvmtl_air_nir_lazy(NVMTLFunction *f);
+void nvmtl_air_nir_refl_check(NVMTLFunction *f);
+NSArray *nvmtl_air_nir_sampler_stages(NVMTLFunction *vf, NVMTLFunction *ff, NSDictionary *vS, NSDictionary *fS, NSString **why);
 @interface NVMTLRenderPipelineState () { @public uint64_t _resid; } @end
+// The road the pipeline's stages took (NVMTLAirNir.m): _road 1 AIR to NIR, 0 the translator's SPIR-V. _spvTwin: a road
+// pipeline's SPIR-V twin, made at its first bind after a GPU fault turned the road off in the process.
+@interface NVMTLRenderPipelineState () { @public uint8_t _road; id _spvTwin; } @end
 // _descriptor's vertex and fragment functions, read once when the pipeline is made: the descriptor is a copy nothing
 // changes afterwards, and a draw read them through two getters
 @interface NVMTLRenderPipelineState () { @public id<MTLFunction> _vfn, _ffn; } @end
@@ -356,6 +393,11 @@ BOOL nvmtl_air_grid_only(NVMTLFunction *fn);
 @interface NVMTLComputeCommandEncoder () { @public NSString *_label; } @end
 @interface NVMTLBlitCommandEncoder () { @public NSString *_label; } @end
 @interface NVMTLAccelerationStructureCommandEncoder () { @public NSString *_label; } @end
+/* a primitive structure's one-instance top level over itself (NVMTLObjects.m nvmtlRebuildWrapper): what a kernel's slot
+ * holds when the structure is bound to it, since a ray query starts from a top level */
+@interface NVMTLAccelerationStructure () { @public nvk_accel _wrap; nvk_buffer _wrapInst, _wrapScratch; NVMTLBuffer *_wrapB; uint32_t _wrapIft; BOOL _wrapFailed, _wrapBuilt; }
+- (BOOL)nvmtlRebuildWrapper:(NVMTLCommandBuffer *)cb;
+@end
 @interface NVMTLHeap () { @public MTLHazardTrackingMode _hazard; } @end
 // hazard model (nvmtl_hazard.h): which buffer slots and textures each stage of a pipeline writes, from its reflection
 @interface NVMTLRenderPipelineState () { @public int _hzReady; uint32_t _hzBuf[2]; uint64_t _hzTex[2][2]; } @end
@@ -371,6 +413,9 @@ BOOL nvmtl_air_grid_only(NVMTLFunction *fn);
 typedef struct { nvk_image img; uint32_t key[12]; NSUInteger off, len; } nvmtl_park_t;
 @interface NVMTLTexture () { @public BOOL _subPlaced, _parkable; uint32_t _pkey[12]; NSUInteger _pkLen; } @end
 @interface NVMTLTexture () { @public BOOL _clientWritten; } @end
+/* round 20: the storage views of this texture's levels after the first and their run of heap slots (nvmtl_tex_level_word) */
+@interface NVMTLTexture () { @public void *_lvViews[15]; uint32_t _lvSlot, _lvN; BOOL _lvTried; } @end
+uint32_t nvmtl_tex_level_word(NVMTLTexture *t);
 // NVMTL_SURFIN_ZERO (NVMTLObjects.m): _zeroLost is set (atomically, from the completion thread) when a zero fill this
 // root was owed did not run; _zeroTried once its pages were scanned, so a later re-sync uploads without a scan.
 @interface NVMTLTexture () { @public int _zeroLost; BOOL _zeroTried; } @end

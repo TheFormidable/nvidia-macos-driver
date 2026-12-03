@@ -429,7 +429,11 @@ fn eval_static_rhs(
         return Some(StaticValue::Bool(value));
     }
     if let Some(rest) = rhs.strip_prefix("select ") {
-        let parts = rest.split(',').collect::<Vec<_>>();
+        // Round 28: the operands split at the commas outside brackets. A vector literal arm (`<2 x i8> <i8 1, i8 2>`,
+        // MPSPermute3's static initializer) was cut at its own comma and read as its first lane, an integer the
+        // emitter then refused as the vector global's value ("integer literal 1 used as non-int type"); a literal
+        // vector is not evaluated (its token is not one value), so the global is left to the initializer at run time.
+        let parts = split_top_level_operands(rest);
         let cond = eval_bool_operand(parts.first()?, env, globals)?;
         let chosen = if cond { parts.get(1)? } else { parts.get(2)? };
         return eval_value_token(value_token(chosen), env, globals);
@@ -453,6 +457,26 @@ fn eval_static_rhs(
         )?));
     }
     None
+}
+
+/// `rest` split at the commas outside `<>`, `[]`, `{}` and `()` (round 28: a select's vector literal arm).
+fn split_top_level_operands(rest: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0_i32;
+    let mut start = 0;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '<' | '[' | '{' | '(' => depth += 1,
+            '>' | ']' | '}' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(&rest[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&rest[start..]);
+    parts
 }
 
 fn eval_binary_int(
@@ -1240,6 +1264,38 @@ pub(crate) fn fold_static_init_struct_fields(ll: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 28: a select whose chosen arm is a vector literal (MPSPermute3's uchar2 built by its static initializer)
+    /// is not read as the literal's first lane; a scalar select beside it still folds.
+    #[test]
+    fn a_select_of_a_vector_literal_is_not_its_first_lane() {
+        let ll = "\
+@g.MTL_FC_INIT_7_j = internal addrspace(2) externally_initialized constant i32 4, section \"air.fc_initializer\", align 4
+@pair = internal addrspace(2) global <2 x i8> zeroinitializer, align 2
+@shift = internal addrspace(2) global i8 0, align 1
+define internal void @init() section \"air.static_init\" {
+  %1 = load i32, ptr addrspace(2) @g.MTL_FC_INIT_7_j, align 4
+  %2 = icmp eq i32 %1, 4
+  %3 = select i1 %2, i8 2, i8 7
+  store i8 %3, ptr addrspace(2) @shift, align 1
+  %4 = insertelement <2 x i8> <i8 0, i8 poison>, i8 %3, i64 1
+  %5 = select i1 %2, <2 x i8> <i8 1, i8 2>, <2 x i8> %4
+  store <2 x i8> %5, ptr addrspace(2) @pair, align 2
+  ret void
+}
+";
+        assert_eq!(
+            split_top_level_operands("i1 %2, <2 x i8> <i8 1, i8 2>, <2 x i8> %4").len(),
+            3
+        );
+        let values = static_init_global_values(ll);
+        assert!(
+            !matches!(values.get("@pair"), Some(StaticValue::Int(_)) | Some(StaticValue::Bool(_))),
+            "the pair read as a scalar: {:?}",
+            values.get("@pair")
+        );
+        assert!(matches!(values.get("@shift"), Some(StaticValue::Int(2))), "{:?}", values.get("@shift"));
+    }
 
     fn reference_foldable(ll: &str) -> HashMap<String, StaticIntValue> {
         let mut values = static_init_global_values(ll);

@@ -63,20 +63,44 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint64_t gmask[2][4]; uint32_t gmask_ok;
     uint64_t gmask2[2][4], bmask2[4]; uint32_t gmask2_ok, bmask2_ok;   /* the same with the framebuffer-fetch set (3) left out like the heap (NVMTL_DESC_MASK) */
     uint32_t ag_mask, ag_req; void *ag_src; size_t ag_srcn; void *ag_safe;
+    /* the buffers of each stage's set its module keeps storage-buffer descriptors of 64-bit or mixed-width elements:
+       bound only at an offset that is a multiple of 8 as well (a 64-bit access there promises 8 bytes) */
+    uint32_t kept8[2];
+    uint32_t sb_unchecked;   /* a compute pipeline made without buffer bounds checks: no null storage-buffer descriptor */
     uint64_t shape_identity;
     uint32_t lin;
     uint64_t tbm[2][4]; uint32_t tbany;
     uint32_t fetch_mask;   /* colour attachments the fragment shader reads ([[color(n)]], set 3 binding 192+n) */
     uint32_t fetch_zero;   /* framebuffer fetch is off but the fragment shader reads [[color(n)]]: set 3 holds the dummy image */
     uint32_t fetch_copy;   /* the colour attachments it reads through copies (fetch off, NVMTL_FETCH_COPY): nvmtl_fetch_copy.h */
+    uint32_t fetch_direct; /* the colour attachments it reads directly (fetch off, copies off): its module reads them as
+                              fetch_copy's does, and set 3 names the open pass's own colour views (nvmtl_fdirect_set) */
     uint32_t stencil_emu;  /* the fragment shader's stencil export was lowered to a per-bit discard (push constant 160) */
     uint32_t skip_draws;   /* NVMTL_SKIP_FS names this fragment shader: its draws are not recorded (hang bisection) */
     void *gl_uniform_alt; /* optional owned GL-only pipeline; the original remains the draw-time fallback */
     uint32_t gl_uniform_layout, gl_uniform_slot[2], gl_uniform_range[2], gl_uniform_tracked;
     uint32_t db_dyn;   /* the depth bounds test and its range are dynamic state of this pipeline (depth attachment + depthBounds feature) */
     uint32_t view_mask;   /* multiview: the views this pipeline's render pass runs (vertex amplification), 0 for an ordinary pass */
+    /* a compute kernel on the AIR-to-NIR road (NVMTLAirNir.m): its NIR shader, owned (nvmtl_air_nir_free_v1), which each
+       threadgroup-size variant is a copy of; the size it was translated for; and what the align guard's build needs (a
+       retained object of NVMTLAirNir.m's, released with the pipeline). NULL on the SPIR-V road. */
+    void *air_nir; uint32_t nir_local[3]; void *nir_owner;
 } nvk_pipeline;
 void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
+struct nvmtl_air_nir_result;
+/* A compute pipeline from an AIR-to-NIR result (nvmtl_vk.c): the layout every compute pipeline has, the descriptor masks
+   from the result, compiled for local and kept as that size's variant. Takes nir on success (the caller frees it on a
+   failure). 0 on success. */
+int nvmtl_vk_compute_pipeline_create_nir(void *nir, const struct nvmtl_air_nir_result *res, const uint32_t local[3], nvk_pipeline *out);
+/* 1 when NVK exports the AIR-to-NIR road (the plugin opened it directly), 0 otherwise */
+int nvmtl_vk_air_nir_exports(void);
+int nvmtl_vk_air_nir_version(void);
+int nvmtl_vk_bindless_heap(void);       /* set 2 of the pipeline layouts is the bindless heap */
+int nvmtl_vk_fetch_copy_active(void);   /* framebuffer fetch is emulated by copies in this process (NVMTL_FETCH_COPY) */
+/* framebuffer fetch is off and [[color(n)]] is read as a sampled image at set 3 (by copies, or the pass's own views) */
+int nvmtl_vk_fetch_texture_active(void);
+/* 1 when a dispatch of threadgroup size l can run p, a kernel on the AIR-to-NIR road (always 1 on the SPIR-V road) */
+int nvmtl_vk_air_nir_size_ok(const nvk_pipeline *p, const uint32_t l[3]);
 typedef struct { void *pool; nvk_buffer stage; } nvk_queue;
 #include "nvmtl_sampler_desc.h"
 typedef struct { void *s; int linear, repeat; float lod_min, lod_max; nvmtl_sampler_desc desc; int full_state; } nvk_sampler;
@@ -106,7 +130,11 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  void *fetchview[NVMTL_NCOL];   /* the open pass's colour views, read by [[color(n)]] framebuffer fetch */
                  void *fcopyview[NVMTL_NCOL];   /* copies of the colour attachments, for fetch_copy pipelines */
                  void **fcp; unsigned nfcp, capfcp;   /* copy images this command buffer holds until it retires */
-                 unsigned fetch_draw, topo;   /* the bound pipeline reads [[color(n)]] in this pass; last MTLPrimitiveType set */
+                 unsigned fetch_draw, topo;   /* the bound pipeline reads [[color(n)]] in this pass (1 input attachments, 2
+                                                 directly as sampled images); last MTLPrimitiveType set */
+                 uint32_t fetchok;   /* the open pass's colour views a direct read may name: one sample, one layer, sampled
+                                        usage (others read the dummy image, as with fetch off) */
+                 void *fdirect_last_set; uint32_t fdirect_last_mask, fdirect_last_ok; void *fdirect_last_view[NVMTL_NCOL];
                  /* the last framebuffer fetch set made in this command buffer and what it points at: a draw whose pass
                     and mask are the same reuses it (Core Animation draws hundreds of fetch draws per pass) */
                  void *fetch_last_set; uint32_t fetch_last_mask; void *fetch_last_view[NVMTL_NCOL];
@@ -377,6 +405,10 @@ int  nvmtl_vk_image_create_ex(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t b
 int  nvmtl_vk_image_create_ex2(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, nvk_image *out);
 int  nvmtl_vk_format_is_storage(uint32_t vkfmt);
 int  nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view);
+int  nvmtl_vk_bind_storage_levels(nvk_cmdbuf *c, uint32_t set, uint32_t index, uint32_t word);
+uint32_t nvmtl_vk_bindless_put_storage_run(void *const *views, uint32_t n);
+int  nvmtl_level_views_on(void);
+int  nvmtl_level_views_wanted(void);
 uint32_t nvmtl_vk_bindless_put(void *view);
 void nvmtl_vk_bindless_put_storage(uint32_t slot, void *view);
 uint32_t nvmtl_vk_bindless_put_texel(void *bufview, int storage);
@@ -407,6 +439,9 @@ typedef struct { nvk_image *col[NVMTL_NCOL]; void *colview[NVMTL_NCOL]; uint32_t
     uint32_t ds_level, ds_layer;
     uint32_t colfmt[NVMTL_NCOL], resfmt[NVMTL_NCOL];
     uint32_t col_level[NVMTL_NCOL], col_layer[NVMTL_NCOL];  } nvk_pass;
+/* the pass's linear colour attachments NVK would draw through a hidden tiled shadow (a linear one beside a tiled, depth
+   or unaligned attachment): a direct read of those needs the pass's own tiled stand-ins (0 when it has none) */
+uint32_t nvmtl_vk_pass_linear_mixed(const nvk_pass *ps);
 typedef struct { uint32_t ncol, cfmts[NVMTL_NCOL], has_depth, dfmt, samples, view_mask; } nvk_rtsig;
 /* the most views one multiview pass can run on this device; 0 when vertex amplification is off or the device cannot do it */
 uint32_t nvmtl_vk_multiview_views(void);
@@ -414,6 +449,21 @@ int  nvmtl_vk_pipeline_create_rt(const void *vs, size_t vn, const void *fs, size
                                  const nvk_tess_desc *td, void *out);
 void nvmtl_vk_pipeline_try_gl_uniform(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vi, uint32_t fi,
                                      const nvk_rt *rt, const void *vin, uint32_t samples, nvk_pipeline *base);
+/* A render pipeline from two AIR-to-NIR results, a vertex and a fragment stage (nvmtl_vk.c): the SPIR-V road's layout,
+   render pass, vertex input and state, the descriptor masks from the results. vnir and fnir stay the caller's (NVK
+   clones them). With td, the vertex stage is a post-tessellation one (vres->tess_domain): the SPIR-V road's
+   tessellation control and vertex stages are made from what vres says it reads, as from the translator's module. 0 on
+   success. */
+int  nvmtl_vk_pipeline_create_nir(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir, const struct nvmtl_air_nir_result *fres,
+                                  const nvk_rt *rt, const nvk_vertex_input *vin, uint32_t samples, const nvk_tess_desc *td,
+                                  nvk_pipeline *out);
+/* Round 13: the road's GL uniform-buffer variant of base (nvmtl_vk_pipeline_try_gl_uniform's on the SPIR-V road): whether
+   to ask the frontend for its stages, and the variant made of them (slot[s]: the stage's GL slot + 1, 0 for the base's
+   stage; extent[s]: its bytes read through binding 641) */
+int  nvmtl_vk_gl_uniform_nir_on(void);
+void nvmtl_vk_pipeline_gl_uniform_nir(void *vnir, const struct nvmtl_air_nir_result *vres, void *fnir,
+                                      const struct nvmtl_air_nir_result *fres, const uint32_t slot[2], const uint32_t extent[2],
+                                      const nvk_rt *rt, const nvk_vertex_input *vin, uint32_t samples, nvk_pipeline *base);
 int  nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p);
 int  nvmtl_vk_fetch_copy(nvk_cmdbuf *c, const nvk_pass *ps, uint32_t mask);   /* after the pass has ended: copy the colour attachments in mask */
 int  nvmtl_vk_cmd_empty_pass(nvk_cmdbuf *c, const nvk_pass *ps);

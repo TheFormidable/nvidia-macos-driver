@@ -1179,6 +1179,15 @@ pub(crate) fn construct_cfg_functions_module(
                 && function_is_already_structured(function)
         })
     });
+    if crate::env_vars::retry_debug() {
+        // which functions the construction takes: the kept-buffer port's claim is "none" (docs/AIR-TO-NIR.md, round 21)
+        eprintln!(
+            "[retry-debug] construct: selected={} named={} functions={}",
+            selected.len(),
+            named.len(),
+            module.functions.len()
+        );
+    }
     if selected.is_empty() {
         return Ok(());
     }

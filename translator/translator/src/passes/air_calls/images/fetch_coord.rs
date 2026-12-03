@@ -729,11 +729,16 @@ pub(in crate::passes) fn cube_fetch_as_center_sample(
     img: Word,
     coord: Word,
     face: Word,
+    lod: Option<Word>,
     fetch_v4: Word,
     color: Word,
     sampler_arg: Option<Word>,
 ) -> Result<(), String> {
-    if sampler_arg.is_some_and(|sampler| {
+    // Round 14 (cube_read_sampler): at the read's level, its size at that level and the level explicit, through the
+    // heap's nearest read sampler, which picks the texel a read picks in every format (integers and sRGB too); the
+    // read's own sampler operand (a read sampler) is not used. Without it: level 0 through the default read sampler.
+    let read_sampler = ctx.cube_read_sampler;
+    if !read_sampler && sampler_arg.is_some_and(|sampler| {
         ctx.sampler_states
             .get(&sampler)
             .is_some_and(|state| state.uses_pixel_coordinates())
@@ -760,8 +765,11 @@ pub(in crate::passes) fn cube_fetch_as_center_sample(
     };
     let x = extract(coord32, 0, ctx, out);
     let y = extract(coord32, 1, ctx, out);
-    let lod_zero = ctx.const_uint(0);
-    let size = query_image_size(ctx, img, 2, false, lod_zero, out);
+    let level = match lod {
+        Some(lod) if read_sampler => coerce_image_coord32(ctx, lod, out, "air.read_texture cube level")?,
+        _ => ctx.const_uint(0),
+    };
+    let size = query_image_size(ctx, img, 2, false, level, out);
     let w = extract(size, 0, ctx, out);
     let h = extract(size, 1, ctx, out);
     let to_float = |v: Word, ctx: &mut Ctx, out: &mut Vec<Instruction>| {
@@ -882,6 +890,27 @@ pub(in crate::passes) fn cube_fetch_as_center_sample(
         dir = selected;
     }
     let sampler = match sampler_arg {
+        _ if read_sampler => {
+            let sty = ctx.ty_sampler();
+            let heap = crate::passes::stage_input::bindless_sampler_heap_var(ctx);
+            let ptr = ctx.ty_ptr(spirv::StorageClass::UniformConstant, sty);
+            let slot = ctx.const_uint(crate::reflect::BINDLESS_READ_SAMPLER_SLOT);
+            let chain = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::AccessChain,
+                Some(ptr),
+                Some(chain),
+                vec![Operand::IdRef(heap), Operand::IdRef(slot)],
+            ));
+            let value = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::Load,
+                Some(sty),
+                Some(value),
+                vec![Operand::IdRef(chain)],
+            ));
+            value
+        }
         Some(samp) => valid_sampler_value(ctx, samp, out)?,
         None => {
             let sty = ctx.ty_sampler();
@@ -907,7 +936,18 @@ pub(in crate::passes) fn cube_fetch_as_center_sample(
         Some(si),
         vec![Operand::IdRef(img), Operand::IdRef(sampler)],
     ));
-    let lod0 = ctx.const_float(0.0);
+    let lod_f = if read_sampler {
+        let id = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::ConvertUToF,
+            Some(float),
+            Some(id),
+            vec![Operand::IdRef(level)],
+        ));
+        id
+    } else {
+        ctx.const_float(0.0)
+    };
     out.push(Instruction::new(
         Op::ImageSampleExplicitLod,
         Some(fetch_v4),
@@ -916,7 +956,7 @@ pub(in crate::passes) fn cube_fetch_as_center_sample(
             Operand::IdRef(si),
             Operand::IdRef(dir),
             Operand::ImageOperands(spirv::ImageOperands::LOD),
-            Operand::IdRef(lod0),
+            Operand::IdRef(lod_f),
         ],
     ));
     Ok(())

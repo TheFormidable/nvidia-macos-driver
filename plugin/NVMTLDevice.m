@@ -38,6 +38,8 @@
 #include "nvmtl_claims.h"
 #include "nvmtl_gpu_policy.h"
 #include "nvmtl_card_select.h"
+#include "nvmtl_tile_rewrite.h"
+#include "nvmtl_mesh_lower.h"    // round 20: the mesh lowering without the translator (nvmtlMeshVariant)
 extern uint64_t nvmtl_card_registry_id;   // nvmtl_vk.c
 // The application profile matched for this process (nvmtl_app_profile.h), or NULL. Set once by nvmtl_conf_settle
 // (NVMTLObjects.m), which reads nvrm610.conf and applies the profile before any knob is read.
@@ -51,6 +53,8 @@ static char g_app_edit_ps_key;
 #include <sys/sysctl.h>
 #import <libproc.h>
 #import <mach-o/dyld.h>
+// round 13: boot argument nvairnir=0, as the accelerator publishes it (NVAccelAirNir false): the road is off everywhere
+static int nvmtl_air_nir_boot_off;
 #ifndef NVMTL_RELEASE
 #define NVMTL_RELEASE 0
 #endif
@@ -1001,6 +1005,17 @@ static void nvmtl_plane_selftest_early(void);
 #endif
     }
     if (!nvmtl_card_wanted(port)) return nvmtl_refuse_before_init(self);   // nvmultigpu=1 only: this process drives another card
+    {   /* round 13: the AIR-to-NIR road's safe start: the accelerator publishes boot argument nvairnir=0 as NVAccelAirNir
+           false (nvrm-accel.cpp), read here from the accelerator this process opens, a sandboxed one included */
+        CFTypeRef v = IORegistryEntryCreateCFProperty(port, CFSTR("NVAccelAirNir"), kCFAllocatorDefault, 0);
+        if (v) { if (CFGetTypeID(v) == CFBooleanGetTypeID() && !CFBooleanGetValue((CFBooleanRef)v)) nvmtl_air_nir_boot_off = 1; CFRelease(v); }
+#if !NVMTL_RELEASE
+        /* the test hook (development plugins): NVK_FAULT_INJECT=nvairnir:0 reads as the accelerator publishing nvairnir=0
+           (tools/air-nir/crash-run.sh); NVK ignores the mode */
+        const char *e = getenv("NVK_FAULT_INJECT");
+        if (e && !strcmp(e, "nvairnir:0")) nvmtl_air_nir_boot_off = 1;
+#endif
+    }
     self = [super initWithAcceleratorPort:port];
     if (!self) { nvlog("  super initWithAcceleratorPort: returned nil"); return nil; }
     {   /* one GPU per process: the plugin runs a single Vulkan device, so a second Metal device on another vendor's
@@ -1037,6 +1052,17 @@ static void nvmtl_plane_selftest_early(void);
               NVMTL_U("featureProfile"), NVMTL_U("maxTextureWidth2D"), NVMTL_U("maxComputeTextures"), NVMTL_U("maxComputeBuffers"));
         #undef NVMTL_U
     } else nvlog("limits: -initLimits not found - every table-served limit stays 0 (CoreImage will refuse renders)");
+    // _MTLDevice's -featureQueries (MTLDeviceFeatureQueries, made from this device's own supports* answers) is set by
+    // -initFeatureQueries, which Apple's drivers run in their init and this one did not: it answered nil, and Metal's
+    // debug layer (MTL_DEBUG_LAYER=1) then failed every feature check, aborting at the first texture made from a buffer
+    // ("(null) is not supported on this device", plan-1). For a BOOL query the object answers as nil did for every
+    // feature this device does not claim itself.
+    SEL fq = sel_registerName("initFeatureQueries");
+    if ([self respondsToSelector:fq]) {
+        ((void (*)(id, SEL))objc_msgSend)(self, fq);
+        id q = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("featureQueries"));
+        nvlog("features: -initFeatureQueries -> %s", q ? object_getClassName(q) : "nil");
+    }
     return self;
 }
 
@@ -1277,30 +1303,44 @@ static int nvmtl_varying_one_location(id v) {
     id t = [v isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)v)[@"type_name"] : nil;
     return ![t isKindOfClass:[NSString class]] || ([(NSString *)t rangeOfString:@"x"].location == NSNotFound && [(NSString *)t rangeOfString:@"["].location == NSNotFound);
 }
-static NSData *nvmtl_varying_link(NVMTLFunction *vf, NVMTLFunction *ff) {
+// The link of a pipeline's varyings: the fragment input at reflected Location L reads the vertex output of the same name
+// (user semantic, or field name), remap[L], and one no vertex output writes takes a Location no vertex output uses. 1 when
+// a Location moves, 0 when none does or the fragment reads none, -1 when the pipeline keeps its Locations (said once).
+// The SPIR-V road moves the fragment module's Input Locations by it (nvmtl_varying_link); the AIR-to-NIR road hands the
+// frontend the moved Locations (NVMTLAirNir.m). *unmatchedOut: fragment inputs no vertex output writes.
+static int nvmtl_varying_remap(NVMTLFunction *vf, NVMTLFunction *ff, uint32_t remap[128], uint8_t have[128], int *unmatchedOut) {
     NSDictionary *vr = nvmtl_function_reflection(vf), *fr = nvmtl_function_reflection(ff);
     NSArray *vv = [vr isKindOfClass:[NSDictionary class]] ? vr[@"varyings"] : nil, *fv = [fr isKindOfClass:[NSDictionary class]] ? fr[@"varyings"] : nil;
-    if (![fv isKindOfClass:[NSArray class]] || !fv.count) return nil;
-    if (![vv isKindOfClass:[NSArray class]]) { static int said; if (!said++) nvlog("varylink: %s has no reflected varyings - %s keeps its own Locations", vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?"); return nil; }
     enum { NL = 128 };
-    uint8_t used[NL] = { 0 }, have[NL] = { 0 }; uint32_t remap[NL]; for (uint32_t i = 0; i < NL; i++) remap[i] = i;
+    for (uint32_t i = 0; i < NL; i++) { remap[i] = i; have[i] = 0; }
+    if (unmatchedOut) *unmatchedOut = 0;
+    if (![fv isKindOfClass:[NSArray class]] || !fv.count) return 0;
+    if (![vv isKindOfClass:[NSArray class]]) { static int said; if (!said++) nvlog("varylink: %s has no reflected varyings - %s keeps its own Locations", vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?"); return -1; }
+    uint8_t used[NL] = { 0 };
     NSMutableDictionary<NSString *, NSNumber *> *out = [NSMutableDictionary new];
     for (id v in vv) {
         NSNumber *l = [v isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)v)[@"location"] : nil;
-        if (![l isKindOfClass:[NSNumber class]] || l.unsignedIntValue >= NL || !nvmtl_varying_one_location(v)) { static int said; if (!said++) nvlog("varylink: a vertex varying of %s is not one Location in 0..127 - pipeline keeps its Locations", vf->_fname.UTF8String ?: "?"); return nil; }
+        if (![l isKindOfClass:[NSNumber class]] || l.unsignedIntValue >= NL || !nvmtl_varying_one_location(v)) { static int said; if (!said++) nvlog("varylink: a vertex varying of %s is not one Location in 0..127 - pipeline keeps its Locations", vf->_fname.UTF8String ?: "?"); return -1; }
         used[l.unsignedIntValue] = 1; NSString *k = nvmtl_varying_key(v); if (k) out[k] = l;
     }
     uint32_t next = 0; int change = 0, unmatched = 0;
     for (id f in fv) {
         NSNumber *l = [f isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)f)[@"location"] : nil;
-        if (![l isKindOfClass:[NSNumber class]] || l.unsignedIntValue >= NL || !nvmtl_varying_one_location(f)) { static int said; if (!said++) nvlog("varylink: a fragment varying of %s is not one Location in 0..127 - pipeline keeps its Locations", ff->_fname.UTF8String ?: "?"); return nil; }
+        if (![l isKindOfClass:[NSNumber class]] || l.unsignedIntValue >= NL || !nvmtl_varying_one_location(f)) { static int said; if (!said++) nvlog("varylink: a fragment varying of %s is not one Location in 0..127 - pipeline keeps its Locations", ff->_fname.UTF8String ?: "?"); return -1; }
         uint32_t L = l.unsignedIntValue, T; NSString *k = nvmtl_varying_key(f); NSNumber *to = k ? out[k] : nil;
         if (to) T = to.unsignedIntValue;
-        else { while (next < NL && used[next]) next++; if (next >= NL) return nil; T = next; used[next] = 1; unmatched++; }
-        if (have[L]) return nil;
+        else { while (next < NL && used[next]) next++; if (next >= NL) return -1; T = next; used[next] = 1; unmatched++; }
+        if (have[L]) return -1;
         have[L] = 1; remap[L] = T; if (T != L) change = 1;
     }
-    if (!change) return nil;
+    if (unmatchedOut) *unmatchedOut = unmatched;
+    return change;
+}
+static NSData *nvmtl_varying_link(NVMTLFunction *vf, NVMTLFunction *ff) {
+    enum { NL = 128 };
+    uint32_t remap[NL]; uint8_t have[NL]; int unmatched = 0;
+    const int change = nvmtl_varying_remap(vf, ff, remap, have, &unmatched);
+    if (change <= 0) return nil;
     const uint32_t *w = (const uint32_t *)ff->_spirv.bytes; size_t n = ff->_spirv.length / 4;
     if (n < 5 || w[0] != 0x07230203u) return nil;
     NSMutableData *md = [ff->_spirv mutableCopy]; uint32_t *m = (uint32_t *)md.mutableBytes;
@@ -2414,6 +2454,8 @@ static NVMTLFunction *nvmtl_empty_fragment(void) {
         NVMTLFunction *f = [NVMTLFunction new];
         f->_spirv = [NSData dataWithBytes:w length:sizeof w]; f->_fname = @"(no fragment function)"; f->_stage = @"fragment";
         fn = f;
+        extern void nvmtl_vk_empty_fragment_spirv(const uint32_t *w, uint32_t n);
+        nvmtl_vk_empty_fragment_spirv(w, (uint32_t)(sizeof w / sizeof w[0]));   // round 14: the road's too
     });
     return fn;
 }
@@ -2425,6 +2467,30 @@ static NVMTLFunction *nvmtl_function_with_spirv(NVMTLFunction *src, NSData *spv)
     NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = spv; f->_fname = src->_fname; f->_stage = src->_stage; f->_fc = src->_fc;
     f->_refl = src->_refl; f->_airNames = src->_airNames; f->_arguments = src->_arguments; f->_embedded = src->_embedded; return f;
 }
+
+// Vertex amplification's SPIR-V road (NVMTL_VERTEX_AMPLIFICATION=1): both stages re-translated for `want` views so the
+// view index reads the Vulkan view index (a stage with no AIR left is already a variant and is used as it is); the vertex
+// module's refusals (tessellation, a written layer or viewport index). nil, or why the pipeline is refused.
+static NSString *nvmtl_amp_spirv_variants(NVMTLFunction **vf, NVMTLFunction **ffx, NVMTLFunction *ff, BOOL noFrag, uint32_t a8mask, uint32_t want) {
+    NSData *vspa = nvmtl_function_spirv(*vf, "vertex amplification");
+    if (nvmtl_spirv_tess_info(vspa.bytes, vspa.length, &(uint32_t){0}, &(uint32_t){0}))
+        return @"pipeline: REFUSED - vertex amplification with tessellation is not carried";
+    const char *mvwhy = nvmtl_mv_vertex_refusal(vspa.bytes, vspa.length / 4);
+    if (mvwhy) return [NSString stringWithFormat:@"pipeline: REFUSED - %s (%@)", mvwhy, (*vf)->_fname];
+    NSString *mw = nil;
+    if ((*vf)->_air) {
+        NSData *va = nvmtl_translate_samplers_amp(*vf, nil, 0, want, &mw);
+        if (!va) return [NSString stringWithFormat:@"pipeline: amplified variant of %@ REFUSED: %@", (*vf)->_fname, mw ?: @"?"];
+        *vf = nvmtl_function_with_spirv(*vf, va);
+    }
+    if (!noFrag && ff->_air) {
+        NSData *fa = nvmtl_translate_samplers_amp(ff, nil, a8mask, want, &mw);
+        if (!fa) return [NSString stringWithFormat:@"pipeline: amplified variant of %@ REFUSED: %@", ff->_fname, mw ?: @"?"];
+        *ffx = nvmtl_function_with_spirv(ff, fa);
+    }
+    return nil;
+}
+int nvmtl_air_nir_amp_ok(void);
 
 void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
 // One line per function the first time it goes into a pipeline: the kernel/stage name, the FNV-1a of its SPIR-V (what a
@@ -2444,6 +2510,39 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
     nvlog_every("pipeline key: %s %s spv-fnv %08x air %s%s%s pipe %p", stage, fn->_fname.UTF8String ?: "-", x, air,
           fn->_specName.length ? " fc " : "", fn->_specName.length ? fn->_specName.UTF8String : "", pipe);
 }
+// The AIR-to-NIR road for render pipelines (NVMTLAirNir.m, imported at the end of this file)
+BOOL nvmtl_air_nir_render_wanted(NVMTLFunction *vf, NVMTLFunction *ff, BOOL noFrag, uint32_t a8mask, BOOL amplified,
+                                 id samplePayload, BOOL tess, NSString **why);
+int nvmtl_compile_spv_mark(NVMTLFunction *a, NVMTLFunction *b, const char *what, char path[PATH_MAX]);
+void nvmtl_compile_spv_unmark(char path[PATH_MAX]);
+static void nvmtl_compile_spv_unmark_at(char **p) { if (p && *p) nvmtl_compile_spv_unmark(*p); }
+int nvmtl_air_nir_render_pipeline(NVMTLFunction *vf, NVMTLFunction *ff, const nvk_rt *rt, const nvk_vertex_input *vin,
+                                  uint32_t samples, NSString *vdesc, const nvk_tess_desc *td, nvk_pipeline *out, NSString **why);
+// A tessellation pipeline's description (nvk_tess_desc) for vertex function vf of patch type tpt, with tcps control
+// points read from its module (0: none known), as both roads make it: nil, or why the pipeline is refused
+static NSString *nvmtl_tess_desc_make(NVMTLFunction *vf, MTLRenderPipelineDescriptor *d, uint32_t tpt, uint32_t tcps, nvk_tess_desc *td)
+{
+    if (NVMTL_SINCE(10.12, NSUInteger, d.tessellationFactorFormat, MTLTessellationFactorFormatHalf) != MTLTessellationFactorFormatHalf)
+        return @"tess pipeline: REFUSED - tessellationFactorFormat is not Half";
+    NSDictionary *tr = nvmtl_function_reflection(vf)[@"tessellation"]; if (![tr isKindOfClass:[NSDictionary class]]) tr = nil;
+    NSNumber *rn = [tr[@"control_point_count"] isKindOfClass:[NSNumber class]] ? tr[@"control_point_count"] : nil;
+    NSNumber *ra = [tr[@"amplification_count"] isKindOfClass:[NSNumber class]] ? tr[@"amplification_count"] : nil;
+    NSDictionary *ri = [tr[@"instance_id"] isKindOfClass:[NSDictionary class]] ? tr[@"instance_id"] : nil;
+    NSNumber *rl = [ri[@"location"] isKindOfClass:[NSNumber class]] ? ri[@"location"] : nil;
+    if (ra.unsignedIntValue > 1) return @"tess pipeline: REFUSED - vertex amplification with tessellation is not carried";
+    uint32_t n = rn.unsignedIntValue ? rn.unsignedIntValue : tcps;
+    if (rn.unsignedIntValue && tcps && rn.unsignedIntValue != tcps)
+        return [NSString stringWithFormat:@"tess pipeline: REFUSED - %@ reflects %u control points and its module reads %u", vf->_fname, rn.unsignedIntValue, tcps];
+    if (!n || n > 32)
+        return [NSString stringWithFormat:@"tess pipeline: REFUSED - %@ has no fixed control-point count in 1..32 (%u)", vf->_fname, n];
+    if (!tr) nvlog("tess pipeline: %s has no reflection - its instance_id Location is inferred from the interface", vf->_fname.UTF8String ?: "?");
+    float mf = (float)NVMTL_SINCE(10.12, NSUInteger, d.maxTessellationFactor, 16); if (mf > 64.0f) mf = 64.0f; if (mf < 1.0f) mf = 1.0f;
+    *td = (nvk_tess_desc){ tpt, n, (uint32_t)NVMTL_SINCE(10.12, NSUInteger, d.tessellationPartitionMode, 0), (uint32_t)NVMTL_SINCE(10.12, NSUInteger, d.tessellationOutputWindingOrder, 0),
+        (uint32_t)NVMTL_SINCE(10.12, NSUInteger, d.tessellationFactorStepFunction, 0), NVMTL_SINCE(10.12, BOOL, d.isTessellationFactorScaleEnabled, NO) ? 1u : 0u, (uint32_t)NVMTL_SINCE(10.12, NSUInteger, d.tessellationControlPointIndexType, 0),
+        mf, rl ? rl.intValue : -1 };
+    return nil;
+}
+void nvmtl_air_nir_render_note(NVMTLFunction *vf, NVMTLFunction *ff, BOOL road, NSString *why, uint64_t ns);
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err {
     if (err) *err = nil;
     // Work on a copy: some descriptor getters (vertexLinkedFunctions, ...) create their object on first read, and the
@@ -2495,13 +2594,17 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
         }
         rt.cfmt[i] = svk; rt.ncol = i + 1;
     }
+    BOOL dualSrc = NO;
     for (uint32_t i = 0; i < rt.ncol; i++) {
         const nvk_blend_state *b = &rt.blend[i];
         int dual = b->enabled && ((b->src_rgb >= 15 && b->src_rgb <= 18) || (b->dst_rgb >= 15 && b->dst_rgb <= 18) ||
                                   (b->src_alpha >= 15 && b->src_alpha <= 18) || (b->dst_alpha >= 15 && b->dst_alpha <= 18));
         if (!dual) continue;
         if (i != 0) return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: colour attachment %u uses a dual-source factor; only attachment 0 may (Metal and Vulkan alike)", i]);
-        if (!nvmtl_spirv_has_index1(ff->_spirv.bytes, ff->_spirv.length))
+        // a fragment function newFunctionWithName: made without the translator has no SPIR-V yet: the road asks the
+        // frontend's result instead (NVMTL_AIR_NIR_FS_DUAL_SOURCE), and the SPIR-V road below checks the module it makes
+        dualSrc = YES;
+        if (!ff->_spirvLazy && !nvmtl_spirv_has_index1(ff->_spirv.bytes, ff->_spirv.length))
             return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: %@ uses a dual-source blend factor and its fragment SPIR-V has no Index 1 output (the translator predates dual-source)", ff->_fname]);
         static int said; if (said++ < 4) nvlog("pipeline: par2 dual-source blending on %s", ff->_fname.UTF8String);
     }
@@ -2534,19 +2637,76 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
         [vdesc appendFormat:@" a%lu=fmt%lu@buf%lu+%lu(stride %lu step %lu/%lu)", (unsigned long)a, (unsigned long)ad.format, (unsigned long)bi,
             (unsigned long)ad.offset, (unsigned long)ld.stride, (unsigned long)ld.stepFunction, (unsigned long)ld.stepRate];
     }
+    // _vfn/_ffn, what a draw binds the embedded arguments and constexpr samplers of: the stages the pipeline is built from,
+    // the linked ones (the same objects as the descriptor's when nothing is linked); a linked function's own constexpr
+    // samplers are in the linked stage's reflection only (the translator lists them since round 8, r_linksamp)
     ps->_vdesc = vdesc; ps->_descriptor = [d copy];
-    ps->_vfn = ps->_descriptor.vertexFunction; ps->_ffn = ps->_descriptor.fragmentFunction;
+    ps->_vfn = vf; ps->_ffn = noFrag ? ps->_descriptor.fragmentFunction : ff;
     /* _descriptor keeps the caller's (unlinked) functions; a pixel-sampler variant re-translates from these, the
      * stages the pipeline was actually built from (RenderBox's custom_fn fragments only translate once linked). */
     ps->_linkedVert = vf; ps->_linkedFrag = noFrag ? nil : ff;
-    if (!vf->_spirv.length || !ff->_spirv.length)
+    if (!nvmtl_function_has_spirv(vf) || !nvmtl_function_has_spirv(ff))
         return nvmtl_fail(err, [NSString stringWithFormat:
             @"pipeline: REFUSED — %@ is a visible function, not an entry point (vertex %lu B, fragment %lu B)",
-            !vf->_spirv.length ? vf->_fname : ff->_fname,
+            !nvmtl_function_has_spirv(vf) ? vf->_fname : ff->_fname,
             (unsigned long)vf->_spirv.length, (unsigned long)ff->_spirv.length]);
     NVMTLFunction *ffx = ff;   // the fragment stage as built: an A8-target variant when a colour attachment is A8Unorm
     ps->_a8mask = a8mask;
-    if (a8mask && !noFrag) {
+    // Round 29: the translator's A8-target variant is made below, for the SPIR-V road only: the road writes A8 targets
+    // itself (NVMTL_AIR_NIR_A8_TARGETS, round 13), and making the variant here first asked the translator for every A8
+    // pipeline the road then took (the measure, NVMTL_AIR_NIR_NO_TRANSLATOR=1, found it: r_a8)
+    // Vertex amplification (NVMTL_VERTEX_AMPLIFICATION=1): the descriptor's maxVertexAmplificationCount is the number of
+    // views the pipeline's render pass runs. Both stages are re-translated for that count so the view index reads the
+    // Vulkan view index; a stage with no AIR left is already a variant and is used as it is. Round 19: with an NVK of
+    // version 13 the road makes the pipeline from both stages' AIR first (NVMTL_AIR_NIR_AMPLIFIED, its view mask the
+    // same); the translator's variants are made only if it does not (ampWant below).
+    uint32_t ampWant = 0;
+    if (nvmtl_vk_multiview_views() && [d respondsToSelector:@selector(maxVertexAmplificationCount)] && d.maxVertexAmplificationCount > 1) {
+        const uint32_t want = (uint32_t)d.maxVertexAmplificationCount, mask = nvmtl_mv_mask_for_count(want, nvmtl_vk_multiview_views());
+        if (!mask) return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: REFUSED - vertex amplification count %u is more views than this device can run in one pass (%u)", want, nvmtl_vk_multiview_views()]);
+        if (nvmtl_air_nir_amp_ok() && vf->_air.length && (noFrag || ff->_air.length)) ampWant = want;
+        else { NSString *aw = nvmtl_amp_spirv_variants(&vf, &ffx, ff, noFrag, a8mask, want); if (aw) return nvmtl_fail(err, aw); }
+        rt.view_mask = mask;
+        static _Atomic unsigned nmv; if (atomic_fetch_add(&nmv, 1) < 8) nvlog("pipeline: vertex amplification %u views (mask 0x%x) for %s / %s%s", want, mask, vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?", ampWant ? " (the road first)" : "");
+    }
+    // a descriptor without rasterSampleCount answers the older sampleCount message, sent by name since that property is deprecated
+    uint32_t rsc = (uint32_t)([d respondsToSelector:@selector(rasterSampleCount)] ? d.rasterSampleCount : ((NSUInteger (*)(id, SEL))objc_msgSend)(d, @selector(sampleCount))); if (!rsc) rsc = 1;
+    // AIR to NIR first (NVMTLAirNir.m): NVK translates both stages' AIR itself. A pipeline either stage of which it refuses,
+    // one that needs a SPIR-V rewrite of its stages, or one NVK will not make, takes the SPIR-V road below, unchanged.
+    { NSString *nirWhy = nil; const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      // amplified: its stages are the translator's multiview variants (above). Round 14: a descriptor that asks for
+      // amplification while the plugin does not amplify (NVMTL_VERTEX_AMPLIFICATION unset, or no multiview) keeps the
+      // ordinary stages on the SPIR-V road as well (the id 0, the count 1), which the road reads the same way: it takes it
+      const BOOL amplified = !ampWant && (rt.view_mask != 0 || (nvmtl_vk_multiview_views() && [d respondsToSelector:@selector(maxVertexAmplificationCount)] &&
+                                                                d.maxVertexAmplificationCount > 1));
+      // a post-tessellation vertex function, as its reflection says (the frontend's for one made without the translator,
+      // the translator's otherwise): the pipeline's tessellation as the SPIR-V road makes it below, or that road's refusal
+      NSDictionary *vtr = nvmtl_function_reflection(vf)[@"tessellation"];
+      const BOOL tess = [vtr isKindOfClass:[NSDictionary class]];
+      const uint32_t vpt = !tess ? 0 : [vtr[@"domain"] isEqual:@"Quad"] ? 2 : [vtr[@"domain"] isEqual:@"Triangle"] ? 1 : 0;
+      nvk_tess_desc rtd; memset(&rtd, 0, sizeof rtd);
+      NSString *tessNo = !tess ? nil : vpt ? nvmtl_tess_desc_make(vf, d, vpt, 0, &rtd) : @"a patch domain the plugin does not draw";
+      // round 19: an amplified post-tessellation pipeline is refused below, as the SPIR-V road refuses it
+      if (ampWant && tess) nirWhy = @"vertex amplification with tessellation (refused on the SPIR-V road)";
+      const BOOL onNir = !(ampWant && tess) && nvmtl_air_nir_render_wanted(vf, ff, noFrag, a8mask, amplified, samplePayload, tess, &nirWhy) &&
+                         (!tessNo || (nirWhy = tessNo, NO)) &&
+                         !nvmtl_air_nir_render_pipeline(vf, ff, &rt, vin.nattr ? &vin : NULL, rsc, vdesc, tess ? &rtd : NULL, &ps->_p, &nirWhy);
+      nvmtl_air_nir_render_note(vf, noFrag ? nil : ff, onNir, onNir ? nil : nirWhy, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
+      if (onNir) {
+          ps->_road = 1;
+          nvlog("newRenderPipelineStateWithDescriptor: -> %p (VkPipeline from the AIR of %s and %s, AIR to NIR)",
+                (__bridge void *)ps, vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?");
+          nvmtl_render_keep_linked(ps, vf, ff);
+          if (NVMTL_SINCE(10.14, BOOL, d.supportIndirectCommandBuffers, NO)) nvmtl_icb_register_pipeline(ps, NO);
+          return ps;
+      }
+      // a pixel-sampler variant's stages made for the road only (NVMTLAirNir.m): the translator's variant is made instead
+      if (vf->_roadOnly || ff->_roadOnly)
+          return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: the AIR-to-NIR road does not make this sampler variant: %@", nirWhy ?: @"?"]);
+      // round 19: an amplified pipeline the road did not make: the translator's variants now, as before
+      if (ampWant) { NSString *aw = nvmtl_amp_spirv_variants(&vf, &ffx, ff, noFrag, a8mask, ampWant); if (aw) return nvmtl_fail(err, aw); } }
+    // the SPIR-V road's A8-target variant of the fragment stage (an amplified pipeline's variants carry the mask already)
+    if (a8mask && !noFrag && ffx == ff) {
         NSString *why = nil; NSData *fa = nvmtl_translate_samplers(ff, nil, a8mask, &why);
         if (!fa) return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: A8 target variant of %@ REFUSED: %@", ff->_fname, why ?: @"?"]);
         if (fa != ff->_spirv) {
@@ -2556,53 +2716,23 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
                 nvlog("pipeline: %s writes alpha into A8 target(s) mask %#x (%lu B variant)", ff->_fname.UTF8String, a8mask, (unsigned long)fa.length);
         }
     }
-    // Vertex amplification (NVMTL_VERTEX_AMPLIFICATION=1): the descriptor's maxVertexAmplificationCount is the number of
-    // views the pipeline's render pass runs. Both stages are re-translated for that count so the view index reads the
-    // Vulkan view index; a stage with no AIR left is already a variant and is used as it is.
-    if (nvmtl_vk_multiview_views() && [d respondsToSelector:@selector(maxVertexAmplificationCount)] && d.maxVertexAmplificationCount > 1) {
-        const uint32_t want = (uint32_t)d.maxVertexAmplificationCount, mask = nvmtl_mv_mask_for_count(want, nvmtl_vk_multiview_views());
-        if (!mask) return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: REFUSED - vertex amplification count %u is more views than this device can run in one pass (%u)", want, nvmtl_vk_multiview_views()]);
-        if (nvmtl_spirv_tess_info(vf->_spirv.bytes, vf->_spirv.length, &(uint32_t){0}, &(uint32_t){0}))
-            return nvmtl_fail(err, @"pipeline: REFUSED - vertex amplification with tessellation is not carried");
-        const char *mvwhy = nvmtl_mv_vertex_refusal(vf->_spirv.bytes, vf->_spirv.length / 4);
-        if (mvwhy) return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: REFUSED - %s (%@)", mvwhy, vf->_fname]);
-        NSString *mw = nil;
-        if (vf->_air) {
-            NSData *va = nvmtl_translate_samplers_amp(vf, nil, 0, want, &mw);
-            if (!va) return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: amplified variant of %@ REFUSED: %@", vf->_fname, mw ?: @"?"]);
-            vf = nvmtl_function_with_spirv(vf, va);
-        }
-        if (!noFrag && ff->_air) {
-            NSData *fa = nvmtl_translate_samplers_amp(ff, nil, a8mask, want, &mw);
-            if (!fa) return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: amplified variant of %@ REFUSED: %@", ff->_fname, mw ?: @"?"]);
-            ffx = nvmtl_function_with_spirv(ff, fa);
-        }
-        rt.view_mask = mask;
-        static _Atomic unsigned nmv; if (atomic_fetch_add(&nmv, 1) < 8) nvlog("pipeline: vertex amplification %u views (mask 0x%x) for %s / %s", want, mask, vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?");
-    }
-    // a descriptor without rasterSampleCount answers the older sampleCount message, sent by name since that property is deprecated
-    uint32_t rsc = (uint32_t)([d respondsToSelector:@selector(rasterSampleCount)] ? d.rasterSampleCount : ((NSUInteger (*)(id, SEL))objc_msgSend)(d, @selector(sampleCount))); if (!rsc) rsc = 1;
+    // The SPIR-V road: a stage newFunctionWithName: made without the translator (phase 4) is translated now; behind the
+    // pipeline's crash marker (round 13, NVMTLAirNir.m nvmtl_compile_mark), until the pipeline is made or refused
+    char spvMark[PATH_MAX];
+    (void)nvmtl_compile_spv_mark(vf, ff, [NSString stringWithFormat:@"pipeline %@+%@", vf->_fname ?: @"?", ff->_fname ?: @"?"].UTF8String, spvMark);
+    __attribute__((cleanup(nvmtl_compile_spv_unmark_at))) char *spvMarkAt = spvMark;
+    NSData *vsp = nvmtl_function_spirv(vf, "its render pipeline takes the SPIR-V road");
+    if (ffx == ff) (void)nvmtl_function_spirv(ff, "its render pipeline takes the SPIR-V road");
+    if (!vsp.length || !ffx->_spirv.length)
+        return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: %@ does not translate to SPIR-V", !vsp.length ? vf->_fname : ff->_fname]);
+    if (dualSrc && !nvmtl_spirv_has_index1(ffx->_spirv.bytes, ffx->_spirv.length))
+        return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: %@ uses a dual-source blend factor and its fragment SPIR-V has no Index 1 output (the translator predates dual-source)", ff->_fname]);
     NSData *flk = nvmtl_varying_link(vf, ffx); const void *fsb = flk ? flk.bytes : ffx->_spirv.bytes; size_t fsl = flk ? flk.length : ffx->_spirv.length;
     uint32_t tpt = 0, tcps = 0; int prc;
     if (nvmtl_spirv_tess_info(vf->_spirv.bytes, vf->_spirv.length, &tpt, &tcps)) {
-        if (NVMTL_SINCE(10.12, NSUInteger, d.tessellationFactorFormat, MTLTessellationFactorFormatHalf) != MTLTessellationFactorFormatHalf)
-            return nvmtl_fail(err, @"tess pipeline: REFUSED - tessellationFactorFormat is not Half");
-        NSDictionary *tr = nvmtl_function_reflection(vf)[@"tessellation"]; if (![tr isKindOfClass:[NSDictionary class]]) tr = nil;
-        NSNumber *rn = [tr[@"control_point_count"] isKindOfClass:[NSNumber class]] ? tr[@"control_point_count"] : nil;
-        NSNumber *ra = [tr[@"amplification_count"] isKindOfClass:[NSNumber class]] ? tr[@"amplification_count"] : nil;
-        NSDictionary *ri = [tr[@"instance_id"] isKindOfClass:[NSDictionary class]] ? tr[@"instance_id"] : nil;
-        NSNumber *rl = [ri[@"location"] isKindOfClass:[NSNumber class]] ? ri[@"location"] : nil;
-        if (ra.unsignedIntValue > 1) return nvmtl_fail(err, @"tess pipeline: REFUSED - vertex amplification with tessellation is not carried");
-        uint32_t n = rn.unsignedIntValue ? rn.unsignedIntValue : tcps;
-        if (rn.unsignedIntValue && tcps && rn.unsignedIntValue != tcps)
-            return nvmtl_fail(err, [NSString stringWithFormat:@"tess pipeline: REFUSED - %@ reflects %u control points and its module reads %u", vf->_fname, rn.unsignedIntValue, tcps]);
-        if (!n || n > 32)
-            return nvmtl_fail(err, [NSString stringWithFormat:@"tess pipeline: REFUSED - %@ has no fixed control-point count in 1..32 (%u)", vf->_fname, n]);
-        if (!tr) nvlog("tess pipeline: %s has no reflection - its instance_id Location is inferred from the interface", vf->_fname.UTF8String ?: "?");
-        float mf = (float)NVMTL_SINCE(10.12, NSUInteger, d.maxTessellationFactor, 16); if (mf > 64.0f) mf = 64.0f; if (mf < 1.0f) mf = 1.0f;
-        nvk_tess_desc td = { tpt, n, (uint32_t)NVMTL_SINCE(10.12, NSUInteger, d.tessellationPartitionMode, 0), (uint32_t)NVMTL_SINCE(10.12, NSUInteger, d.tessellationOutputWindingOrder, 0),
-            (uint32_t)NVMTL_SINCE(10.12, NSUInteger, d.tessellationFactorStepFunction, 0), NVMTL_SINCE(10.12, BOOL, d.isTessellationFactorScaleEnabled, NO) ? 1u : 0u, (uint32_t)NVMTL_SINCE(10.12, NSUInteger, d.tessellationControlPointIndexType, 0),
-            mf, rl ? rl.intValue : -1 };
+        nvk_tess_desc td;
+        NSString *tno = nvmtl_tess_desc_make(vf, d, tpt, tcps, &td);
+        if (tno) return nvmtl_fail(err, tno);
         prc = nvmtl_vk_pipeline_create_rt(vf->_spirv.bytes, vf->_spirv.length, fsb, fsl, &rt, vin.nattr ? &vin : NULL, rsc, &td, &ps->_p);
     } else {
         prc = nvmtl_vk_pipeline_create_rt(vf->_spirv.bytes, vf->_spirv.length, fsb, fsl, &rt, vin.nattr ? &vin : NULL, rsc, NULL, &ps->_p);
@@ -2671,35 +2801,70 @@ static NSOperationQueue *nvmtl_pipeline_compile_queue(void) {
 int nvmtl_tile_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_TILE_SHADING"); on = e && e[0] == '1'; } return on; }
 NSString *nvmtl_tile_rewrite(NSString *ll, uint32_t tw, uint32_t th, uint32_t samples, NSString **err);
 NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes, const uint8_t *const *payloads, size_t n, NSString **err);
+// The SPIR-V of a tile function's rewrite (text), with the tile function's constant values (fcs), which apply to the
+// rewritten kernel exactly as they would to the original: made when the tile pipeline is built on the SPIR-V road, or,
+// on the AIR-to-NIR road, the first time something needs it (nvmtl_function_spirv, round 19)
+NSData *nvmtl_tile_kernel_spirv(NSString *text, NSDictionary *fcs, NSString **w) {
+    const size_t nfc = fcs.count;
+    uint32_t *fidx = calloc(nfc ? nfc : 1, sizeof *fidx), *fsz = calloc(nfc ? nfc : 1, sizeof *fsz); uint8_t **fpay = calloc(nfc ? nfc : 1, sizeof *fpay);
+    size_t nf = 0;
+    for (NSString *key in fcs) {
+        NSArray *bytes = fcs[key]; if (![bytes isKindOfClass:[NSArray class]] || !bytes.count || bytes.count > 64) continue;
+        uint8_t *b = malloc(bytes.count); for (NSUInteger j = 0; j < bytes.count; j++) b[j] = (uint8_t)[bytes[j] unsignedIntValue];
+        fidx[nf] = (uint32_t)key.integerValue; fsz[nf] = (uint32_t)bytes.count; fpay[nf] = b; nf++;
+    }
+    NSData *spv = text ? nvmtl_translate_with_fc(text, @"kernel", fidx, fsz, (const uint8_t *const *)fpay, nf, w) : nil;
+    for (size_t j = 0; j < nf; j++) free(fpay[j]);
+    free(fidx); free(fsz); free(fpay);
+    return spv;
+}
+static int nvmtl_air_nir_on(void);
+BOOL nvmtl_air_nir_lazy(NVMTLFunction *f);
+// round 19: the tile rewrite without the translator (the same text, byte for byte: tools/test_tile_rewrite.c)
+static NSString *nvmtl_tile_rewrite_own(NSString *ll, uint32_t tw, uint32_t th, uint32_t samples, NSString **err) {
+    char *out = NULL, e[1024] = { 0 };
+    if (nvmtl_tile_rewrite_text(ll.UTF8String, tw, th, samples, &out, e, sizeof e)) { if (err) *err = @(e); return nil; }
+    NSString *s = [[NSString alloc] initWithBytesNoCopy:out length:strlen(out) encoding:NSUTF8StringEncoding freeWhenDone:YES];
+    if (!s) { free(out); if (err) *err = @"the tile rewrite is not UTF-8"; }
+    return s;
+}
 // The tile function rewritten for one tile size and built as a compute pipeline (cached on the tile pipeline per size).
+// Round 19: with the AIR-to-NIR road on, the rewrite is the plugin's own (nvmtl_tile_rewrite.h) and its kernel is made as
+// newFunctionWithName: makes one (nvmtl_air_nir_lazy): the frontend's reflection, its SPIR-V made only when something
+// needs it (nvmtl_function_spirv: nvmtl_tile_kernel_spirv of the same text). So the road builds a tile pipeline without
+// the translator. With the road off, or a kernel the frontend does not reflect, the translator's rewrite and SPIR-V now,
+// as before.
 id nvmtl_tile_compute_pipeline(NVMTLRenderPipelineState *tp, uint32_t tw, uint32_t th, NSString **why) {
     NSNumber *key = @((uint64_t)tp->_tileSamples << 56 | (uint64_t)tw << 28 | th);
     @synchronized (tp) {
         id hit = tp->_tileCps[key]; if (hit) return hit == [NSNull null] ? nil : hit;
         NSString *w = nil;
-        NSString *text = nvmtl_tile_rewrite(tp->_tileFn->_air, tw, th, tp->_tileSamples ? tp->_tileSamples : 1u, &w);
-        // the function's constant values apply to the rewritten kernel exactly as they would to the original
-        NSDictionary *fcs = tp->_tileFn->_fc; const size_t nfc = fcs.count;
-        uint32_t *fidx = calloc(nfc ? nfc : 1, sizeof *fidx), *fsz = calloc(nfc ? nfc : 1, sizeof *fsz); uint8_t **fpay = calloc(nfc ? nfc : 1, sizeof *fpay);
-        size_t nf = 0;
-        for (NSString *key in fcs) {
-            NSArray *bytes = fcs[key]; if (![bytes isKindOfClass:[NSArray class]] || !bytes.count || bytes.count > 64) continue;
-            uint8_t *b = malloc(bytes.count); for (NSUInteger j = 0; j < bytes.count; j++) b[j] = (uint8_t)[bytes[j] unsignedIntValue];
-            fidx[nf] = (uint32_t)key.integerValue; fsz[nf] = (uint32_t)bytes.count; fpay[nf] = b; nf++;
+        const uint32_t samples = tp->_tileSamples ? tp->_tileSamples : 1u;
+        const BOOL road = nvmtl_air_nir_on();
+        NSString *text = road ? nvmtl_tile_rewrite_own(tp->_tileFn->_air, tw, th, samples, &w)
+                              : nvmtl_tile_rewrite(tp->_tileFn->_air, tw, th, samples, &w);
+        NVMTLFunction *v = nil;
+        if (text && road) {
+            v = [NVMTLFunction new]; v->_air = text; v->_fc = tp->_tileFn->_fc; v->_fname = tp->_tileFn->_fname; v->_stage = @"kernel";
+            v->_spirvOnly = NO; v->_tileText = YES;
+            if (!nvmtl_air_nir_lazy(v)) v = nil;
         }
-        NSData *spv = text ? nvmtl_translate_with_fc(text, @"kernel", fidx, fsz, (const uint8_t *const *)fpay, nf, &w) : nil;
-        for (size_t j = 0; j < nf; j++) free(fpay[j]);
-        free(fidx); free(fsz); free(fpay);
+        if (!v && text) {
+            // the rewrite is a compute kernel's AIR (read_write textures at 120 + A, the threadgroup's position): it may
+            // take the AIR-to-NIR road as any kernel does (round 11), the translator's SPIR-V of it the fallback
+            NSData *spv = nvmtl_tile_kernel_spirv(text, tp->_tileFn->_fc, &w);
+            if (spv) { v = [NVMTLFunction new]; v->_air = text; v->_spirv = spv; v->_fc = tp->_tileFn->_fc; v->_fname = tp->_tileFn->_fname; v->_stage = @"kernel"; v->_spirvOnly = NO; v->_tileText = YES; }
+        }
         id<MTLComputePipelineState> cps = nil;
-        if (spv) {
-            NVMTLFunction *v = [NVMTLFunction new]; v->_air = text; v->_spirv = spv; v->_fc = tp->_tileFn->_fc; v->_fname = tp->_tileFn->_fname; v->_stage = @"kernel";
+        if (v) {
             NSError *e = nil; cps = [(id<MTLDevice>)gNVMTLMainDevice newComputePipelineStateWithFunction:v error:&e];
             if (!cps) w = e.localizedDescription ?: @"the compute pipeline for the tile function was refused";
         }
         if (!tp->_tileCps) tp->_tileCps = [NSMutableDictionary new];
         tp->_tileCps[key] = cps ?: (id)[NSNull null];
         if (!cps && why) *why = w ?: @"tile function translation failed";
-        if (cps) nvlog("tile function %s: compute pipeline for %ux%u tiles built", tp->_tileFn->_fname.UTF8String ?: "?", tw, th);
+        if (cps) nvlog("tile function %s: compute pipeline for %ux%u tiles built (%s)", tp->_tileFn->_fname.UTF8String ?: "?", tw, th,
+                       [(id)cps isKindOfClass:[NVMTLComputePipelineState class]] && ((NVMTLComputePipelineState *)cps)->_road ? "AIR to NIR" : "SPIR-V");
         return cps;
     }
 }
@@ -2796,6 +2961,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     }
     NSError *le = nil; id<MTLFunction> kfn = nvmtl_link_kernel(d, &le);
     if (!kfn) { if (err) *err = le; if (r) *r = nil; return nil; }
+    id<MTLFunction> const linkedFrom = kfn;   // what the link made (the descriptor's function when nothing was linked)
     MTLStageInputOutputDescriptor *stageIn = NVMTL_SINCE(10.12, MTLStageInputOutputDescriptor *, d.stageInputDescriptor, nil);
     if (stageIn && [(id)kfn isKindOfClass:[NVMTLFunction class]]) {
         NSError *se = nil; NVMTLFunction *sf = nvmtl_kernel_with_stage_in((NVMTLFunction *)kfn, stageIn, &se);
@@ -2810,7 +2976,10 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
         ((NVMTLComputePipelineState *)ps)->_askT = NVMTL_SINCE(10.14, NSUInteger, d.maxTotalThreadsPerThreadgroup, 0);
         ((NVMTLComputePipelineState *)ps)->_reqTG = nvmtl_desc_size(d, @selector(requiredThreadsPerThreadgroup));
         ((NVMTLComputePipelineState *)ps)->_label = [d.label copy]; }
-    if (r) *r = ps ? (MTLComputePipelineReflection *)nvmtl_compute_reflection(kfn) : nil;
+    // a kernel linked with visible or private functions is reflected as the descriptor's function (Metal's reflection of
+    // the pipeline is its kernel's arguments, the table among them), not as the linked module made from it
+    id<MTLFunction> reflFn = (linkedFrom != d.computeFunction && !stageIn && [(id)d.computeFunction isKindOfClass:[NVMTLFunction class]]) ? d.computeFunction : kfn;
+    if (r) *r = ps ? (MTLComputePipelineReflection *)nvmtl_compute_reflection(reflFn) : nil;
     return ps;
 }
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
@@ -2894,8 +3063,9 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     return t;
 }
 - (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)h {
-    nvlog("newSharedEventWithHandle: %p -> nil (cross-process shared events are not built; apps3)", (__bridge void *)h);
-    return nil;
+    id<MTLSharedEvent> e = nvmtl_shared_event_import(self, h);   // nil with NVMTL_SHARED_EVENT_HANDLES=0 (as 3.0.48)
+    if (!e) nvlog("newSharedEventWithHandle: %p -> nil (NVMTL_SHARED_EVENT_HANDLES=0, or the handle names no event port)", (__bridge void *)h);
+    return e;
 }
 
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)dd {
@@ -2954,6 +3124,11 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
           linear ? "linear" : "nearest", repeat ? "repeat" : "clamp");
     return s; }
 
+// The AIR-to-NIR road for compute pipelines (NVMTLAirNir.m, imported at the end of this file)
+BOOL nvmtl_air_nir_wanted(NVMTLFunction *f, BOOL replaced, NSString **why);
+NVMTLComputePipelineState *nvmtl_air_nir_pipeline(NVMTLFunction *f, NSDictionary *tgLen, NSString **why);
+NVMTLComputePipelineState *nvmtl_air_nir_pipeline_ex(NVMTLFunction *f, NSDictionary *tgLen, NSString **why, BOOL *unsized);
+void nvmtl_air_nir_note(NVMTLFunction *f, int road, BOOL variant, NSString *why, uint64_t ns);
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {
     if (err) *err = nil;
     if (nvmtl_vk_init()) return nvmtl_fail(err, @"newComputePipelineState: Vulkan is not up in this process");
@@ -2985,12 +3160,13 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
               f->_fname.UTF8String, (__bridge void *)ps);
         return ps;
     }
-    if (!f || !f->_spirv) return nvmtl_fail(err, @"newComputePipelineState: function has no SPIR-V");
+    if (!f || !nvmtl_function_has_spirv(f)) return nvmtl_fail(err, @"newComputePipelineState: function has no SPIR-V");
     // A replacement module for one translated kernel, from a whole file (a developer override). The application profile's
     // kernel edit is applied later, where every compute pipeline is created (nvmtl_vk_compute_pipeline_create_g).
     const char *compatPath = getenv("NVMTL_BDA_PROBE_FILE");
     static char compatShaderKey;
     if (compatPath && !objc_getAssociatedObject(f, &compatShaderKey)) {
+        (void)nvmtl_function_spirv(f, "NVMTL_BDA_PROBE_FILE hashes it");
         uint32_t hash = 2166136261u;
         for (NSUInteger i = 0; i < f->_spirv.length; i++) { hash ^= ((const uint8_t *)f->_spirv.bytes)[i]; hash *= 16777619u; }
         const char *targetText = getenv("NVMTL_BDA_PROBE_HASH");
@@ -3012,12 +3188,35 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
                                         userInfo:@{ NSLocalizedDescriptionKey: @"function is not a kernel" }];
         return nil;
     }
-    NVMTLComputePipelineState *ps = [NVMTLComputePipelineState new];
+    // AIR to NIR first (NVMTLAirNir.m): NVK translates the kernel's AIR itself. A kernel it refuses, or one NVK will not
+    // make a pipeline of, takes the SPIR-V road below exactly as before; NVMTL_AIR_NIR=0 sends every kernel there.
+    NSString *nirWhy = nil;
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    BOOL tgUnsized = NO;   // round 24: refused only for a void threadgroup argument with no length
+    NVMTLComputePipelineState *ps = nvmtl_air_nir_wanted(f, objc_getAssociatedObject(f, &compatShaderKey) != nil, &nirWhy)
+                                  ? nvmtl_air_nir_pipeline_ex(f, nil, &nirWhy, &tgUnsized) : nil;
+    if (ps) {
+        nvmtl_pipeline_key_log(f, "kernel", &ps->_p);
+        nvmtl_air_nir_note(f, 1, NO, nil, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
+        nvlog("newComputePipelineStateWithFunction: %s -> %p (AIR to NIR)", f->_fname.UTF8String, (__bridge void *)ps);
+    } else {
+    ps = [NVMTLComputePipelineState new];
     ps->_function = f;
+    ps->_roadTg = tgUnsized;
     nvmtl_pipeline_key_log(f, "kernel", &ps->_p);
     ps->_attrT = nvmtl_air_max_tg(f);
+    // The SPIR-V road: a kernel newFunctionWithName: made without the translator (phase 4) is translated now; behind its
+    // crash marker (round 13, NVMTLAirNir.m nvmtl_compile_mark)
+    char spvMark[PATH_MAX];
+    (void)nvmtl_compile_spv_mark(f, nil, [NSString stringWithFormat:@"kernel %@", f->_fname ?: @"?"].UTF8String, spvMark);
+    if (!nvmtl_function_spirv(f, nirWhy ? "its pipeline takes the SPIR-V road" : "its pipeline takes the SPIR-V road (the road is off)").length) {
+        nvmtl_compile_spv_unmark(spvMark);
+        return nvmtl_fail(err, [NSString stringWithFormat:@"newComputePipelineState: %@ does not translate to SPIR-V", f->_fname]); }
     if (nvmtl_vk_compute_pipeline_create(f->_spirv.bytes, f->_spirv.length, &ps->_p)) {
+        nvmtl_compile_spv_unmark(spvMark);
         return nvmtl_fail(err, @"newComputePipelineState: vkCreateComputePipelines FAILED"); }
+    nvmtl_compile_spv_unmark(spvMark);
+    nvmtl_air_nir_note(f, 0, NO, nirWhy, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
     if (g_app_edit_last) {
         objc_setAssociatedObject(ps, &g_app_edit_ps_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         nvlog("profile: %s: edited kernel %s (module %08x -> %08x)", g_app_profile->exe, f->_fname.UTF8String,
@@ -3025,6 +3224,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     }
     nvlog("newComputePipelineStateWithFunction: %s -> %p (%lu B of SPIR-V)",
           f->_fname.UTF8String, (__bridge void *)ps, (unsigned long)f->_spirv.length);
+    }
     nvmtl_vendor_attach_sass(self, ps, f);
     { id apple = nvmtl_vendor_apple_pipeline(self, f); if (apple) return apple; }
     return ps; }
@@ -3401,16 +3601,72 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     return sm; }
 
 // mesh shaders (formerly the B42Mesh category in NVMTLLibraryLoad.m)
+// A lowered stage of a mesh pipeline (the object or mesh stage's kernel, or the generated vertex function). Round 20:
+// with the AIR-to-NIR road on, it is made as newFunctionWithName: makes one (nvmtl_air_nir_lazy: the frontend's
+// reflection, its SPIR-V made only when something needs it, nvmtl_function_spirv's _meshText branch); with the road off,
+// or a stage the frontend does not reflect, the translator's SPIR-V now, as before.
+static NVMTLFunction *nvmtl_mesh_stage_function(NSString *ll, NSString *stage, NSString *name, NSDictionary *fc, id lib, NSString **why) {
+    NVMTLFunction *f = [NVMTLFunction new];
+    f->_air = ll; f->_stage = stage; f->_fname = name; f->_fc = fc.count ? fc : nil; f->_lib = lib; f->_spirvOnly = NO; f->_meshText = YES;
+    if (nvmtl_air_nir_on() && nvmtl_air_nir_lazy(f)) return f;
+    f->_spirv = [stage isEqualToString:@"vertex"] ? nvmtl_mesh_translate(ll, stage, why) : nvmtl_mesh_translate_fc(ll, stage, fc, why);
+    return f->_spirv ? f : nil;
+}
 - (NVMTLRenderPipelineState *)nvmtlMeshVariant:(NVMTLFunction *)mf object:(NVMTLFunction *)of fragment:(id)ffn desc:(MTLMeshRenderPipelineDescriptor *)md
     mode:(uint32_t)mode cap:(uint32_t)cap layout:(uint32_t *)lay kernel:(NVMTLComputePipelineState **)kout object:(NVMTLComputePipelineState **)oout why:(NSString **)why {
-    uint8_t *oo = NULL, *ko = NULL, *vo = NULL; size_t on = 0, kn = 0, vn = 0; char e[1024] = {0};
-    if (xlate_lower_mesh2(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
-                          mode, cap, &oo, &on, &ko, &kn, &vo, &vn, lay, e, sizeof e) != 0 || !ko || !vo || (mode == 1 && !oo)) {
-        if (oo) xlate_free(oo, on); if (ko) xlate_free(ko, kn); if (vo) xlate_free(vo, vn);
-        *why = [NSString stringWithFormat:@"\"%@\"%@ did not lower (mode %u): %s", mf->_fname, of ? [NSString stringWithFormat:@" behind \"%@\"", of->_fname] : @"", mode, e[0] ? e : "no reason given"];
+    NSString *oll = nil, *kll = nil, *vll = nil;
+    BOOL own = NO;
+    // round 21: the mesh function's constants, which decide its outputs gated by a function constant in both lowerings
+    // (mesh_lower.rs lower_mesh_linked_fc, nvmtl_mesh_lower_text_fc); a constant without bytes gives none (gated
+    // outputs are then refused, as before)
+    const size_t fcn = mf->_fc.count, fcs = fcn ? fcn : 1;
+    __attribute__((objc_precise_lifetime)) NSMutableData *fcst = [NSMutableData dataWithLength:fcs * (2 * sizeof(uint32_t) + sizeof(void *))];
+    uint32_t *fcidx = fcst.mutableBytes, *fcsz = fcidx + fcs; const uint8_t **fcpay = (const uint8_t **)(void *)(fcsz + fcs);
+    __attribute__((objc_precise_lifetime)) NSMutableArray *fckeep = [NSMutableArray new];
+    size_t nfc = 0;
+    for (NSString *key in mf->_fc) {
+        NSArray *b = mf->_fc[key];
+        if (![b isKindOfClass:[NSArray class]] || !b.count) { nfc = 0; break; }
+        NSMutableData *d = [NSMutableData dataWithLength:b.count];
+        for (NSUInteger j = 0; j < b.count; j++) ((uint8_t *)d.mutableBytes)[j] = [b[j] unsignedCharValue];
+        [fckeep addObject:d];
+        fcidx[nfc] = (uint32_t)key.integerValue; fcsz[nfc] = (uint32_t)b.count; fcpay[nfc] = d.bytes; nfc++;
+    }
+    // round 20: with the road on, the plugin's own lowering (nvmtl_mesh_lower.h, the translator's byte for byte); what it
+    // declines, the translator lowers (and gives its message)
+    if (nvmtl_air_nir_on()) {
+        char *o = NULL, *k = NULL, *v = NULL;
+        if (nvmtl_mesh_lower_text_fc(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
+                                     mode, cap, fcidx, fcsz, fcpay, nfc, &o, &k, &v, lay) == NVMTL_MESH_OK) {
+            oll = o ? @(o) : nil; kll = k ? @(k) : nil; vll = v ? @(v) : nil;
+            own = kll && vll && (mode != 1 || oll);
+        }
+        free(o); free(k); free(v);
+        if (!own) nvlog("mesh pipeline: \"%s\" mode %u: the plugin's lowering declines it - the translator lowers it", mf->_fname.UTF8String, mode);
+    }
+    if (!own && nvmtl_ntx_blocked(NVMTL_NTX_MESH, @"mesh", mf->_fname, nvmtl_air_nir_on() ? @"the plugin's lowering declines it" :
+                                  @"the translator's lowering (the road off)", mf->_air)) {
+        *why = [NSString stringWithFormat:@"\"%@\": %@", mf->_fname, NVMTL_NTX_REFUSAL];
         return nil;
     }
-    NSString *oll = nvmtl_mesh_text(oo, on), *kll = nvmtl_mesh_text(ko, kn), *vll = nvmtl_mesh_text(vo, vn);
+    if (!own) {
+        if (!nvmtl_xlate_ready() || !xlate_lower_mesh2) {
+            *why = @"REFUSED - this translator has no nvmtl_lower_mesh2 (rebuild nvmtl_translate-merge with patch_xl_mesh2.py)";
+            return nil;
+        }
+        uint8_t *oo = NULL, *ko = NULL, *vo = NULL; size_t on = 0, kn = 0, vn = 0; char e[1024] = {0};
+        const int lr = xlate_lower_mesh3
+            ? xl_lower_mesh3(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
+                                mode, cap, fcidx, fcsz, fcpay, nfc, &oo, &on, &ko, &kn, &vo, &vn, lay, e, sizeof e)
+            : xl_lower_mesh2(of ? of->_air.UTF8String : NULL, of ? of->_fname.UTF8String : NULL, mf->_air.UTF8String, mf->_fname.UTF8String,
+                                mode, cap, &oo, &on, &ko, &kn, &vo, &vn, lay, e, sizeof e);
+        if (lr != 0 || !ko || !vo || (mode == 1 && !oo)) {
+            if (oo) xl_free(oo, on); if (ko) xl_free(ko, kn); if (vo) xl_free(vo, vn);
+            *why = [NSString stringWithFormat:@"\"%@\"%@ did not lower (mode %u): %s", mf->_fname, of ? [NSString stringWithFormat:@" behind \"%@\"", of->_fname] : @"", mode, e[0] ? e : "no reason given"];
+            return nil;
+        }
+        oll = nvmtl_mesh_text(oo, on); kll = nvmtl_mesh_text(ko, kn); vll = nvmtl_mesh_text(vo, vn);
+    }
     if (!kll || !vll || (mode == 1 && !oll)) { *why = @"lowered AIR is not UTF-8"; return nil; }
     if (getenv("NVMTL_MESH_DUMP")) {
         NSString *dir = @(getenv("NVMTL_MESH_DUMP"));
@@ -3421,24 +3677,18 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     }
     NSString *w = nil; NSError *pe = nil;
     if (mode == 1) {
-        NSData *ospv = nvmtl_mesh_translate_fc(oll, @"kernel", of->_fc, &w);
-        if (!ospv) { *why = [NSString stringWithFormat:@"object \"%@\" lowered kernel did not translate: %@", of->_fname, w]; return nil; }
-        NVMTLFunction *okf = [NVMTLFunction new];
-        okf->_spirv = ospv; okf->_fname = of->_fname; okf->_stage = @"kernel"; okf->_air = oll; okf->_lib = of->_lib;
+        NVMTLFunction *okf = nvmtl_mesh_stage_function(oll, @"kernel", of->_fname, of->_fc, of->_lib, &w);
+        if (!okf) { *why = [NSString stringWithFormat:@"object \"%@\" lowered kernel did not translate: %@", of->_fname, w]; return nil; }
         NVMTLComputePipelineState *op = (NVMTLComputePipelineState *)[self newComputePipelineStateWithFunction:okf error:&pe];
         if (!op) { *why = [NSString stringWithFormat:@"object \"%@\": no compute pipeline (%@)", of->_fname, pe.localizedDescription ?: @"?"]; return nil; }
         *oout = op;
     }
-    NSData *kspv = nvmtl_mesh_translate_fc(kll, @"kernel", mf->_fc, &w);
-    if (!kspv) { *why = [NSString stringWithFormat:@"\"%@\" lowered kernel (mode %u) did not translate: %@", mf->_fname, mode, w]; return nil; }
-    NSData *vspv = nvmtl_mesh_translate(vll, @"vertex", &w);
-    if (!vspv) { *why = [NSString stringWithFormat:@"\"%@\" generated vertex (mode %u) did not translate: %@", mf->_fname, mode, w]; return nil; }
-    NVMTLFunction *kf = [NVMTLFunction new];
-    kf->_spirv = kspv; kf->_fname = mf->_fname; kf->_stage = @"kernel"; kf->_air = kll; kf->_lib = mf->_lib;
+    NVMTLFunction *kf = nvmtl_mesh_stage_function(kll, @"kernel", mf->_fname, mf->_fc, mf->_lib, &w);
+    if (!kf) { *why = [NSString stringWithFormat:@"\"%@\" lowered kernel (mode %u) did not translate: %@", mf->_fname, mode, w]; return nil; }
     NVMTLComputePipelineState *kp = (NVMTLComputePipelineState *)[self newComputePipelineStateWithFunction:kf error:&pe];
     if (!kp) { *why = [NSString stringWithFormat:@"\"%@\" lowered kernel: no compute pipeline (%@)", mf->_fname, pe.localizedDescription ?: @"?"]; return nil; }
-    NVMTLFunction *vf = [NVMTLFunction new];
-    vf->_spirv = vspv; vf->_fname = @"m2v_mesh_vs"; vf->_stage = @"vertex"; vf->_air = vll; vf->_lib = mf->_lib;
+    NVMTLFunction *vf = nvmtl_mesh_stage_function(vll, @"vertex", @"m2v_mesh_vs", nil, mf->_lib, &w);
+    if (!vf) { *why = [NSString stringWithFormat:@"\"%@\" generated vertex (mode %u) did not translate: %@", mf->_fname, mode, w]; return nil; }
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     if (md.label) d.label = md.label;
     d.vertexFunction = vf; d.fragmentFunction = ffn;
@@ -3457,9 +3707,11 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     NVMTLRenderPipelineState *ps = (NVMTLRenderPipelineState *)[self newRenderPipelineStateWithDescriptor:d error:&pe];
     if (!ps) { *why = [NSString stringWithFormat:@"\"%@\" + \"%@\": no render pipeline (%@)", mf->_fname, [ffn name], pe.localizedDescription ?: @"?"]; return nil; }
     *kout = kp;
-    nvlog("mesh pipeline: \"%s\" mode %u -> %s%lu B kernel + %lu B vertex SPIR-V, block %u B (NV %u NP %u k %u) tr %u rs %u cap %u",
-          mf->_fname.UTF8String, mode, of ? "object + " : "", (unsigned long)kspv.length, (unsigned long)vspv.length,
-          lay[6], lay[0], lay[1], lay[2], lay[7], lay[8], cap);
+    // round 21: every time (nvlog_every: one line a mesh pipeline variant; the repeat limiter kept 8, and the card
+    // tests read this line for each mesh pipeline)
+    nvlog_every("mesh pipeline: \"%s\" mode %u -> %skernel + vertex lowered by %s (kernel %s, vertex %s), block %u B (NV %u NP %u k %u) tr %u rs %u cap %u",
+          mf->_fname.UTF8String, mode, of ? "object + " : "", own ? "the plugin" : "the translator", kp->_road == 1 ? "on the road" : "SPIR-V",
+          ps->_road == 1 ? "on the road" : "SPIR-V", lay[6], lay[0], lay[1], lay[2], lay[7], lay[8], cap);
     return ps;
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)md options:(MTLPipelineOption)o
@@ -3480,8 +3732,6 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     { NSString *tw = nvmtl_tg_mismatch(mf, md.maxTotalThreadsPerMeshThreadgroup, "mesh pipeline");
       if (!tw && of) tw = nvmtl_tg_mismatch(of, md.maxTotalThreadsPerObjectThreadgroup, "object pipeline");
       if (tw) return nvmtl_fail(err, tw); }
-    if (!nvmtl_xlate_ready() || !xlate_lower_mesh2)
-        return nvmtl_mesh_fail(err, @"REFUSED - this translator has no nvmtl_lower_mesh2 (rebuild nvmtl_translate-merge with patch_xl_mesh2.py)");
     uint32_t cap = of ? (uint32_t)(md.maxTotalThreadgroupsPerMeshGrid ?: 1024) : 0;
     NVMTLMeshInfo *mi = [NVMTLMeshInfo new]; mi->_name = mf->_fname; mi->_cap = cap;
     NSString *why = nil; NVMTLComputePipelineState *kp = nil, *op = nil;
@@ -3536,3 +3786,4 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
 #import "NVMTLVendorCompiler.m"
 #include "nvmtl_vk.c"
 #import "NVMTLSass.m"
+#import "NVMTLAirNir.m"
