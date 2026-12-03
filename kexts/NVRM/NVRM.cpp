@@ -43,6 +43,7 @@ static bool nvrm_kernel_supported(void) { return version_major == 24 || version_
 #include "nvrm_gpuva_abi.h"
 #define NVRM_SS_KERNEL_ABI 1
 #include "nvrm_surfshare_abi.h"
+#include "nvrm_uvm_fn.h"
 extern "C" int nvrm_surfshare_rm(struct NVRMSurfShareRm *);
 extern "C" int nvrm_surfshare_pageoff(struct NVRMSurfPageoff *, void *nv);
 extern "C" task_t current_task(void);
@@ -2488,6 +2489,10 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
         if (fn->isEqualTo(NVRM_SS_FN_PAGEOFF))
             return nvrm_surfshare_pageoff((struct NVRMSurfPageoff *)p1, &fNv) ? kIOReturnIOError : kIOReturnSuccess;
     }
+    // The RM GPU operations for the separate UVM kext (nvrm_uvm_abi.h). Filling the table touches no hardware; each
+    // operation takes the sleep gate itself.
+    if (fn && fn->isEqualTo(NVRM_UVM_FN_OPS))
+        return nvrm_uvm_ops((struct NVRMUvmOps *)p1);
     if (fn && fn->isEqualTo(NVRM_DISPLAY_PTRS_FN)) {
         NVRMDisplayPointers *ptrs = (NVRMDisplayPointers *)p1;
         if (!ptrs || ptrs->version != NVRM_DISPLAY_PTRS_ABI_VERSION) return kIOReturnBadArgument;

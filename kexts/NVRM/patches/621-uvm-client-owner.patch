@@ -1,0 +1,59 @@
+diff -ru a/src/nvidia/arch/nvalloc/unix/include/nv.h b/src/nvidia/arch/nvalloc/unix/include/nv.h
+--- a/src/nvidia/arch/nvalloc/unix/include/nv.h	2026-12-03 16:55:44
++++ b/src/nvidia/arch/nvalloc/unix/include/nv.h	2026-12-03 16:55:44
+@@ -1277,6 +1277,7 @@
+                                                 NvU8, NvHandle *, NvHandle *,
+                                                 NvHandle *, void **, NvBool *);
+ void       NV_API_CALL  rm_dma_buf_put_client_and_device(nvidia_stack_t *, nv_state_t *, NvHandle, NvHandle, NvHandle, void *);
++NV_STATUS  NV_API_CALL  rm_uvm_client_owned_by(nvidia_stack_t *, NvHandle, NvU32);
+ 
+ void       NV_API_CALL rm_kernel_rmapi_op(nvidia_stack_t *sp, void *ops_cmd);
+ NvBool     NV_API_CALL rm_get_device_remove_flag(nvidia_stack_t *sp, NvU32 gpu_id);
+diff -ru a/src/nvidia/arch/nvalloc/unix/src/osapi.c b/src/nvidia/arch/nvalloc/unix/src/osapi.c
+--- a/src/nvidia/arch/nvalloc/unix/src/osapi.c	2026-12-03 16:55:44
++++ b/src/nvidia/arch/nvalloc/unix/src/osapi.c	2026-12-03 16:55:44
+@@ -5822,3 +5822,44 @@
+ 
+     return status;
+ }
++
++//
++// NullMoth: does hClient name an RM client that the process pid allocated?
++// The separate UVM kext asks before it hands a user's client handle to the
++// GPU operations, which run with kernel privilege: upstream UVM leaves its
++// rmCtrlFd unchecked (bug 1624521), and a process must not reach another
++// process's objects through it.
++//
++NV_STATUS NV_API_CALL rm_uvm_client_owned_by(
++    nvidia_stack_t *sp,
++    NvHandle        hClient,
++    NvU32           pid
++)
++{
++    THREAD_STATE_NODE threadState;
++    NV_STATUS rmStatus;
++    void *fp;
++
++    NV_ENTER_RM_RUNTIME(sp,fp);
++    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
++
++    // LOCK: acquire API lock (read: the client list is only looked at)
++    rmStatus = rmapiLockAcquire(RMAPI_LOCK_FLAGS_READ, RM_LOCK_MODULES_OSAPI);
++    if (rmStatus == NV_OK)
++    {
++        RmClient *pClient = serverutilGetClientUnderLock(hClient);
++
++        if (pClient == NULL)
++            rmStatus = NV_ERR_INVALID_CLIENT;
++        else if (pClient->ProcID != pid)
++            rmStatus = NV_ERR_INSUFFICIENT_PERMISSIONS;
++
++        // UNLOCK: release API lock
++        rmapiLockRelease();
++    }
++
++    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
++    NV_EXIT_RM_RUNTIME(sp,fp);
++
++    return rmStatus;
++}
