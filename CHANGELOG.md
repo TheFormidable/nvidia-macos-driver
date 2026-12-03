@@ -1,5 +1,13 @@
 # Changelog
 
+## After 3.0.54 (not packaged)
+
+- **MetalAbyss is now MetalTest.** The owner's Metal benchmark, the one the AIR-to-NIR rounds and the card checks
+  measure with, has a new name and its own repository (https://github.com/TheFormidable/metaltest). Its name is changed
+  throughout this repository, in the code comments, the notes and this changelog. The copies and scripts on the owner's
+  Mac that the round notes name (w39/abyss, w40/abyss-run.sh, `METALABYSS_PLUGIN`) keep their names until they are
+  remade from the new repository. No code changes.
+
 ## 3.0.54
 
 **AIR to NIR, round 31: the 3.0.53 crash fixed** (packaged in round 31 and signed for the owner's RTX 5050, not
@@ -55,7 +63,7 @@ change release behaviour and are to be tested installed). On top of 3.0.52. NVK'
   install is cold**: the new names find no older entry; the older driver's entries are swept (also in a process that
   never opens the translator).
 - **Measured** (the development switch `NVMTL_AIR_NIR_NO_TRANSLATOR=1`, which now also keeps the library closed): every
-  set (the plugin set, the rt and tg cards, MetalAbyss, the AIR cache in the plugin's form, WindowServer's,
+  set (the plugin set, the rt and tg cards, MetalTest, the AIR cache in the plugin's form, WindowServer's,
   CoreAnimation's and the desktop's functions): 12,061 of 12,061 functions (100 %) made with no call into the translator,
   the 4 shapes both roads refuse by design apart (round 29: 99.91 %), and the library never opened on the road; the
   plugin set on the road with a bundle that has no translator library: every test passes and the library is never
@@ -71,7 +79,7 @@ change release behaviour and are to be tested installed). On top of 3.0.52. NVK'
 - **The road's independence from the translator, measured.** A development switch, `NVMTL_AIR_NIR_NO_TRANSLATOR=1`
   (a release plugin compiles it out), blocks every entry into the AIR-to-SPIR-V translator a function causes and logs
   once per function which entry and why; `tools/air-nir/independence.py` counts the plugin's log and the sweeps
-  (`airsweep`'s `AIRSWEEP_NO_TRANSLATOR=1`). Over every set (the plugin set, the rt and tg cards, MetalAbyss's suites, the AIR cache
+  (`airsweep`'s `AIRSWEEP_NO_TRANSLATOR=1`). Over every set (the plugin set, the rt and tg cards, MetalTest's suites, the AIR cache
   in the plugin's form, WindowServer's, CoreAnimation's and the desktop's functions): 12,042 of 12,060 functions (99.85 %)
   were made with no call into the translator at round 28's end, 12,049 (99.91 %) now; what still needs it is a function
   without an oracle (asked to find it has none), a kept buffer in doubt read as 64-bit values or stored to, and the
@@ -99,7 +107,7 @@ worked on").
 
 ### What changed
 
-- **An intersector's cull parameters without instancing** (what broke: MetalAbyss's finding of round 27). Both roads
+- **An intersector's cull parameters without instancing** (what broke: MetalTest's finding of round 27). Both roads
   read the triangle cull mode, the geometry and opacity cull modes and the forced opacity of an `air.intersect.*` call at
   single-level instancing's places (`n - 10 .. n - 7`), one argument early for a primitive acceleration structure, so a
   cull mode or a forced opacity there was not honoured (a back-face cull hit back faces). They are now read from the
@@ -141,7 +149,7 @@ worked on").
 
 ## 3.0.52
 
-**AIR to NIR, round 26** (not released; packaged in round 27 with the MetalAbyss fixes below and signed for the owner's
+**AIR to NIR, round 26** (not released; packaged in round 27 with the MetalTest fixes below and signed for the owner's
 RTX 5050, not installed). On top of 3.0.51. An experimental mode for the functions the translator cannot judge,
 development plugins only, and the validation without an oracle. NVK's ABI goes to 15; a release plugin and NVK behave as
 in 3.0.51.
@@ -167,7 +175,7 @@ in 3.0.51.
   `r_k26_text` (the system's function itself through `PLUGIN_RUN_EXTRA_AIR`, its null and empty paths), and their release
   twins.
 
-**MetalAbyss fixes** (merged after round 26; built on macOS and checked on the card in round 27). A kernel with an
+**MetalTest fixes** (merged after round 26; built on macOS and checked on the card in round 27). A kernel with an
 intersector over a primitive acceleration structure now makes its pipeline (an intersection-function table passed as
 null; the plugin builds a one-instance TLAS over each primitive acceleration structure and binds it), and
 `generateMipmaps` fills every layer of an array or cube and the depth of a 3D texture.
@@ -175,7 +183,7 @@ null; the plugin builds a one-instance TLAS over each primitive acceleration str
 - **Tests**: `tools/air-nir/rt`'s card `prim-all` and `prim-any` (`rt_prim`: `intersector<triangle_data>` over a
   primitive structure bound itself, the null table, every ray against the CPU's reference, both roads the same bytes);
   plugin_run `mipmaps` (by name only: a 2D array's layers, a 3D texture's depth, a cube's faces, every level against its
-  expected colour; 3.0.51 leaves layer 1's levels as they were). MetalAbyss's own `rayOracle`, as 3.0.51 left it in the
+  expected colour; 3.0.51 leaves layer 1's levels as they were). MetalTest's own `rayOracle`, as 3.0.51 left it in the
   AIR cache, is made on the road in the sweep (its reflection the translator's, no buffer kept); the sweeps are round
   26's (bugs 0, no reflection different, the debt 54 functions in the same groups).
 - **Known**: for an intersector without instancing (a primitive structure), both roads read the triangle cull mode, the

@@ -9512,7 +9512,7 @@ air_bind_arguments(struct air_tr *t, LLVMValueRef args_node)
          air_bind_kernel_stage_in(t, a);   /* round 13 */
       } else if (!strcmp(a->kind, "air.instance_acceleration_structure") ||
                  !strcmp(a->kind, "air.primitive_acceleration_structure")) {
-         air_rt_bind_accel(t, a, i);   /* round 24; a primitive structure: MetalAbyss rayOracle */
+         air_rt_bind_accel(t, a, i);   /* round 24; a primitive structure: MetalTest rayOracle */
       } else if (!strcmp(a->kind, "air.intersection_function_table")) {
          air_rt_bind_table(t, a);      /* round 24 */
       } else if (!strcmp(a->kind, "air.threadgroup")) {

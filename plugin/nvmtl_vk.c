@@ -12723,7 +12723,7 @@ int nvmtl_vk_cmd_copy_image_to_buffer_level_layer(nvk_cmdbuf *c, nvk_image *img,
 
 // Every slice has its own chain: an array's layers (a cube's six faces, a cube array's six per cube) are blitted level
 // by level together, and a 3D texture's levels halve its depth as well as its width and height. Only layer 0 was
-// blitted before, so every other layer kept whatever its levels held (MetalAbyss texture_array_mipmaps: a 2D array's
+// blitted before, so every other layer kept whatever its levels held (MetalTest texture_array_mipmaps: a 2D array's
 // layer 1 read 0 at level 1 where the oracle wants 193).
 int nvmtl_vk_cmd_image_gen_mipmaps(nvk_cmdbuf *c, nvk_image *img)
 {

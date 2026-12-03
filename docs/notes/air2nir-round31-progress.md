@@ -64,7 +64,7 @@ at start. caffeinate pid in w41/caffeinate.pid (restart it after a reboot). Coun
   docs/AIR-TO-NIR.md round 31 "Tested"); cold set 1,008 processes 0 crashes; counters 0 throughout.
 - Sweeps end2 (logs/r31/*-end2.*): as round 30: bugs 0, reflections different 0, debt 33 buffers by group unchanged.
 - Independence (production path + NTX sweeps, logs/r31/ntx-*-final, w41/m-final): every set with the linked functions
-  12,119 of 12,123 (99.97 %) without the 4 by design; before 12,099 (99.80 %). MetalAbyss 85/85 before and after.
+  12,119 of 12,123 (99.97 %) without the 4 by design; before 12,099 (99.80 %). MetalTest 85/85 before and after.
 - IFT link (metal-linkm/lm_ift, w41/runs/ift-*): the translator links it (C link declines) and the frontend refuses the
   linked text: before and after the same (left).
 - Debt: not worked on.
@@ -82,4 +82,4 @@ at start. caffeinate pid in w41/caffeinate.pid (restart it after a reboot). Coun
 - A table of linked intersection functions (the C link declines ift_runtime's rewrite; the frontend refuses the linked
   text) and dynamic-library externs (nvmtl_link_externs, not ported): the translator's still.
 - The debt (33 buffers: phis 22, constant T& 9, unbound 2).
-note: the running copy keeps the old line; MetalAbyss production log is out/report.driver.log
+note: the running copy keeps the old line; MetalTest production log is out/report.driver.log

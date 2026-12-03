@@ -7,7 +7,7 @@
 // intersector's arguments are values the shader reads. rt_gated has the shape of VFX's kernels: the ray traced in a
 // helper object holding the structure and an intersection function table that a function constant gates (the null
 // table otherwise), a payload, the result chosen by a phi of two calls. rt_unused carries an instance structure it never
-// reads (vfx_ddgi_border's shape). rt_prim (round 27) is MetalAbyss's rayOracle shape: intersector<triangle_data> over a
+// reads (vfx_ddgi_border's shape). rt_prim (round 27) is MetalTest's rayOracle shape: intersector<triangle_data> over a
 // primitive acceleration structure argument with no intersection function table (Apple's compiler passes the null one).
 // rq_prim and rq_inst (round 28) are intersection queries over the same two structures, their options from the buffer
 // as intersection_params (air.reset_intersection_query: the mask only with instancing, then the four parameters).

@@ -10,7 +10,7 @@
 // barycentrics with the hit = (1 - u - v) v0 + u v1 + v v2, front facing when the vertices are clockwise seen from the
 // ray in the object's space, flipped by the instance's counter-clockwise option; culling by facing, by opacity and by
 // geometry kind; forced opacity) and written to OUTDIR/<case>.bin for the two roads' comparison byte by byte. Round 27:
-// the prim-* cases bind structure B itself (a primitive structure) to rt_prim, MetalAbyss's rayOracle shape; their
+// the prim-* cases bind structure B itself (a primitive structure) to rt_prim, MetalTest's rayOracle shape; their
 // reference is B under one identity instance (mask 0xFF, user ID 0), the plugin's one-instance top level over it.
 
 #define RT_W 48

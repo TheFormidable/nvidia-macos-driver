@@ -7,7 +7,7 @@ no package. Branch claude/project-thread-gxf7qa, start ef32afb0. Counters 0/0/0/
 ## 0. The installed 3.0.52
 /Library/NullMoth/driver-version 3.0.52, the kexts loaded (NVRM, NVRMFB, NVAccel, NVRMAGDC, NMXAudio), boot arguments
 `keepsyms=1 nvfb=1 nvaccel=1 nvfbheads=4 -nvkmsnosmooth -amfipassbeta ipc_control_port_options=0 revpatch=sbvmm,cpuname
-nvfbhidpi=1`. MetalAbyss `--only hardware_ray_intersection,texture_array_mipmaps`: PASS both (128 hits and 128 misses
+nvfbhidpi=1`. MetalTest `--only hardware_ray_intersection,texture_array_mipmaps`: PASS both (128 hits and 128 misses
 verified; array layers, four levels, filtered sampling), "AIR a NIR: VERIFIED: all 2".
 
 ## 1. The cull parameters (what breaks)

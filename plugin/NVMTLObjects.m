@@ -9344,7 +9344,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
     return YES;
 }
 // A ray query starts from a top level. NVK's traversal takes every node it meets as a top-level structure's, so an
-// intersector handed a primitive acceleration structure directly (MetalAbyss rayOracle: intersector<triangle_data> on
+// intersector handed a primitive acceleration structure directly (MetalTest rayOracle: intersector<triangle_data> on
 // a primitive_acceleration_structure argument, which Metal allows) would walk a bottom level whose triangles then read
 // their instance from address zero. So a primitive structure carries a top level of one instance over itself -
 // identity transform, mask 0xFF, its own geometry table offset (_iftAdd, as an instance over it gets) - rebuilt

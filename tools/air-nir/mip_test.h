@@ -1,14 +1,14 @@
 // NullMoth NVIDIA driver for macOS
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //
-// mip_test.h (round 27): generateMipmapsForTexture over every slice, the MetalAbyss finding texture_array_mipmaps (a 2D
+// mip_test.h (round 27): generateMipmapsForTexture over every slice, the MetalTest finding texture_array_mipmaps (a 2D
 // array's layer 1 read 0 at level 1 with 3.0.51, whose plugin blitted layer 0's chain only). Run by name only ("mipmaps"),
 // never by "render" or "compute"; no shader is made, only blits.
 //
 //   mipmaps   three RGBA8Unorm private textures, every level first filled with a sentinel (0x11) and level 0 of every
 //             slice with a colour of its own, then generateMipmapsForTexture and every level of every slice read back:
 //             - a 2D array of 3 layers, 8x8, 4 levels: each layer constant, so every level of layer l must hold layer l's
-//               colour (layer 1 is MetalAbyss's case)
+//               colour (layer 1 is MetalTest's case)
 //             - a 3D texture 8x8x4, 4 levels: each z slice constant, so level 1's two slices are the means of slices
 //               0-1 and 2-3, level 2's one slice the mean of those (a linear filter halves the depth with the width and
 //               height; the values are chosen so every mean is exact)

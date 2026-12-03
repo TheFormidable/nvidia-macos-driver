@@ -40,7 +40,7 @@ w40/caffeinate.pid. Counters 0/0/0/0 at start; bootargs as round 29.
   w40/abyss-run.sh ABYSS_NO_TRANSLATOR_LIB=1.
 - Results (nvk-3, plugin-dev-4): plugin set on the road without the library 238 pass / 0 fail / 10 skipped, "translator
   library: not loaded" (only the 4 by-design refusals asked for it); NVMTL_AIR_NIR=0 with the copy: 233 fail with
-  "the AIR->SPIR-V translator is not loaded", one plain notice, no crash, counters 0; MetalAbyss (w40/abyss-runs/notr)
+  "the AIR->SPIR-V translator is not loaded", one plain notice, no crash, counters 0; MetalTest (w40/abyss-runs/notr)
   rc 0, 64 PASS lines, no open attempt.
 
 ## Part 3: what cleans
@@ -58,7 +58,7 @@ w40/caffeinate.pid. Counters 0/0/0/0 at start; bootargs as round 29.
   translator's library opened: yes/no".
 - plugin set (w40/ntx-after2): 284 functions, 280 with no translator call; the 4 left are the by-design refusals of both
   roads (ib_refuse spirv; mad_sat_v, tex_pixborder, tex_depth_asize load); library not loaded. rt 8/8, tg 4/4.
-  MetalAbyss (w40/abyss-runs/ntx-after) 85/85, PASS 63, UNSUPPORTED 2, library not opened.
+  MetalTest (w40/abyss-runs/ntx-after) 85/85, PASS 63, UNSUPPORTED 2, library not opened.
 - sweeps (logs/r30/ntx-*-after): cache plugin form 10,799/10,799 (13 deferred-link, 2 crash files), wsp 211, wsfc 26,
   ca 192, desk 456, fcp 4,742/4,742.
 - Every set (fcp inside the cache): 12,061 of 12,061 = 100 % without the 4 by-design (12,061/12,065 = 99.97 % with them).
@@ -72,7 +72,7 @@ w40/caffeinate.pid. Counters 0/0/0/0 at start; bootargs as round 29.
 - Full set (w40/cp, logs/r30/cp-end.log): road 238/10 skipped, SPIR-V 237/11, exp 236/12, robust 122/2 both, dumps 96
   equal, fetch modes the same bytes, WS marker trio, fetch-direct, shared events, debug layer 9/9 + vft 0 messages, no
   SPIR-V 31/31 (r_kept* and r_k30 among them), mipmaps, ntx-a8 2/2, no translator library on the road 238 (not loaded),
-  safe start with it 233 refused plainly (1 notice, no crash), MetalAbyss without it rc 0 / 64 PASS lines, rt 46/46 and
+  safe start with it 233 refused plainly (1 notice, no crash), MetalTest without it rc 0 / 64 PASS lines, rt 46/46 and
   tg 9/9 both equal, reflection card as round 29. Stale sweep (w40/stale-test, plugin-dev-7): road and translator
   entries of other builds dropped, library not loaded. Counters 0/0/0/0 throughout.
 - End sweeps (logs/r30/*-end.*): bugs 0, reflections different 0; cache equal 5,960 / refused 4,852 (textFragment_watchPreview

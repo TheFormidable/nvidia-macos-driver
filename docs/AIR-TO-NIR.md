@@ -3496,7 +3496,7 @@ production count, where they belong.
 ## The intersector's cull parameters, Winograd without lengths, the static initializer's vectors and gates, the debt's phis (round 28)
 
 Isaac's order (2026-12-01 17:59Z): what breaks first, then what covers, then what cleans; no package. The installed
-3.0.52 passes MetalAbyss's two tests on the road (part 0, docs/notes/air2nir-round28-progress.md).
+3.0.52 passes MetalTest's two tests on the road (part 0, docs/notes/air2nir-round28-progress.md).
 
 **The cull parameters.** An `air.intersect.<tags>` call carries, after the ray, the structure, the mask (with
 instancing) and the table (or a function buffer's address, size and stride, then its user data), the payload's pointer
@@ -3599,7 +3599,7 @@ per process: its build names the cache tag of the SPIR-V, NIR and library-index 
 it (said once as the entry `load`, not a function's). Sweeps run the same question without the translator ever opened
 (`airsweep`'s `AIRSWEEP_NO_TRANSLATOR=1`: the first request's answer decides the entry, and a function that names
 visible functions is set apart, the plugin making it at its pipeline's link); `tools/air-nir/independence.py` counts a
-log or a sweep. MetalAbyss runs as a normal process with the development plugin loaded into it (a copy whose
+log or a sweep. MetalTest runs as a normal process with the development plugin loaded into it (a copy whose
 `METALABYSS_PLUGIN` loads the plugin as `plugin_run` does; nothing installed).
 
 The independence, before the round's changes (round 28's code) and after (logs/r29/ntx-*, w39/ntx-*, w39/abyss-runs):
@@ -3609,7 +3609,7 @@ The independence, before the round's changes (round 28's code) and after (logs/r
 | the plugin set (plugin_run's 241 tests, road on) | 279 | 266 (95.34 %) | 270 (96.77 %) | made at `newFunctionWithName:` with the translator 9: four refused by both roads by design (`ib_refuse`, `mad_sat_v`, `tex_pixborder`, `tex_depth_asize`), two without an oracle (`rk26_fs`, `textFragment_watchPreview`: the translator is asked only to find it has no lowered module), three kept buffers in doubt read as 64-bit values or stored to (`r_kept*`) |
 | the rt cards (queries among them) | 7, then 8 | 5 (71.43 %) | 8 (100 %) | - |
 | the tg cards | 4 | 4 (100 %) | 4 (100 %) | - |
-| MetalAbyss: tests, micro, compile, scene light | 85 | 85 (100 %) | 85 (100 %) | - (63 pass, 0 fail, 2 features not advertised) |
+| MetalTest: tests, micro, compile, scene light | 85 | 85 (100 %) | 85 (100 %) | - (63 pass, 0 fail, 2 features not advertised) |
 | the AIR cache, the plugin's form (made without constants) | 10,800 | 10,797 (99.97 %) | 10,797 of 10,799 (99.98 %) | the descriptor retry 2: `textFragment`, `textFragment_watchPreview` (no oracle); 13 deferred to a link and the 60 s alarm's MPS modules not counted |
 | WindowServer, the plugin's form | 211 | 211 | 211 | - |
 | WindowServer's constant variants | 26 | 26 | 26 | - |
@@ -3771,7 +3771,7 @@ w40/abyss-runs/ntx-after):
 | the plugin set (plugin_run's tests, road on) | 279, then 284 | 270 (96.77 %; 270 of 275, 98.18 %, without the 4 refused by design) | 280 of 280 (100 %) and the 4 refused by both roads by design | - (round 29: the descriptor retry of `rk26_fs` and `textFragment_watchPreview`, asked to find no oracle, and of `rk_fs`, `rkm_fs`, `rkg_fs`, a kept buffer in doubt) |
 | the rt cards | 8 | 8 (100 %) | 8 (100 %) | - |
 | the tg cards | 4 | 4 (100 %) | 4 (100 %) | - |
-| MetalAbyss: tests, micro, compile, scene light | 85 | 85 (100 %) | 85 (100 %) | - (63 pass, 0 fail, 2 features not advertised) |
+| MetalTest: tests, micro, compile, scene light | 85 | 85 (100 %) | 85 (100 %) | - (63 pass, 0 fail, 2 features not advertised) |
 | the AIR cache, the plugin's form (made without constants) | 10,799 | 10,797 (99.98 %) | 10,799 (100 %) | - (round 29: `textFragment`, `textFragment_watchPreview`); 13 deferred to a link and the 60 s alarm's two MPS modules not counted, as in round 29 |
 | WindowServer, the plugin's form | 211 | 211 | 211 | - |
 | WindowServer's constant variants | 26 | 26 | 26 | - |
@@ -3779,7 +3779,7 @@ w40/abyss-runs/ntx-after):
 | the desktop's records | 456 | 456 | 456 | - |
 | made without constants (the plugin-form list, inside the cache) | 4,742 | 4,741 | 4,742 (100 %) | - (round 29: `textFragment`) |
 | every set (the last inside the cache) | 12,060, then 12,065 | 12,049 (99.91 %; 12,049 of 12,056, 99.94 %, without the 4 refused by design) | 12,061 of 12,061 (100 %) without the 4 refused by design (12,061 of 12,065, 99.97 %, with them) | |
-| process-wide: the translator's library opened | every process | yes (its build named the cache tag of the SPIR-V, NIR and library-index entries; the index required it) | no: never on the road (plugin_run: "translator library: not loaded"; MetalAbyss: no open; the sweeps never open it); only the 4 refused by design ask for it, for the SPIR-V road | |
+| process-wide: the translator's library opened | every process | yes (its build named the cache tag of the SPIR-V, NIR and library-index entries; the index required it) | no: never on the road (plugin_run: "translator library: not loaded"; MetalTest: no open; the sweeps never open it); only the 4 refused by design ask for it, for the SPIR-V road | |
 
 Shapes both roads refuse by design (`ib_refuse`, `mad_sat_v`, `tex_pixborder`, `tex_depth_asize`: the SPIR-V road
 refuses them too) are listed apart and not counted.
@@ -3793,7 +3793,7 @@ refuses them too) are listed apart and not counted.
 | plugin_run `r_k30_argbuf` | an array of argument buffers (a pointer and a scale each) indexed with data: kept, its pointer read in the frontend's own form | 1e-6; the same bytes on both roads; round 29's tree read it at its address where the translator keeps it (the sweep's `UNASKED`) |
 | plugin_run `r_kept`, `r_kept_mixed`, `r_kept_guarded`; `r_k26_release`, `r_k26_text_release`, `r_k29_noracle`, `r_k29_text` | the translator's three element forms at a buffer's end, and the functions without an oracle, with the translator never asked | exact / 1e-6 as before; on the road, no SPIR-V made, no translator call |
 | plugin_run with `PLUGIN_RUN_NO_TRANSLATOR_LIB=1` | the plugin set on the road with a bundle without the translator's library; the same with the road off | on the road every test passes and "translator library: not loaded"; with the road off every function is refused with "the AIR->SPIR-V translator is not loaded" and one plain notice, no crash, the counters unchanged |
-| MetalAbyss (w40/abyss-run.sh, `ABYSS_NO_TRANSLATOR_LIB=1`) | its suites with a bundle without the translator's library | 63 pass, 0 fail, 2 features not advertised, as with it; no open attempted |
+| MetalTest (w40/abyss-run.sh, `ABYSS_NO_TRANSLATOR_LIB=1`) | its suites with a bundle without the translator's library | 63 pass, 0 fail, 2 features not advertised, as with it; no open attempted |
 | the measure (`independence.py`) | the table above on every set; the library's process-wide line | the counts |
 | host `test_air_nir_plugin` | a process on the road names its entries and its library index, and picks the table's form, without the translator (with its negative control); the cache key by the road's tag | 90 ok |
 | the sweeps | every list, the debt by group against round 29's, the `FORM` and address classes | bugs 0, reflections different 0 |
@@ -3806,7 +3806,7 @@ fetch-direct, shared events, the debug layer (9 of 9, the visible-function tests
 messages), with no SPIR-V made 31 of 31 (`r_kept`, `r_kept_mixed`, `r_kept_guarded` and the r_k30 cards among them:
 round 29's three asked the translator's module), mipmaps, `r_k29_a8` and `r_a8` with the translator never asked, the
 plugin set on the road with a bundle without the translator's library 238 (library not loaded) and the safe start with it
-(233 refused plainly, one notice, no crash), MetalAbyss without the library (64 PASS lines, rc 0), the rt cards 46 of 46
+(233 refused plainly, one notice, no crash), MetalTest without the library (64 PASS lines, rc 0), the rt cards 46 of 46
 and the tg cards 9 of 9 on both roads with the same bytes, the reflection card as round 29's (0 the translator's). The
 stale-entry sweep in a road process (w40/stale-test, plugin w40/plugin-dev-7): an entry of another road build and two of
 another translator build dropped, the library not loaded. Host tests: test_air_nir_plugin 90 ok, the refusal reasons 5
@@ -3911,7 +3911,7 @@ asks), before this round (3.0.53's behaviour with the measure's hooks: w41/plugi
 |---|---|---|---|---|
 | the plugin set (plugin_run, road on) | 288 | 280 (the 4 refused by design and this round's 4 cards) | 284 (98.61 %; 284 of 284 without the 4 by design) | the 4 shapes both roads refuse by design |
 | the rt cards / the tg cards | 8 / 4 | 8 / 4 | 8 / 4 | - |
-| MetalAbyss (tests, micro, compile, scene light) | 85 | 85 | 85 (the library never opened) | - (64 pass, 2 features not advertised) |
+| MetalTest (tests, micro, compile, scene light) | 85 | 85 | 85 (the library never opened) | - (64 pass, 2 features not advertised) |
 | the system's libraries linked (RenderBox's 4 custom fragments and `uber_fragment`, MPSImage's `reduce_statistics_intermediate`; 3 and 2 effects, with and without constants) | 32 links | 21 (8 the translator's reflection: 3.0.53 crashes on these 8; 3 the SPIR-V road; the handle-word reads wrong and unseen) | 28 | 4: made without constants, an effect reads a texture its entry's constants leave out (refused by design) |
 | ... with RenderBox's constants given | 15 | 11 | 15 (100 %) | - |
 | the AIR cache's 13 functions deferred to a link, linked as the plugin links them (2 effects each) | 26 | 17 (9 `REFLECT_ACCESS`) | 26 (100 %) | - |
@@ -3944,7 +3944,7 @@ render dumps the same on both roads (the r_k31 cards among them), the fetch test
 WindowServer marker trio, fetch-direct, shared events, the debug layer (9 of 9, the visible-function tests under it with
 0 incorrect-binding messages), with no SPIR-V made 35 of 35 (the r_k31 cards and `k31_vft` among them), mipmaps,
 `r_k29_a8` and `r_a8` with the translator never asked, the plugin set on the road with a bundle without the translator's
-library 242 (library not loaded) and the safe start with it (237 refused plainly, one notice, no crash), MetalAbyss
+library 242 (library not loaded) and the safe start with it (237 refused plainly, one notice, no crash), MetalTest
 without the library (64 PASS lines) and on the production path (85 of 85 functions with no translator call, the library
 never opened), the rt cards 46 of 46 and the tg cards 9 of 9 on both roads with the same bytes, the reflection card (0
 the translator's), the system's linked functions (32 processes, 28 with no translator call) and the cold set (1,008

@@ -1625,7 +1625,7 @@ static int nvlt_isect_family(struct nvtr_s tags, size_t *count, size_t *table)
 /* rewrite_runtime_intersection_tables over the entry [def, end): 1 when every intersection in it passes the null
  * intersection function table (the call is left as it is, and with none rewritten the text comes back unchanged); 0
  * for any other intersection (a real table, motion or curve tags, a family that does not parse, an operand count that
- * is not the family's), which the translator then links or refuses with its own message. MetalAbyss rayOracle (an
+ * is not the family's), which the translator then links or refuses with its own message. MetalTest rayOracle (an
  * intersector<triangle_data> on a primitive acceleration structure, no table) reached the translator only because its
  * null table reads as a table to nvmtl_air_reads_function_table. */
 static int nvlt_null_table_intersects(const char *def, const char *end)

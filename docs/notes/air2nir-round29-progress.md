@@ -21,13 +21,13 @@ separate commit, last).
   Pretranslation and the SPIR-V fc warm-up are off with it. Release build: 0 strings (w39/plugin-rel-1).
 - Sweeps: airsweep AIRSWEEP_NO_TRANSLATOR=1 (translator never opened; NTX lines: none, deferred-link, descriptor-retry,
   reflection, spirv); tools/air-nir/independence.py (sweep | log | table). w39/ntx-sweeps.sh, w39/ntx-plugin.sh,
-  w39/abyss-run.sh (MetalAbyss copy in w39/abyss with METALABYSS_PLUGIN loading the dev plugin as plugin_run does).
+  w39/abyss-run.sh (MetalTest copy in w39/abyss with METALABYSS_PLUGIN loading the dev plugin as plugin_run does).
 - BEFORE (round 28's code: NVK w39/nvk-0 = w38/nvk-9, plugin w39/plugin-dev-1 = 3.0.52's source + the gates):
   | set | functions | no translator call | % | the rest, by entry |
   | plugin set (plugin_run, 241 tests) | 279 | 266 | 95.34 | spirv 13: refused by both roads by design 4 (ib_refuse, mad_sat_v, tex_pixborder, tex_depth_asize); a kept buffer in doubt with a pointer used as a value or a 64-bit/store access, so newFunctionWithName: makes it with the translator 7 (rk29_vs, rk29ab_vs = new cards; rk26_fs, textFragment_watchPreview = no oracle; rk_fs, rkm_fs, rkg_fs = r_kept*); the A8-target variant made before the road (ra8_fs) 1; fragment [[primitive_id]] (rq_fs) 1 |
   | rt cards | 7 | 5 | 71.43 | spirv 2: intersection queries (rq_prim, rq_inst: "the structure parameter is also used as ordinary memory") |
   | tg cards | 4 | 4 | 100 | - |
-  | MetalAbyss (tests, micro quick, compile, scene light) | 85 | 85 | 100 | - (PASS 63 FAIL 0, 2 unsupported features) |
+  | MetalTest (tests, micro quick, compile, scene light) | 85 | 85 | 100 | - (PASS 63 FAIL 0, 2 unsupported features) |
   | AIR cache, plugin form (made without constants) | 10,800 | 10,797 | 99.97 | descriptor-retry 3 (custom_mesh_vert, textFragment, textFragment_watchPreview); 13 deferred to a link (RenderBox custom fragments, uber_fragment, k, reduce_statistics_intermediate: not counted); 1 file timed out (60 s alarm, the same MPS module as round 28's crash) |
   | WindowServer, plugin form | 211 | 211 | 100 | - |
   | WindowServer constant variants | 26 | 26 | 100 | - |
@@ -83,7 +83,7 @@ separate commit, last).
 - plugin set 270/279 (96.77 %): left 9 = refused by both by design 4, no oracle 2 (rk26_fs, textFragment_watchPreview:
   asked to find there is no oracle; then made on the road in production), r_kept* 3 (64-bit/store in a doubtful kept
   buffer: the translator's element form decides an access at the buffer's end: information AIR does not carry).
-- rt cards 8/8, tg 4/4, MetalAbyss 85/85 (PASS 63, FAIL 0).
+- rt cards 8/8, tg 4/4, MetalTest 85/85 (PASS 63, FAIL 0).
 - cache plugin form 10,797/10,799 (textFragment, textFragment_watchPreview), wsp 211/211, wsfc 26/26, ca 192/192,
   desk 456/456, fcp 4,741/4,742 (textFragment). Every set: 12,049/12,060 = 99.91 %.
 - Host tests: test_air_nir_plugin 88 ok (its lazy_off check follows nvmtl_air_nir_lazy_no), refusal reasons 5 arms,

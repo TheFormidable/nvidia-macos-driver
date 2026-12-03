@@ -1088,7 +1088,7 @@ mod tests {
         assert_eq!(out, k);
     }
 
-    // MetalAbyss rayOracle: `intersector<triangle_data>` on a primitive acceleration structure with no table. The
+    // MetalTest rayOracle: `intersector<triangle_data>` on a primitive acceleration structure with no table. The
     // 18 operands of that family (no instance mask) put the null table at 5; counting it as single-level
     // instancing refused the pipeline ("has 18 operands, expected 20").
     #[test]
