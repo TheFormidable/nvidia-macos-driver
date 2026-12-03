@@ -34,6 +34,9 @@ xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -nostdlib -Xli
   || { echo "STOP: link failed"; head "$OUT/link.err"; exit 1; }
 bash "$HERE/warn_ceiling.sh" nvguvm-link "$(grep -v 'built for newer' "$OUT/link.err" | grep -c 'warning')" "$OUT/link.err" || exit 4
 cp "$SRC/Info.plist" "$OUT/NVGUVM.kext/Contents/Info.plist"
+# kmod_info named like the bundle: without it OpenCore refuses the kext and no collection can start it
+xcrun nm "$OUT/NVGUVM.kext/Contents/MacOS/NVGUVM" | grep -q ' D _kmod_info$' || { echo "STOP: no kmod_info"; exit 1; }
+xcrun strings -a "$OUT/NVGUVM.kext/Contents/MacOS/NVGUVM" | grep -qx com.nullmoth.NVGUVM || { echo "STOP: kmod name is not the bundle id"; exit 1; }
 xcrun nm -u "$OUT/NVGUVM.kext/Contents/MacOS/NVGUVM" > "$OUT/imports.txt"
 # Not a single NVRM or NVIDIA symbol may be imported: the RM is reached through NVRM's table only.
 if grep -E '_(rm_|nvGpuOps|nvUvmInterface|os_)' "$OUT/imports.txt"; then echo "STOP: NVGUVM imports NVIDIA symbols"; exit 1; fi

@@ -37,6 +37,18 @@ extern "C" {
 #include "nvrm_uvm_abi.h"
 #include "nvguvm_abi.h"
 
+// The kext's kmod_info, as Xcode's generated info file gives every kext: OpenCore refuses to inject a kext without it
+// ("Invalid Parameter"), and the kernel needs it to start the kext from any collection.
+extern "C" {
+#include <mach/kmod.h>
+kern_return_t _start(kmod_info_t *ki, void *data);
+kern_return_t _stop(kmod_info_t *ki, void *data);
+KMOD_EXPLICIT_DECL(com.nullmoth.NVGUVM, "0.1.0", _start, _stop)
+__private_extern__ kmod_start_func_t *_realmain = NULL;
+__private_extern__ kmod_stop_func_t  *_antimain = NULL;
+__private_extern__ int _kext_apple_cc = __APPLE_CC__;
+}
+
 #define UVMLOG(fmt, ...) IOLog("NVGUVM: " fmt "\n", ##__VA_ARGS__)
 
 static_assert(NVGUVM_SIZE_INITIALIZE == 16, "UVM_INITIALIZE_PARAMS is 16 bytes on x86_64");
