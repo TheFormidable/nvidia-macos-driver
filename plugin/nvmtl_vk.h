@@ -66,6 +66,10 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     /* the buffers of each stage's set its module keeps storage-buffer descriptors of 64-bit or mixed-width elements:
        bound only at an offset that is a multiple of 8 as well (a 64-bit access there promises 8 bytes) */
     uint32_t kept8[2];
+    /* compute: the buffers its module keeps storage-buffer descriptors of, kept only where the device's storage-buffer
+       offset alignment is above 4 (NVIDIA's driver: 16): one bound at an offset that alignment refuses runs the module
+       with every buffer lowered to its address (nvmtl_align_guard_pick) instead of a null or dummy descriptor */
+    uint32_t keptm;
     uint32_t sb_unchecked;   /* a compute pipeline made without buffer bounds checks: no null storage-buffer descriptor */
     uint64_t shape_identity;
     uint32_t lin;

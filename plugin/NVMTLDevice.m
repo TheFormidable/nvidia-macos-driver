@@ -37,6 +37,7 @@
 #include "nvmtl_os_major.h"
 #include "nvmtl_claims.h"
 #include "nvmtl_gpu_policy.h"
+#include "nvmtl_backend.h"
 #include "nvmtl_card_select.h"
 #include "nvmtl_tile_rewrite.h"
 #include "nvmtl_mesh_lower.h"    // round 20: the mesh lowering without the translator (nvmtlMeshVariant)
@@ -2744,6 +2745,9 @@ void nvmtl_air_nir_render_note(NVMTLFunction *vf, NVMTLFunction *ff, BOOL road, 
     if (prc) {
         nvlog("pipeline FAILED: %s / %s — see the vk: line above for the VkResult", vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?");
         return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: vkCreateGraphicsPipelines FAILED (%@ / %@)", vf->_fname, ff->_fname]); }
+    if (nvmtl_backend_proprietary())   // Stage 145: the route this pipeline really took
+        nvlog_every("backend nvidia-proprietary: pipeline %s / %s: SPIR-V (provisional) -> NVIDIA compiler (%lu+%lu B)", vf->_fname.UTF8String ?: "?",
+              noFrag ? "-" : (ff->_fname.UTF8String ?: "?"), (unsigned long)vf->_spirv.length, (unsigned long)fsl);
     nvlog("newRenderPipelineStateWithDescriptor: -> %p (VkPipeline from %lu+%lu B of SPIR-V)",
           (__bridge void *)ps, (unsigned long)vf->_spirv.length, (unsigned long)ff->_spirv.length); nvmtl_render_keep_linked(ps, vf, ff);
           if (NVMTL_SINCE(10.14, BOOL, d.supportIndirectCommandBuffers, NO)) nvmtl_icb_register_pipeline(ps, NO);
@@ -2976,6 +2980,14 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
         ((NVMTLComputePipelineState *)ps)->_askT = NVMTL_SINCE(10.14, NSUInteger, d.maxTotalThreadsPerThreadgroup, 0);
         ((NVMTLComputePipelineState *)ps)->_reqTG = nvmtl_desc_size(d, @selector(requiredThreadsPerThreadgroup));
         ((NVMTLComputePipelineState *)ps)->_label = [d.label copy]; }
+    if (ps && nvmtl_backend_proprietary() && linkedFrom != d.computeFunction) {   // Stage 145: the linked functions' route
+        MTLLinkedFunctions *lf = NVMTL_SINCE(11.0, MTLLinkedFunctions *, d.linkedFunctions, nil);
+        NSMutableArray *all = [NSMutableArray arrayWithArray:lf.functions ?: @[]];
+        if ([lf respondsToSelector:@selector(privateFunctions)]) [all addObjectsFromArray:[lf valueForKey:@"privateFunctions"] ?: @[]];
+        for (id<MTLFunction> g in all)
+            nvlog_every("backend nvidia-proprietary: function %s linked into %s: SPIR-V (provisional) -> NVIDIA compiler",
+                        g.name.UTF8String ?: "?", d.computeFunction.name.UTF8String ?: "?");
+    }
     // a kernel linked with visible or private functions is reflected as the descriptor's function (Metal's reflection of
     // the pipeline is its kernel's arguments, the table among them), not as the linked module made from it
     id<MTLFunction> reflFn = (linkedFrom != d.computeFunction && !stageIn && [(id)d.computeFunction isKindOfClass:[NVMTLFunction class]]) ? d.computeFunction : kfn;
@@ -3217,6 +3229,9 @@ void nvmtl_air_nir_note(NVMTLFunction *f, int road, BOOL variant, NSString *why,
         return nvmtl_fail(err, @"newComputePipelineState: vkCreateComputePipelines FAILED"); }
     nvmtl_compile_spv_unmark(spvMark);
     nvmtl_air_nir_note(f, 0, NO, nirWhy, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
+    if (nvmtl_backend_proprietary())   // Stage 145: the route this kernel really took, for MetalTest's provenance check
+        nvlog_every("backend nvidia-proprietary: kernel %s: SPIR-V (provisional) -> NVIDIA compiler (%lu B, %.2f ms)", f->_fname.UTF8String ?: "?",
+              (unsigned long)f->_spirv.length, (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
     if (g_app_edit_last) {
         objc_setAssociatedObject(ps, &g_app_edit_ps_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         nvlog("profile: %s: edited kernel %s (module %08x -> %08x)", g_app_profile->exe, f->_fname.UTF8String,

@@ -196,7 +196,8 @@ static int nvmtl_air_nir_on(void)
         const char *off = NULL;
         Dl_info info; struct stat st;
         g_air_nir_ws = nvmtl_air_nir_is_ws(me);
-        if (nvmtl_air_nir_boot_off) off = "boot argument nvairnir=0, the safe start: every pipeline is made from SPIR-V in every process";
+        if (nvmtl_backend_proprietary()) off = "backend nvidia-proprietary: never taken, NVK and NAK are not in this process";
+        else if (nvmtl_air_nir_boot_off) off = "boot argument nvairnir=0, the safe start: every pipeline is made from SPIR-V in every process";
         else if (!nvmtl_air_nir_switch(e, me)) off = "NVMTL_AIR_NIR=0";
         else if (nvmtl_vk_init() || !nvmtl_vk_air_nir_exports()) off = "this NVK has no AIR-to-NIR frontend, or was not opened directly";
         else if (!dladdr((const void *)&nvmtl_air_nir_on, &info) || !info.dli_fname ||
@@ -459,6 +460,7 @@ static int nvmtl_air_nir_translate(NVMTLFunction *f, NSDictionary *tgLen, uint32
         req.flags |= NVMTL_AIR_NIR_STAGE_IN; req.stage_in_words = f->_stageInWords.bytes;
         req.stage_in_count = (uint32_t)(f->_stageInWords.length / 4);
     }
+    if (nvmtl_backend_proprietary()) { atomic_fetch_add(&nvmtl_backend.nir_requests, 1); return -1; }   /* never NIR on the proprietary backend */
     return pnvk_air_to_nir((void *)g_dev, &req, res);
 }
 

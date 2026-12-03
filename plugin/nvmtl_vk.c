@@ -147,6 +147,73 @@ static inline const char *nvmtl_icd_lib_path(void) {
     }
 }
 #define NVMTL_ICD_LIB nvmtl_icd_lib_path()
+#include "nvmtl_backend.h"
+#include <stdarg.h>
+struct nvmtl_backend_state nvmtl_backend;
+static int (*g_lib_owner_fn)(const void *, const char **, uint64_t *);
+static int nvmtl_backend_nvk_hooks(void);
+static void nvmtl_backend_refuse(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void nvmtl_backend_refuse(const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt); vsnprintf(nvmtl_backend.refusal, sizeof nvmtl_backend.refusal, fmt, ap); va_end(ap);
+    nvmtl_backend.refused = 1;
+    nvlog("vk: backend %s REFUSED - no Vulkan device, no fallback: %s",
+          nvmtl_backend.kind == NVMTL_BACKEND_NVIDIA_PROPRIETARY ? "nvidia-proprietary" : "nvk", nvmtl_backend.refusal);
+}
+static const char *nvmtl_backend_owner(void *fn, char *out, size_t cap)
+{
+    int (*owner)(const void *, const char **, uint64_t *) =
+        g_lib_owner_fn ? g_lib_owner_fn : NULL;
+    const char *m = NULL; uint64_t off = 0;
+    if (fn && owner && owner(fn, &m, &off)) snprintf(out, cap, "%s+0x%llx", m, (unsigned long long)off);
+    else snprintf(out, cap, "%s", fn ? "OUTSIDE the NVIDIA closure" : "unresolved");
+    return out;
+}
+static void nvmtl_json_str(char *out, size_t cap, size_t *n, const char *s)
+{
+    for (; s && *s && *n + 8 < cap; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { out[(*n)++] = '\\'; out[(*n)++] = (char)c; }
+        else if (c < 0x20) *n += (size_t)snprintf(out + *n, cap - *n, "\\u%04x", c);
+        else out[(*n)++] = (char)c;
+    }
+    out[*n] = 0;
+}
+/* Exported for test tools (MetalTest --require-nvidia-proprietary): what this process really used. */
+__attribute__((visibility("default"))) int nvmtl_backend_report_v1(char *out, size_t cap)
+{
+    if (!out || cap < 64) return -1;
+    size_t n = 0; char hex[3][33];
+    const uint8_t *u[3] = { nvmtl_backend.pipeline_cache_uuid, nvmtl_backend.device_uuid, nvmtl_backend.driver_uuid };
+    for (int k = 0; k < 3; k++) for (int i = 0; i < 16; i++) snprintf(hex[k] + 2 * i, 3, "%02x", u[k][i]);
+#define RP(...) do { int k_ = snprintf(out + n, n < cap ? cap - n : 0, __VA_ARGS__); if (k_ > 0) n += (size_t)k_; if (n >= cap) n = cap - 1; } while (0)
+    RP("{\"report\":1,\"requested\":\"%s\",\"strict\":%d,\"ready\":%d,\"refused\":%d,\"refusal\":\"",
+       nvmtl_backend.kind == NVMTL_BACKEND_NVIDIA_PROPRIETARY ? "nvidia-proprietary" : nvmtl_backend.kind == NVMTL_BACKEND_NVK ? "nvk" : "invalid",
+       nvmtl_backend_strict(), nvmtl_backend.ready, nvmtl_backend.refused);
+    nvmtl_json_str(out, cap, &n, nvmtl_backend.refusal);
+    RP("\",\"icd_path\":\""); nvmtl_json_str(out, cap, &n, nvmtl_backend.icd_path);
+    RP("\",\"driver_id\":%u,\"vendor_id\":%u,\"device_id\":%u,\"api_version\":%u,\"driver_name\":\"",
+       nvmtl_backend.driver_id, nvmtl_backend.vendor_id, nvmtl_backend.device_id, nvmtl_backend.api_version);
+    nvmtl_json_str(out, cap, &n, nvmtl_backend.driver_name); RP("\",\"driver_info\":\"");
+    nvmtl_json_str(out, cap, &n, nvmtl_backend.driver_info); RP("\",\"device_name\":\"");
+    nvmtl_json_str(out, cap, &n, nvmtl_backend.device_name);
+    RP("\",\"pipeline_cache_uuid\":\"%s\",\"device_uuid\":\"%s\",\"driver_uuid\":\"%s\",", hex[0], hex[1], hex[2]);
+    RP("\"owners\":{\"vkCreateGraphicsPipelines\":\"%s\",\"vkCreateComputePipelines\":\"%s\",\"vkQueueSubmit\":\"%s\",\"vkCreateShaderModule\":\"%s\"},",
+       nvmtl_backend.owner_create_graphics, nvmtl_backend.owner_create_compute, nvmtl_backend.owner_queue_submit, nvmtl_backend.owner_create_shader);
+    RP("\"unsupported\":\""); nvmtl_json_str(out, cap, &n, nvmtl_backend.unsupported); RP("\",");
+    RP("\"submit_failures\":%llu,", (unsigned long long)atomic_load(&nvmtl_backend.submit_failures));
+    RP("\"graphics_pipelines\":%llu,\"compute_pipelines\":%llu,\"pipeline_failures\":%llu,\"non_spirv_stages\":%llu,\"queue_submits\":%llu,\"device_lost\":%llu,",
+       (unsigned long long)atomic_load(&nvmtl_backend.graphics_pipelines), (unsigned long long)atomic_load(&nvmtl_backend.compute_pipelines),
+       (unsigned long long)atomic_load(&nvmtl_backend.pipeline_failures), (unsigned long long)atomic_load(&nvmtl_backend.non_spirv_stages),
+       (unsigned long long)atomic_load(&nvmtl_backend.queue_submits), (unsigned long long)atomic_load(&nvmtl_backend.device_lost));
+    RP("\"shader_route\":\"%s\",\"spirv_modules\":%llu,\"nir_requests\":%llu,\"sass_requests\":%llu,\"loader_fallbacks\":%llu,\"nvk_hooks\":%d,\"identity\":%s}",
+       nvmtl_backend.kind == NVMTL_BACKEND_NVIDIA_PROPRIETARY ? "air-spirv-nvidia (provisional; target air-nvvm)" : "nvk",
+       (unsigned long long)atomic_load(&nvmtl_backend.spirv_modules), (unsigned long long)atomic_load(&nvmtl_backend.nir_requests),
+       (unsigned long long)atomic_load(&nvmtl_backend.sass_requests), (unsigned long long)atomic_load(&nvmtl_backend.loader_fallbacks),
+       nvmtl_backend_nvk_hooks(), nvmtl_backend.icd_identity[0] ? nvmtl_backend.icd_identity : "null");
+#undef RP
+    return (int)n;
+}
 
 static void *g_lib;
 static int g_sample_loader_unwrapped;
@@ -877,6 +944,159 @@ static nvmtl_air_nir_clone_v1_fn pnvk_air_nir_clone;
 static nvmtl_air_nir_serialize_v1_fn pnvk_air_nir_serialize;
 static nvmtl_air_nir_deserialize_v1_fn pnvk_air_nir_deserialize;
 static nvmtl_air_nir_version_v1_fn pnvk_air_nir_version;   // since version 5; without it the NVK is version 4 or older
+/* How many of NVK's private entry points this process resolved: 0 is required on the proprietary backend. */
+static int nvmtl_backend_nvk_hooks(void)
+{
+    return !!pnvk_stage_import + !!pnvk_surface_dirty + !!pnvk_fence + !!pnvk_sparse + !!pnvk_reprio + !!pnvk_fence_dropped +
+           !!pnvk_rec_stats + !!pnvk_air_to_nir + !!pnvk_air_nir_free + !!pnvk_air_nir_clone + !!pnvk_air_nir_serialize +
+           !!pnvk_air_nir_deserialize + !!pnvk_air_nir_version;
+}
+/* Proprietary backend: every shader module must be SPIR-V (the provisional route); anything else is refused and counted. */
+static PFN_vkCreateShaderModule pvk_real_CreateShaderModule;
+/* NVMTL_BACKEND_SPV_DUMP=/dir: every SPIR-V module handed to NVIDIA's compiler is written there as N-fnv.spv (diagnostic). */
+static void nvmtl_backend_spv_dump(const uint32_t *code, size_t bytes)
+{
+    static const char *dir; static int once; static atomic_uint seq;
+    if (!once) { dir = getenv("NVMTL_BACKEND_SPV_DUMP"); once = 1; }
+    if (!dir || !*dir) return;
+    uint32_t h = 2166136261u; for (size_t i = 0; i < bytes; i++) h = (h ^ ((const uint8_t *)code)[i]) * 16777619u;
+    char path[1200]; snprintf(path, sizeof path, "%s/%04u-%08x.spv", dir, atomic_fetch_add(&seq, 1), h);
+    FILE *f = fopen(path, "wb"); if (f) { fwrite(code, 1, bytes, f); fclose(f); }
+}
+static VkResult VKAPI_PTR nvmtl_backend_CreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *m)
+{
+    if (!ci || ci->codeSize < 20 || !ci->pCode || ci->pCode[0] != 0x07230203u) {
+        nvlog("vk: backend nvidia-proprietary: a shader module that is not SPIR-V was REFUSED (%zu bytes)", ci ? ci->codeSize : 0);
+        return VK_ERROR_INVALID_SHADER_NV;
+    }
+    nvmtl_backend_spv_dump(ci->pCode, ci->codeSize);
+    VkResult r = pvk_real_CreateShaderModule(d, ci, a, m);
+    if (r == VK_SUCCESS) atomic_fetch_add(&nvmtl_backend.spirv_modules, 1);
+    return r;
+}
+/* Proprietary backend: every pipeline stage is SPIR-V, either a module made by the counting function above or inline
+   VkShaderModuleCreateInfo SPIR-V; the pipelines the NVIDIA driver makes, its failures, submits and device losses are
+   counted (never inferred). */
+static int nvmtl_backend_stage_spirv(const VkPipelineShaderStageCreateInfo *st)
+{
+    if (st->module) return 1;
+    for (const VkBaseInStructure *p = st->pNext; p; p = p->pNext)
+        if (p->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+            const VkShaderModuleCreateInfo *ci = (const VkShaderModuleCreateInfo *)p;
+            if (ci->codeSize >= 20 && ci->pCode && ci->pCode[0] == 0x07230203u) { nvmtl_backend_spv_dump(ci->pCode, ci->codeSize); return 1; }
+            return 0;
+        }
+    return 0;
+}
+static PFN_vkCreateGraphicsPipelines pvk_real_CreateGraphicsPipelines;
+static PFN_vkCreateComputePipelines pvk_real_CreateComputePipelines;
+static PFN_vkQueueSubmit pvk_real_QueueSubmit;
+static PFN_vkWaitForFences pvk_real_WaitForFences;
+static VkResult VKAPI_PTR nvmtl_backend_CreateGraphicsPipelines(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *ci,
+                                                                const VkAllocationCallbacks *a, VkPipeline *out)
+{
+    for (uint32_t i = 0; i < n; i++)
+        for (uint32_t s = 0; s < ci[i].stageCount; s++)
+            if (!nvmtl_backend_stage_spirv(&ci[i].pStages[s])) {
+                atomic_fetch_add(&nvmtl_backend.non_spirv_stages, 1);
+                nvlog("vk: backend nvidia-proprietary: a graphics stage that is not SPIR-V was REFUSED");
+                return VK_ERROR_INVALID_SHADER_NV;
+            }
+    VkResult r = pvk_real_CreateGraphicsPipelines(d, c, n, ci, a, out);
+    atomic_fetch_add(r == VK_SUCCESS ? &nvmtl_backend.graphics_pipelines : &nvmtl_backend.pipeline_failures, r == VK_SUCCESS ? n : 1);
+    return r;
+}
+static VkResult VKAPI_PTR nvmtl_backend_CreateComputePipelines(VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo *ci,
+                                                               const VkAllocationCallbacks *a, VkPipeline *out)
+{
+    for (uint32_t i = 0; i < n; i++)
+        if (!nvmtl_backend_stage_spirv(&ci[i].stage)) {
+            atomic_fetch_add(&nvmtl_backend.non_spirv_stages, 1);
+            nvlog("vk: backend nvidia-proprietary: a compute stage that is not SPIR-V was REFUSED");
+            return VK_ERROR_INVALID_SHADER_NV;
+        }
+    VkResult r = pvk_real_CreateComputePipelines(d, c, n, ci, a, out);
+    atomic_fetch_add(r == VK_SUCCESS ? &nvmtl_backend.compute_pipelines : &nvmtl_backend.pipeline_failures, r == VK_SUCCESS ? n : 1);
+    return r;
+}
+static void nvmtl_backend_result(VkResult r)
+{
+    if (r == VK_SUCCESS) { atomic_fetch_add(&nvmtl_backend.queue_submits, 1); return; }
+    atomic_fetch_add(&nvmtl_backend.submit_failures, 1);
+    if (r == VK_ERROR_DEVICE_LOST) atomic_fetch_add(&nvmtl_backend.device_lost, 1);
+    nvlog_every("vk: backend nvidia-proprietary: vkQueueSubmit -> %d", r);
+}
+static VkResult VKAPI_PTR nvmtl_backend_QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f)
+{
+    VkResult r = pvk_real_QueueSubmit(q, n, s, f); nvmtl_backend_result(r); return r;
+}
+static VkResult VKAPI_PTR nvmtl_backend_WaitForFences(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t t)
+{
+    VkResult r = pvk_real_WaitForFences(d, n, f, all, t);
+    if (r == VK_ERROR_DEVICE_LOST) atomic_fetch_add(&nvmtl_backend.device_lost, 1);
+    return r;
+}
+/* NVMTL_BACKEND_DIAG=1 (proprietary backend only, diagnostics): before the real vkCreateDevice, find what the NVIDIA
+   driver refuses in this create info by trying it without each extension and without each pNext structure in turn.
+   Every trial device is destroyed at once; the real creation below is unchanged, so a refusal still refuses. */
+static void nvmtl_backend_device_diag(VkPhysicalDevice pd, VkDeviceCreateInfo *dci)
+{
+    PFN_vkDestroyDevice dd = (PFN_vkDestroyDevice)pvkGetInstanceProcAddr(g_inst, "vkDestroyDevice");
+    VkDevice t = VK_NULL_HANDLE;
+    VkResult r = pvkCreateDevice(pd, dci, NULL, &t);
+    if (r == VK_SUCCESS) { if (dd) dd(t, NULL); nvlog_every("vk: backend diag: the create info is accepted"); return; }
+    nvlog_every("vk: backend diag: vkCreateDevice -> %d with %u extension(s), queue family %u x%u", r, dci->enabledExtensionCount,
+          dci->pQueueCreateInfos[0].queueFamilyIndex, dci->pQueueCreateInfos[0].queueCount);
+    {   /* the smallest device: no extension, no pNext, no feature */
+        VkDeviceCreateInfo m = *dci; m.pNext = NULL; m.enabledExtensionCount = 0; m.ppEnabledExtensionNames = NULL; m.pEnabledFeatures = NULL;
+        r = pvkCreateDevice(pd, &m, NULL, &t);
+        if (r == VK_SUCCESS && dd) dd(t, NULL);
+        nvlog_every("vk: backend diag: the smallest device (no extension, pNext or feature) -> %d", r);
+        for (uint32_t i = 0; i < dci->enabledExtensionCount; i++) {
+            m.enabledExtensionCount = 1; m.ppEnabledExtensionNames = &dci->ppEnabledExtensionNames[i];
+            r = pvkCreateDevice(pd, &m, NULL, &t);
+            if (r == VK_SUCCESS && dd) dd(t, NULL);
+            nvlog_every("vk: backend diag: only %s -> %d", dci->ppEnabledExtensionNames[i], r);
+        }
+    }
+    const char *const *ex = dci->ppEnabledExtensionNames;
+    const uint32_t ne = dci->enabledExtensionCount;
+    const char *keep[256];
+    for (uint32_t i = 0; i < ne && ne <= 256; i++) {
+        uint32_t k = 0;
+        for (uint32_t j = 0; j < ne; j++) if (j != i) keep[k++] = ex[j];
+        dci->ppEnabledExtensionNames = keep; dci->enabledExtensionCount = k;
+        r = pvkCreateDevice(pd, dci, NULL, &t);
+        if (r == VK_SUCCESS && dd) dd(t, NULL);
+        nvlog_every("vk: backend diag: without %s -> %d", ex[i], r);
+    }
+    dci->ppEnabledExtensionNames = ex; dci->enabledExtensionCount = ne;
+    VkBaseOutStructure *prev = (VkBaseOutStructure *)dci;
+    for (VkBaseOutStructure *c = (VkBaseOutStructure *)dci->pNext; c; prev = c, c = c->pNext) {
+        prev->pNext = c->pNext;
+        r = pvkCreateDevice(pd, dci, NULL, &t);
+        if (r == VK_SUCCESS && dd) dd(t, NULL);
+        prev->pNext = c;
+        nvlog_every("vk: backend diag: without pNext sType %u -> %d", (unsigned)c->sType, r);
+    }
+    const VkPhysicalDeviceFeatures *f = dci->pEnabledFeatures;
+    dci->pEnabledFeatures = NULL;
+    r = pvkCreateDevice(pd, dci, NULL, &t);
+    if (r == VK_SUCCESS && dd) dd(t, NULL);
+    dci->pEnabledFeatures = f;
+    nvlog_every("vk: backend diag: without VkPhysicalDeviceFeatures -> %d", r);
+    if (f) {
+        const VkBool32 *fb = (const VkBool32 *)f; VkPhysicalDeviceFeatures one;
+        for (size_t i = 0; i < sizeof *f / sizeof(VkBool32); i++) {
+            if (!fb[i]) continue;
+            one = *f; ((VkBool32 *)&one)[i] = VK_FALSE; dci->pEnabledFeatures = &one;
+            r = pvkCreateDevice(pd, dci, NULL, &t);
+            if (r == VK_SUCCESS && dd) dd(t, NULL);
+            if (r == VK_SUCCESS) nvlog_every("vk: backend diag: without VkPhysicalDeviceFeatures member %zu -> 0", i);
+        }
+        dci->pEnabledFeatures = f;
+    }
+}
 static int nvmtl_drop_report_on(void)
 {
     static int on = -1;
@@ -1177,6 +1397,38 @@ static int nvmtl_vk_initialize(void)
 {
     if (g_state) return g_state == 1 ? 0 : -1;
     g_state = -1;
+    nvmtl_backend.kind = nvmtl_backend_kind();
+    const int proprietary = nvmtl_backend.kind == NVMTL_BACKEND_NVIDIA_PROPRIETARY;
+    if (nvmtl_backend.kind == NVMTL_BACKEND_INVALID) { nvmtl_backend_refuse("unknown NVMTL_BACKEND=%s", getenv("NVMTL_BACKEND")); return -1; }
+    if (nvmtl_backend_strict() && !proprietary) { nvmtl_backend_refuse("NVMTL_BACKEND_STRICT=1 without NVMTL_BACKEND=nvidia-proprietary"); return -1; }
+    if (proprietary) {
+        const char *me = getprogname();
+        if (me && !strcmp(me, "WindowServer")) { nvmtl_backend_refuse("never in WindowServer"); return -1; }
+        if (nvmtl_vk_vendor() != 0x10de) { nvmtl_backend_refuse("the Metal device is not on an NVIDIA GPU"); return -1; }
+        const char *lib = getenv("NVMTL_ICD_LIB");
+        if (!lib || !*lib) { nvmtl_backend_refuse("NVMTL_ICD_LIB is not set (xnu-nvg libnvg_vulkan.dylib)"); return -1; }
+        if (access(lib, R_OK) != 0 || !nvmtl_code_path_allowed(lib)) { nvmtl_backend_refuse("NVMTL_ICD_LIB %s is not a loadable path", lib); return -1; }
+        if (strstr(lib, "nouveau") || strstr(lib, "libvulkan.")) { nvmtl_backend_refuse("NVMTL_ICD_LIB %s is NVK or a loader", lib); return -1; }
+        snprintf(nvmtl_backend.icd_path, sizeof nvmtl_backend.icd_path, "%s", lib);
+        g_lib = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
+        if (!g_lib) { nvmtl_backend_refuse("dlopen(%s): %s", lib, dlerror()); return -1; }
+        const char *(*identity)(void) = (const char *(*)(void))dlsym(g_lib, "nvg_backend_identity_v1");
+        const char *(*error)(void) = (const char *(*)(void))dlsym(g_lib, "nvg_backend_error_v1");
+        g_lib_owner_fn = (int (*)(const void *, const char **, uint64_t *))dlsym(g_lib, "nvg_backend_owner_v1");
+        PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vk_icdGetInstanceProcAddr");
+        VkResult (*negotiate)(uint32_t *) = (VkResult (*)(uint32_t *))dlsym(g_lib, "vk_icdNegotiateLoaderICDInterfaceVersion");
+        if (!identity || !error || !g_lib_owner_fn || !gipa || !negotiate) { nvmtl_backend_refuse("%s is not the xnu-nvg facade", lib); return -1; }
+        if (dlsym(g_lib, "vkGetInstanceProcAddr") || dlsym(g_lib, "nvmtl_nvk_stage_import") || dlsym(g_lib, "nvmtl_air_to_nir_v1")) {
+            nvmtl_backend_refuse("%s exports a loader or NVK entry point", lib); return -1; }
+        uint32_t iv = 5;
+        if (negotiate(&iv) != VK_SUCCESS) { nvmtl_backend_refuse("NVIDIA closure did not load: %s", error()); return -1; }
+        snprintf(nvmtl_backend.icd_identity, sizeof nvmtl_backend.icd_identity, "%s", identity());
+        pvkGetInstanceProcAddr = gipa;
+        char vid[1200];
+        nvlog("vk: backend nvidia-proprietary: %s (image %s), ICD interface %u - NVK, NAK, the loader and AIR-to-NIR are not opened",
+              lib, nvmtl_image_ident((const void *)gipa, vid, sizeof vid), iv);
+        nvlog("vk: backend identity %s", nvmtl_backend.icd_identity);
+    }
     if (!getenv("NVRM_FLUSH_TIMEOUT_MS")) {
         char budget[32]; snprintf(budget, sizeof budget, "%ld", nvmtl_gpu_wait_budget_ms());
         setenv("NVRM_FLUSH_TIMEOUT_MS", budget, 1);
@@ -1208,8 +1460,9 @@ static int nvmtl_vk_initialize(void)
        though RADV compiles them. GCN 1/2 have no 16-bit ALU and keep shaderFloat16 off: their half modules stay refused,
        which is what keeps ACO from compiling half arithmetic it cannot lower there. A value the user set wins. */
     if (nvmtl_vk_vendor() == 0x1002) setenv("radv_enable_float16_gfx8", "true", 0);
-    g_lib = dlopen(NVMTL_ICD_LIB, RTLD_NOW | RTLD_LOCAL);
-    if (g_lib) {
+    if (!proprietary) g_lib = dlopen(NVMTL_ICD_LIB, RTLD_NOW | RTLD_LOCAL);
+    if (proprietary) { /* opened above; nothing of the default chain */ }
+    else if (g_lib) {
         pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
         if (!pvkGetInstanceProcAddr)
             pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vk_icdGetInstanceProcAddr");
@@ -1244,7 +1497,9 @@ static int nvmtl_vk_initialize(void)
     } else {
         nvlog("vk: dlopen(%s): %s", NVMTL_ICD_LIB, dlerror());
     }
+    if (!pvkGetInstanceProcAddr && proprietary) { nvmtl_backend_refuse("no vk_icdGetInstanceProcAddr"); return -1; }
     if (!pvkGetInstanceProcAddr) {
+        atomic_fetch_add(&nvmtl_backend.loader_fallbacks, 1);
         if (!getenv("VK_ICD_FILENAMES")) setenv("VK_ICD_FILENAMES", NVMTL_ICD, 1);
         g_lib = dlopen(NVMTL_LOADER, RTLD_NOW | RTLD_LOCAL);
         if (!g_lib) { nvlog("vk: dlopen(%s): %s", NVMTL_LOADER, dlerror()); return -1; }
@@ -1271,6 +1526,25 @@ static int nvmtl_vk_initialize(void)
     nvlog("vk: pdev %u physical device(s) through this ICD (VkResult %d)", n, (int)er);
     VkPhysicalDevice pds[8]; if (n > 8) n = 8; pvkEnumeratePhysicalDevices(g_inst, &n, pds); g_pdev = pds[0];
     VkPhysicalDeviceProperties pp; pvkGetPhysicalDeviceProperties(g_pdev, &pp);
+    {
+        VkPhysicalDeviceIDProperties idp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+        VkPhysicalDeviceDriverProperties drv = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, &idp };
+        VkPhysicalDeviceProperties2 bp2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv };
+        PFN_vkGetPhysicalDeviceProperties2 gp2 = (PFN_vkGetPhysicalDeviceProperties2)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceProperties2");
+        if (gp2) gp2(g_pdev, &bp2);
+        nvmtl_backend.driver_id = drv.driverID; nvmtl_backend.vendor_id = pp.vendorID; nvmtl_backend.device_id = pp.deviceID;
+        nvmtl_backend.api_version = pp.apiVersion;
+        snprintf(nvmtl_backend.driver_name, sizeof nvmtl_backend.driver_name, "%s", drv.driverName);
+        snprintf(nvmtl_backend.driver_info, sizeof nvmtl_backend.driver_info, "%s", drv.driverInfo);
+        snprintf(nvmtl_backend.device_name, sizeof nvmtl_backend.device_name, "%s", pp.deviceName);
+        memcpy(nvmtl_backend.pipeline_cache_uuid, pp.pipelineCacheUUID, 16);
+        memcpy(nvmtl_backend.device_uuid, idp.deviceUUID, 16); memcpy(nvmtl_backend.driver_uuid, idp.driverUUID, 16);
+        nvlog("vk: driver %s (%s), driverID %u, %s %04x:%04x", drv.driverName, drv.driverInfo, (unsigned)drv.driverID, pp.deviceName, pp.vendorID, pp.deviceID);
+        if (proprietary && (!gp2 || drv.driverID != VK_DRIVER_ID_NVIDIA_PROPRIETARY || pp.vendorID != 0x10de)) {
+            nvmtl_backend_refuse("the device is not NVIDIA's proprietary driver (driverID %u, vendor %04x)", (unsigned)drv.driverID, pp.vendorID);
+            return -1;
+        }
+    }
     if (pp.vendorID == 0x10de) {
         g_cbuf_limit = pp.limits.maxUniformBufferRange < 65536u ? pp.limits.maxUniformBufferRange : 65536u;
         g_cbuf_alignment = pp.limits.minUniformBufferOffsetAlignment;
@@ -1320,10 +1594,23 @@ static int nvmtl_vk_initialize(void)
         if (props && pvkEnumerateDeviceExtensionProperties(g_pdev, NULL, &na, props) == VK_SUCCESS)
             for (uint32_t i = 0; i < na; i++)
                 for (int w = 0; w < 18; w++)
-                    if (!have[w] && !strcmp(props[i].extensionName, kWant[w])) { have[w] = 1; exts[next++] = kWant[w]; }
+                    if (!have[w] && !strcmp(props[i].extensionName, kWant[w])) {
+                        /* Stage 145: NVIDIA's driver dlopens libcuda.so.1 to make a device with acceleration structures or
+                           ray query (vkCreateDevice -> VK_ERROR_INITIALIZATION_FAILED without it). CUDA is not part of the
+                           xnu-nvg closure, so this backend does not offer Metal ray tracing: said in the log and the report,
+                           and supportsRaytracing answers NO. */
+                        if (proprietary && (w == 3 || w == 4 || w == 5)) continue;
+                        have[w] = 1; exts[next++] = kWant[w];
+                    }
         free(props);
     }
-    g_dlss_exts = nvmtl_dlss_device_exts(exts, &next);   // DLSS only: the two NVX extensions, when the files are installed and the device has them
+    if (proprietary) {
+        snprintf(nvmtl_backend.unsupported, sizeof nvmtl_backend.unsupported, "%s",
+                 "ray tracing (VK_KHR_acceleration_structure, VK_KHR_ray_query: NVIDIA's driver needs libcuda.so.1, outside the closure); "
+                 "DLSS/MetalFX through NGX (VK_NVX_binary_import needs libcuda.so.1)");
+        nvlog("vk: backend nvidia-proprietary: NOT offered - %s", nvmtl_backend.unsupported);
+    }
+    g_dlss_exts = proprietary ? 0 : nvmtl_dlss_device_exts(exts, &next);   // DLSS only: the two NVX extensions, when the files are installed and the device has them
     /* Single-sample rendering uses its fixed center; only MSAA needs this extension. */
     if (have[12]) {
         PFN_vkGetPhysicalDeviceProperties2 props2 = (PFN_vkGetPhysicalDeviceProperties2)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceProperties2");
@@ -1643,9 +1930,26 @@ static int nvmtl_vk_initialize(void)
         nvmtl_bg_priority_apply(&bg);
         if (bg.apply) nvlog("vk: a game is active: this client lowers its own channel group (interleave LOW, timeslice %lu us)", bg.timeslice_us); }
       if (gp.apply) nvlog("vk: Game Mode GPU priority: interleave HIGH, timeslice %lu us for this process", gp.timeslice_us); }
+    if (proprietary && getenv("NVMTL_BACKEND_DIAG") && !strcmp(getenv("NVMTL_BACKEND_DIAG"), "1")) nvmtl_backend_device_diag(g_pdev, &dci);
     VKCK(pvkCreateDevice(g_pdev, &dci, NULL, &g_dev), "vkCreateDevice");
     nvmtl_live_start(g_live_pre.raise_sw, g_live_pre.lower_sw, g_live_pre.is_game, g_live_pre.pinned);
     DEVICE_FNS(LOAD_D)
+    if (proprietary) {
+        pvk_real_CreateShaderModule = pvkCreateShaderModule; pvkCreateShaderModule = nvmtl_backend_CreateShaderModule;
+        pvk_real_CreateGraphicsPipelines = pvkCreateGraphicsPipelines; pvkCreateGraphicsPipelines = nvmtl_backend_CreateGraphicsPipelines;
+        pvk_real_CreateComputePipelines = pvkCreateComputePipelines; pvkCreateComputePipelines = nvmtl_backend_CreateComputePipelines;
+        pvk_real_QueueSubmit = pvkQueueSubmit; pvkQueueSubmit = nvmtl_backend_QueueSubmit;
+        pvk_real_WaitForFences = pvkWaitForFences; pvkWaitForFences = nvmtl_backend_WaitForFences;
+        nvmtl_backend_owner((void *)pvkGetDeviceProcAddr(g_dev, "vkCreateGraphicsPipelines"), nvmtl_backend.owner_create_graphics, sizeof nvmtl_backend.owner_create_graphics);
+        nvmtl_backend_owner((void *)pvkGetDeviceProcAddr(g_dev, "vkCreateComputePipelines"), nvmtl_backend.owner_create_compute, sizeof nvmtl_backend.owner_create_compute);
+        nvmtl_backend_owner((void *)pvkGetDeviceProcAddr(g_dev, "vkQueueSubmit"), nvmtl_backend.owner_queue_submit, sizeof nvmtl_backend.owner_queue_submit);
+        nvmtl_backend_owner((void *)pvk_real_CreateShaderModule, nvmtl_backend.owner_create_shader, sizeof nvmtl_backend.owner_create_shader);
+        nvlog("vk: backend owners: vkCreateGraphicsPipelines %s, vkCreateComputePipelines %s, vkQueueSubmit %s, vkCreateShaderModule %s, NVK hooks %d",
+              nvmtl_backend.owner_create_graphics, nvmtl_backend.owner_create_compute, nvmtl_backend.owner_queue_submit,
+              nvmtl_backend.owner_create_shader, nvmtl_backend_nvk_hooks());
+        if (nvmtl_backend_nvk_hooks() || strstr(nvmtl_backend.owner_queue_submit, "OUTSIDE") || strstr(nvmtl_backend.owner_create_graphics, "OUTSIDE")) {
+            nvmtl_backend_refuse("entry points outside the NVIDIA closure or NVK hooks present"); return -1; }
+    }
     g_storage_raw_create_view = pvkCreateImageView; pvkCreateImageView = nvmtl_storage_CreateImageView;
     g_storage_raw_destroy_image = pvkDestroyImage; pvkDestroyImage = nvmtl_storage_DestroyImage;
     if (g_pstat) { p_pstat_props = (PFN_vkGetPipelineExecutablePropertiesKHR)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineExecutablePropertiesKHR");
@@ -1745,6 +2049,7 @@ static int nvmtl_vk_initialize(void)
 
     atomic_store(&g_up_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
     g_state = 1;
+    nvmtl_backend.ready = 1;
     nvlog("vk: UP in this Metal process — \"%s\" api %u.%u.%u, queue family %u", g_name,
           VK_VERSION_MAJOR(pp.apiVersion), VK_VERSION_MINOR(pp.apiVersion), VK_VERSION_PATCH(pp.apiVersion), g_qfam);
     return 0;
@@ -7047,10 +7352,14 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
         nvlog("vk: compute pipeline REFUSED - the kernel indexes the bindless heap (set 2) and this device has none"); return -1; }
     memset(out, 0, sizeof *out);
     out->kept8[0] = nvmtl_kept8_of(cs, n); out->sb_unchecked = (uint32_t)g_compute_unchecked;
-    if (!(flags & 1) && ag[0]) {
+    if (!(flags & 8) && g_ssbo_align > 4) {
+        uint32_t km = 0;
+        if (!nvmtl_air_nir_kept_buffers((const uint32_t *)cs, n / 4, &km)) out->keptm = km;
+    }
+    if (!(flags & 1) && (ag[0] || out->keptm)) {
         if (!(out->ag_src = malloc(ag_srcn))) { nvlog("align guard: out of memory keeping a module's source - pipeline REFUSED"); return -1; }
         memcpy(out->ag_src, ag_src, ag_srcn); out->ag_srcn = ag_srcn; out->ag_mask = ag[0]; out->ag_req = ag[1] >= 8 ? ag[1] : 8;
-        atomic_fetch_add(&g_ag_guarded, 1);
+        if (ag[0]) atomic_fetch_add(&g_ag_guarded, 1);
     }
     if (!nvmtl_spirv_ok(cs, n, "compute module")) return -1;
     out->stex_hi[0] = nvmtl_spirv_stex_hi(cs, n);
@@ -7409,14 +7718,16 @@ static pthread_mutex_t g_ag_lock = PTHREAD_MUTEX_INITIALIZER;
 int nvmtl_air_nir_safe_build(const nvk_pipeline *base, nvk_pipeline *out);   // NVMTLAirNir.m
 static nvk_pipeline *nvmtl_align_guard_pick(nvk_cmdbuf *c, nvk_pipeline *p)
 {
-    if (!p->ag_mask) return p;
+    if (!p->ag_mask && !p->keptm) return p;
     const nvmtl_bindtable *t = (const nvmtl_bindtable *)c->table;
     const uint64_t m = (uint64_t)p->ag_req - 1;
-    int bad = -1; uint64_t at = 0;
+    int bad = -1, kept = 0; uint64_t at = 0;
     for (uint32_t b = 0; b < 32 && b < NVMTL_NBUF; b++) {
-        if (!(p->ag_mask & (1u << b))) continue;
         const nvmtl_slot *s = t ? &t->s[0][b] : NULL;
-        if (s && s->kind == NVMTL_SLOT_BUF && ((s->address + s->off) & m)) { bad = (int)b; at = s->address + s->off; break; }
+        if (!s || s->kind != NVMTL_SLOT_BUF) continue;
+        if ((p->ag_mask & (1u << b)) && ((s->address + s->off) & m)) { bad = (int)b; at = s->address + s->off; break; }
+        // a kept descriptor cannot hold this offset on this device: the buffer is read through its address instead
+        if ((p->keptm & (1u << b)) && !nvmtl_ssbo_offset_ok(s->off, p->kept8[0] >> b & 1)) { bad = (int)b; at = s->address + s->off; kept = 1; break; }
     }
     if (bad < 0) return p;
     pthread_mutex_lock(&g_ag_lock);
@@ -7427,9 +7738,12 @@ static nvk_pipeline *nvmtl_align_guard_pick(nvk_cmdbuf *c, nvk_pipeline *p)
         // and a SPIR-V road kernel without buffer robustness lowers every buffer to its address too (flag 8): a buffer
         // its lowering kept a descriptor cannot be bound at an offset nvmtl_ssbo_offset_ok refuses (null or the dummy)
         if (sp && (p->air_nir ? nvmtl_air_nir_safe_build(p, sp)
-                              : nvmtl_vk_compute_pipeline_create_g(p->ag_src, p->ag_srcn, 1u | (g_compute_unchecked ? 8u : 0u), sp))) { free(sp); sp = NULL; }
+                              : nvmtl_vk_compute_pipeline_create_g(p->ag_src, p->ag_srcn, 1u | ((g_compute_unchecked || p->keptm) ? 8u : 0u), sp))) { free(sp); sp = NULL; }
         p->ag_safe = sp;
-        nvlog("align guard: buffer %d bound at GPU address %#llx is not %u-aligned - %s", bad, (unsigned long long)at, p->ag_req,
+        if (kept) nvlog("align guard: buffer %d bound at offset %#llx, which a storage-buffer descriptor cannot hold here (alignment %u) - %s", bad,
+                        (unsigned long long)t->s[0][bad].off, g_ssbo_align,
+                        sp ? "this kernel now runs its module with every buffer read through its address on such bindings" : "that module FAILED - such dispatches are SKIPPED");
+        else nvlog("align guard: buffer %d bound at GPU address %#llx is not %u-aligned - %s", bad, (unsigned long long)at, p->ag_req,
               sp ? "this kernel now runs its SAFE module on such bindings (Apple runs a broken alignment promise exactly)" : "SAFE module FAILED - such dispatches are SKIPPED");
     }
     pthread_mutex_unlock(&g_ag_lock);
@@ -7500,6 +7814,7 @@ int nvmtl_vk_cmd_dispatch_sass(nvk_cmdbuf *c,
 
     if (!c || !c->cb || !sass || !sass_len) return -1;
     if (nvmtl_vk_vendor() != 0x10de) return -3;     /* NVIDIA machine code: the caller dispatches the SPIR-V instead */
+    if (nvmtl_backend_proprietary()) { atomic_fetch_add(&nvmtl_backend.sass_requests, 1); return -3; }   /* NVK's hook: never opened here */
     if (nparams > 16) { nvlog("sass dispatch: %u parameters is more than 16 — REFUSED", nparams); return -2; }
 
     if (!looked) {
@@ -9806,11 +10121,13 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     const uint32_t wseq = nvmtl_keep_on() ? nvmtl_wit_record(c) : 0;
     VkResult result = pvkEndCommandBuffer(c->cb);
     const uint64_t sB = nvmtl_perf_now();
-    if (result != VK_SUCCESS) { nvmtl_cmd_retire(c); nvmtl_image_grace_reap(); return -1; }
+    if (result != VK_SUCCESS) { nvlog_every("vk: vkEndCommandBuffer -> %d - the command buffer is not submitted", result);
+                                nvmtl_cmd_retire(c); nvmtl_image_grace_reap(); return -1; }
     VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; VkFence fence;
     result = pvkCreateFence(g_dev, &fci, NULL, &fence);
     const uint64_t sC = nvmtl_perf_now();
-    if (result != VK_SUCCESS) { nvmtl_cmd_retire(c); nvmtl_image_grace_reap(); return -1; }
+    if (result != VK_SUCCESS) { nvlog_every("vk: vkCreateFence -> %d - the command buffer is not submitted", result);
+                                nvmtl_cmd_retire(c); nvmtl_image_grace_reap(); return -1; }
     nvmtl_prologue *const pre = &f->pre;
     void *lost_hold[sizeof pre->hold / sizeof pre->hold[0]]; unsigned nlost = 0; int lost_redo = 0;   // see below
     pthread_mutex_lock(&nvmtl_submit_mutex);
