@@ -26,6 +26,8 @@ mod selection_merge;
 pub(in crate::native) use selection_merge::*;
 mod multi_exit;
 pub(in crate::native) use multi_exit::*;
+mod dedicated_exits;
+pub(in crate::native) use dedicated_exits::*;
 mod dispatch_state;
 pub(in crate::native) use dispatch_state::*;
 mod phi_util;

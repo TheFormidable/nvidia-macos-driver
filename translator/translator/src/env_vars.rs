@@ -143,6 +143,11 @@ pub const REGISTRY: &[EnvVar] = &[
             "measurement override: force in-loop merge convergence on every structured-plan attempt",
     },
     EnvVar {
+        name: "METAL2VULKAN_NO_DEDICATED_EXITS",
+        default: "off",
+        effect: "disable dedicated loop exits (LoopSimplify-style exit splitting) before the structured plan",
+    },
+    EnvVar {
         name: "METAL2VULKAN_NO_LATCH_TRAMPOLINE_FOLD",
         default: "off",
         effect: "measurement override: keep each do-while latch's private selection trampoline \
@@ -314,6 +319,9 @@ pub fn reloop_why() -> bool {
 }
 pub fn converge_inloop() -> bool {
     present("METAL2VULKAN_CONVERGE_INLOOP")
+}
+pub fn no_dedicated_exits() -> bool {
+    present("METAL2VULKAN_NO_DEDICATED_EXITS")
 }
 pub fn no_latch_trampoline_fold() -> bool {
     present("METAL2VULKAN_NO_LATCH_TRAMPOLINE_FOLD")

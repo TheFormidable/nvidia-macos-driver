@@ -165,6 +165,12 @@ pub(in crate::native) fn structured_plan(blocks: &[BodyBlock]) -> Option<Structu
     if let Some(plan) = structured_plan_divergent_exit(blocks) {
         return finalize_loop_role_switches(plan);
     }
+    // last: give every loop exit a block of its own and plan again (the second call finds nothing to split)
+    if !crate::env_vars::no_dedicated_exits() {
+        if let Some(dedicated) = dedicate_loop_exits(blocks) {
+            return structured_plan(&dedicated);
+        }
+    }
     None
 }
 
