@@ -215,6 +215,7 @@ static void nvmtl_alloc_failed(const char *what) {
 @end
 #import "NVMTLObjects.h"
 #import "NVMTLLibraryLoad.h"
+#include "nvmtl_nvg_core.h"     // NVGMetal's capability rules: what this GPU lacks is refused with nvg-core's reason
 void nvmtl_vendor_compile_airs(NSDictionary<NSString *, NSString *> *airs,
                                NSDictionary<NSString *, NSString *> *stages);
 void nvmtl_vendor_attach_sass(id device, id pipelineState, id function);
@@ -1482,6 +1483,7 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     return t;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+    if (d && nvmtl_nvg_refuse_texture(d)) return nil;   // ASTC/ETC/PVRTC, memoryless: refused with the reason (nvmtl_nvg_core.h)
     if (nvmtl_vk_init()) return nil;
     if (d.textureType == MTLTextureTypeTextureBuffer) {
         extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
