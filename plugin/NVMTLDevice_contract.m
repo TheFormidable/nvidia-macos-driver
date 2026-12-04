@@ -190,4 +190,27 @@ static MTLSize nvmtl_sparse_size(NSUInteger type, NSUInteger pixelFormat, NSUInt
 - (MTLSize)tileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 { return nvmtl_sparse_size(a0, a1, a2); }
 - (NSUInteger)sparseTileSizeInBytes { uint32_t g[3]; return (NSUInteger)nvmtl_sparse_tile_bytes(nvmtl_vk_sparse_granularity(VK_FORMAT_R8G8B8A8_UNORM, 0, 1, g) == 0); }
 - (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(NSInteger)pageSize { return [self sparseTileSizeInBytes]; }
+// Pixel regions to tile regions and back (nvg-core: outward grows a region to whole tiles, inward keeps the whole tiles inside it).
+// updateTextureMapping takes tile regions; these are how a caller gets them. Absent before, so a call raised an unrecognised selector.
+static void nvmtl_region_to_nvg(const MTLRegion *a, struct nvg_region *b) {
+    *b = (struct nvg_region){ { a->origin.x, a->origin.y, a->origin.z }, { a->size.width, a->size.height, a->size.depth } }; }
+static void nvmtl_region_from_nvg(const struct nvg_region *b, MTLRegion *a) {
+    *a = MTLRegionMake3D((NSUInteger)b->origin.x, (NSUInteger)b->origin.y, (NSUInteger)b->origin.z, (NSUInteger)b->size.width, (NSUInteger)b->size.height, (NSUInteger)b->size.depth); }
+- (void)convertSparsePixelRegions:(const MTLRegion [])pixelRegions toTileRegions:(MTLRegion [])tileRegions withTileSize:(MTLSize)tileSize
+                    alignmentMode:(MTLSparseTextureRegionAlignmentMode)mode numRegions:(NSUInteger)n {
+    const struct nvg_size ts = { tileSize.width, tileSize.height, tileSize.depth };
+    for (NSUInteger i = 0; pixelRegions && tileRegions && i < n; i++) {
+        struct nvg_region px, tl; nvmtl_region_to_nvg(&pixelRegions[i], &px);
+        nvg_convert_sparse_pixel_regions(&px, &tl, ts, mode == MTLSparseTextureRegionAlignmentModeInward ? NVG_MTL_ALIGN_INWARD : NVG_MTL_ALIGN_OUTWARD, 1);
+        nvmtl_region_from_nvg(&tl, &tileRegions[i]);
+    }
+}
+- (void)convertSparseTileRegions:(const MTLRegion [])tileRegions toPixelRegions:(MTLRegion [])pixelRegions withTileSize:(MTLSize)tileSize numRegions:(NSUInteger)n {
+    const struct nvg_size ts = { tileSize.width, tileSize.height, tileSize.depth };
+    for (NSUInteger i = 0; pixelRegions && tileRegions && i < n; i++) {
+        struct nvg_region tl, px; nvmtl_region_to_nvg(&tileRegions[i], &tl);
+        nvg_convert_sparse_tile_regions(&tl, &px, ts, 1);
+        nvmtl_region_from_nvg(&px, &pixelRegions[i]);
+    }
+}
 @end

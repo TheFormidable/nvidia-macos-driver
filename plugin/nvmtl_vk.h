@@ -264,11 +264,13 @@ int  nvmtl_vk_image_create_ms(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t b
 /* Sparse textures (NVMTL_SPARSE_TEXTURES=1). The image is made without memory; blocks are bound to a sparse heap's VkDeviceMemory. */
 typedef struct { uint32_t gran[3], first_tail, mips, layers, w, h; uint64_t tail_size, tail_offset, tail_stride; int single_tail, strict; } nvmtl_vk_sparse_info;
 typedef struct { uint32_t mip, layer, x, y, z, w, h, d; uint64_t mem_off; } nvmtl_vk_sparse_blk;
+/* an opaque bind of the image (a mip tail): [res_off, res_off + size) of the image to mem_off of the memory */
+typedef struct { uint64_t res_off, size, mem_off; } nvmtl_vk_sparse_opq;
 int  nvmtl_vk_sparse_textures_ok(void);
 uint64_t nvmtl_vk_timestamp_frequency(void);
 int  nvmtl_vk_image_create_sparse(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t mips, uint32_t layers, nvk_image *out);
 /* binds (mem != NULL) or unbinds (mem == NULL) the blocks, and the mip tail when tail_size_to_bind != 0 (at tail_mem_off); waits for the bind */
-int  nvmtl_vk_image_sparse_bind(nvk_image *img, void *mem, const nvmtl_vk_sparse_blk *blk, uint32_t n, uint64_t tail_mem_off, int bind_tail);
+int  nvmtl_vk_image_sparse_bind(nvk_image *img, void *mem, const nvmtl_vk_sparse_blk *blk, uint32_t n, const nvmtl_vk_sparse_opq *opq, uint32_t nopq);
 int  nvmtl_vk_ms_storage_ok(void);
 int  nvmtl_vk_sparse_granularity(uint32_t vkfmt, int is3d, uint32_t samples, uint32_t out[3]);   /* the device's sparse block shape, 0 on success */
 int  nvmtl_vk_cap_float32_filtering(void);   /* MTLDevice capability answers decided from the Vulkan bits (nvmtl_caps_query.h) */
