@@ -1408,7 +1408,11 @@ id nvmtl_sparse_heap_texture(NVMTLHeap *heap, MTLTextureDescriptor *d) {
     t->_ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)NVMTL_SINCE(10.15, NSUInteger, d.hazardTrackingMode, 0) << MTLResourceHazardTrackingModeShift) | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
     t->_fmt = d.pixelFormat;
     const uint32_t layers = d.textureType == MTLTextureType2DArray ? (uint32_t)d.arrayLength : 1u;
-    if (nvmtl_vk_image_create_sparse((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1), layers, &t->_i)) return nil;
+    const char *unsupported = NULL;
+    if (nvmtl_vk_image_create_sparse((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1), layers,
+                                     (d.usage & MTLTextureUsageRenderTarget) != 0, (d.usage & MTLTextureUsageShaderWrite) != 0, &t->_i, &unsupported)) {
+        if (unsupported) nvmtl_nvg_refusal("newTextureWithDescriptor:", unsupported);   // the GPU's own answer: UNSUPPORTED with the reason
+        return nil; }
     t->_q = nvmtl_device_queue(); t->_usage = d.usage; t->_stex = t->_i.storage == 1;
     nvmtl_texture_desc_swizzle(t, d);
     const nvmtl_vk_sparse_info *si = t->_i.sparse;

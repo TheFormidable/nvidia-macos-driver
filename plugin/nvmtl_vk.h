@@ -268,7 +268,11 @@ typedef struct { uint32_t mip, layer, x, y, z, w, h, d; uint64_t mem_off; } nvmt
 typedef struct { uint64_t res_off, size, mem_off; } nvmtl_vk_sparse_opq;
 int  nvmtl_vk_sparse_textures_ok(void);
 uint64_t nvmtl_vk_timestamp_frequency(void);
-int  nvmtl_vk_image_create_sparse(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t mips, uint32_t layers, nvk_image *out);
+/* render_target / shader_write: the Metal usage asked for (colour attachment / storage usage). *unsupported is set to a reason
+ * when the device reports no sparse residency for that format and usage (an honest UNSUPPORTED), and left NULL for any other
+ * failure. */
+int  nvmtl_vk_image_create_sparse(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t mips, uint32_t layers, int render_target, int shader_write,
+                                  nvk_image *out, const char **unsupported);
 /* binds (mem != NULL) or unbinds (mem == NULL) the blocks, and the mip tail when tail_size_to_bind != 0 (at tail_mem_off); waits for the bind */
 int  nvmtl_vk_image_sparse_bind(nvk_image *img, void *mem, const nvmtl_vk_sparse_blk *blk, uint32_t n, const nvmtl_vk_sparse_opq *opq, uint32_t nopq);
 int  nvmtl_vk_ms_storage_ok(void);
