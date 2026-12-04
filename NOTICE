@@ -26,6 +26,10 @@ Vulkan loader  The Khronos Vulkan-Loader v1.4.367 (commit aa6dee8385afe4b2cc0152
              Apache-2.0 (licenses/Vulkan-Loader-LICENSE.txt), https://github.com/KhronosGroup/Vulkan-Loader. Built against
              Vulkan-Headers v1.4.367 (commit 9fbc2a782ee3f8a4db64e7d991e23da75e893f44), Apache-2.0.
 
+nvg-core     plugin/nvgcore/ (nvg_core.h, nvg_rules.c, nvg_format_table.h) is a copy of metal/core/ of xnu-nvg
+             (https://github.com/TheFormidable/xnu-nvg, commit 6504353), NVGMetal's capability rules, Apache-2.0
+             (licenses/Vulkan-Loader-LICENSE.txt holds the licence text). Not relicensed.
+
 GSP firmware gsp_tu10x.bin, gsp_ga10x.bin and the matching ucode images are not part of this package. The installer
              (package/fw_fetch.sh) reads them, unmodified, from NVIDIA's own 620.70.06 Linux driver package downloaded
              to the user's Mac and checks each against a pinned SHA-256. They stay under NVIDIA's licence

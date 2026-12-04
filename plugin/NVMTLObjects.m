@@ -8285,6 +8285,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     @synchronized ([NVMTLCommandBuffer class]) { if (!_userDictionary) _userDictionary = [NSMutableDictionary new]; return _userDictionary; }
 }
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+    if (d && nvmtl_nvg_refuse_render_pass(d, "parallelRenderCommandEncoderWithDescriptor:")) return nil;   // as renderCommandEncoderWithDescriptor:
     nvmtl_g79_flush(self);
     NVMTLParallelRenderCommandEncoder *p = [NVMTLParallelRenderCommandEncoder new];
     _nEnc++;
@@ -8299,6 +8300,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     return p;
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+    if (d && nvmtl_nvg_refuse_render_pass(d, "renderCommandEncoderWithDescriptor:")) return nil;   // imageblocks and tile memory: refused with the reason (nvmtl_nvg_core.h)
     nvmtl_g79_flush(self);
     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
     _nEnc++;
