@@ -1130,6 +1130,12 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
     if (cache_type == NV_MEMORY_UNCACHED) opts |= kIOMapInhibitCache;
     else if (cache_type == NV_MEMORY_WRITECOMBINED) opts |= kIOMapWriteCombineCache;
     uint64_t mask = (nv_xnu_dma_bits >= 64) ? 0xFFFFFFFFFFFFF000ULL : ((1ULL << nv_xnu_dma_bits) - 1) & ~0xFFFULL;
+    // A page size above 4 KiB is RM's page size for the whole allocation (memmgrSetMemDescPageSize_GM107): with the huge
+    // attribute it asserts the first page is aligned to it and fails the allocation with NV_ERR_INVALID_OFFSET (nvidia-uvm's
+    // 2 MiB sysmem, uvm_rm_mem.c). Linux's buddy allocator hands out such pages naturally aligned; IOKit aligns a buffer to
+    // the lowest set bit of its physical mask, so clear the bits below the page size. No memory: nvidia-uvm retries 4 KiB.
+    // Only the huge sizes (2 MiB and up) carry that assert; 64 KiB big pages keep 4 KiB alignment as before.
+    if (pageSize >= (2ULL << 20) && !(pageSize & (pageSize - 1)) && pageSize <= (1ULL << 30)) mask &= ~(pageSize - 1);
     IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts, (mach_vm_size_t)bytes, mask);
     // the request's shape rides in the failure line: 1.14.5-1.14.7 reports logged hundreds of these (8100, 9800, 10240 KB)
     // after the boot-time allocation log had stopped, so no report said whether RM asked for contiguous memory
