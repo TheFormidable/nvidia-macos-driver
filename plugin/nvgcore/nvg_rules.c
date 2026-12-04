@@ -124,7 +124,7 @@ struct nvg_check nvg_check_texture(const struct nvg_texture_desc *d)
     }
     if (f->cls == NVG_FMT_DEPTH && (d->type == NVG_MTL_TEXTURE_3D || d->type == NVG_MTL_TEXTURE_BUFFER ||
                                     d->type == NVG_MTL_TEXTURE_1D || d->type == NVG_MTL_TEXTURE_1D_ARRAY))
-        return nvg_verdict_(NVG_INVALID, "depth and stencil nvg_format_rows need a 2D, cube or multisample texture type");
+        return nvg_verdict_(NVG_INVALID, "depth and stencil formats need a 2D, cube or multisample texture type");
 
     /* What the proprietary driver offers for the format (optimalTilingFeatures, RTX 5050, 620.70.06). */
     if ((d->usage & NVG_MTL_USAGE_SHADER_READ) && !(f->vk_features & NVG_VK_SAMPLED))
