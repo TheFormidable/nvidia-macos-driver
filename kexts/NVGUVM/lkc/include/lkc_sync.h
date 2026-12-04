@@ -26,6 +26,10 @@ unsigned int lkc_possible_cpus(void);
 void lkc_irq_off(void);
 void lkc_irq_on(void);
 bool lkc_in_interrupt(void);
+// lkc_hardirq_enter / _exit bracket a call into nvidia-uvm's interrupt top half (NVGUVM's interrupt path): interrupts
+// stay off between them and in_interrupt() is true, as in Linux's hard interrupt handler.
+void lkc_hardirq_enter(void);
+void lkc_hardirq_exit(void);
 #define preempt_disable() lkc_irq_off()
 #define preempt_enable() lkc_irq_on()
 #define preempt_enable_no_resched() lkc_irq_on()
@@ -266,20 +270,20 @@ void wake_up(wait_queue_head_t *q);
 #define wake_up_all(q) wake_up(q)
 #define wake_up_interruptible(q) wake_up(q)
 #define wake_up_interruptible_all(q) wake_up(q)
-// lkc_wait_prepare asserts a wait on the queue (under its lock, so no wake_up after it is lost); then either
-// lkc_wait_cancel withdraws it (the condition became true meanwhile) or lkc_wait_block blocks until a wake_up or the
-// deadline (0: none) and answers whether the deadline passed.
-void lkc_wait_prepare(wait_queue_head_t *q);
+// lkc_wait_prepare asserts a wait on the queue, ending at the deadline (absolute time; 0: none); a wake_up after it is
+// not lost. Then either lkc_wait_cancel withdraws it (the condition became true meanwhile) or lkc_wait_block blocks
+// until a wake_up or the deadline and answers whether the deadline passed.
+void lkc_wait_prepare(wait_queue_head_t *q, u64 deadline_abs);
 void lkc_wait_cancel(wait_queue_head_t *q);
-bool lkc_wait_block(wait_queue_head_t *q, u64 deadline_abs);
+bool lkc_wait_block(wait_queue_head_t *q);
 u64 lkc_deadline_after_jiffies(long timeout);
-#define wait_event(wq, cond) do { while (!(cond)) { lkc_wait_prepare(&(wq)); if (cond) { lkc_wait_cancel(&(wq)); break; } lkc_wait_block(&(wq), 0); } } while (0)
+#define wait_event(wq, cond) do { while (!(cond)) { lkc_wait_prepare(&(wq), 0); if (cond) { lkc_wait_cancel(&(wq)); break; } lkc_wait_block(&(wq)); } } while (0)
 #define wait_event_interruptible(wq, cond) ({ wait_event(wq, cond); 0; })
 #define wait_event_killable(wq, cond) ({ wait_event(wq, cond); 0; })
 #define wait_event_timeout(wq, cond, timeout) ({                                                                \
     long __ret = (timeout); u64 __dl = lkc_deadline_after_jiffies(__ret); bool __to = false;                      \
-    while (!(cond) && !__to) { lkc_wait_prepare(&(wq)); if (cond) { lkc_wait_cancel(&(wq)); break; }          \
-                               __to = lkc_wait_block(&(wq), __dl); }                                              \
+    while (!(cond) && !__to) { lkc_wait_prepare(&(wq), __dl); if (cond) { lkc_wait_cancel(&(wq)); break; }     \
+                               __to = lkc_wait_block(&(wq)); }                                                    \
     (cond) ? (__ret ? __ret : 1) : 0; })
 #define wait_event_interruptible_timeout(wq, cond, t) wait_event_timeout(wq, cond, t)
 void wake_up_bit(void *word, int bit);
@@ -309,17 +313,6 @@ int kthread_stop(struct task_struct *t);
 bool kthread_should_stop(void);
 #define set_cpus_allowed_ptr(t, m) 0
 #define kthread_bind(t, c) do { } while (0)
-
-// --- RCU: nvidia-uvm reads under rcu_read_lock only what writers publish with rcu_assign_pointer and free after
-// synchronize_rcu; lkc's grace period is a pass over every CPU, which no reader can span with interrupts off.
-#define rcu_read_lock() lkc_irq_off()
-#define rcu_read_unlock() lkc_irq_on()
-#define rcu_dereference(p) READ_ONCE(p)
-#define rcu_dereference_protected(p, c) (p)
-#define rcu_access_pointer(p) READ_ONCE(p)
-#define rcu_assign_pointer(p, v) smp_store_release(&(p), (v))
-#define RCU_INIT_POINTER(p, v) WRITE_ONCE((p), (v))
-void synchronize_rcu(void);
 
 // --- time ------------------------------------------------------------------------------------------------------------
 #define HZ 1000
@@ -373,6 +366,7 @@ void ktime_get_real_ts64(struct timespec64 *ts);
 void udelay(unsigned long us);
 void ndelay(unsigned long ns);
 void mdelay(unsigned long ms);
-void msleep(unsigned int ms);
+#define msleep(ms) lkc_msleep(ms)   // the BSD kernel has an msleep of its own
+void lkc_msleep(unsigned int ms);
 void usleep_range(unsigned long min_us, unsigned long max_us);
 #define fsleep(us) usleep_range((us), (us))

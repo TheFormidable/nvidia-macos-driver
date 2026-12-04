@@ -40,5 +40,25 @@ for f in "$@"; do
     n=$(grep -c ' error: ' "$OUT/log/$b.txt"); bad=$((bad + 1)); errs=$((errs + n)); printf 'FAIL  %-40s %5d errors\n' "$f" "$n"
   fi
 done
+# lkc's own sources, with the same flags
+for f in "$LKC"/*.c; do
+  b=lkc_$(basename "$f" .c)
+  if xcrun clang "${CFLAGS[@]}" -Wno-shadow -c "$f" -o "$OUT/obj/$b.o" > "$OUT/log/$b.txt" 2>&1; then
+    ok=$((ok + 1)); printf 'ok    %s\n' "lkc/$(basename "$f")"
+  else
+    n=$(grep -c ' error: ' "$OUT/log/$b.txt"); bad=$((bad + 1)); errs=$((errs + n)); printf 'FAIL  %-40s %5d errors\n' "lkc/$(basename "$f")" "$n"
+  fi
+done
+# lkc's IOKit side (C++, no lkc header)
+for f in "$LKC"/*.cpp; do
+  b=lkc_$(basename "$f" .cpp)
+  if xcrun clang++ -arch x86_64 -fapple-kext -mkernel -nostdinc -std=c++17 -fno-rtti -fno-exceptions -fno-builtin \
+       -fno-common -mmacosx-version-min=15.0 -O2 -g0 -I"$KHDR" -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
+       -Wall -c "$f" -o "$OUT/obj/$b.o" > "$OUT/log/$b.txt" 2>&1; then
+    ok=$((ok + 1)); printf 'ok    %s\n' "lkc/$(basename "$f")"
+  else
+    n=$(grep -c ' error: ' "$OUT/log/$b.txt"); bad=$((bad + 1)); errs=$((errs + n)); printf 'FAIL  %-40s %5d errors\n' "lkc/$(basename "$f")" "$n"
+  fi
+done
 echo "compiled $ok, failed $bad ($errs errors)"
 [ "$bad" = 0 ]

@@ -41,7 +41,7 @@ void *radix_tree_delete(struct radix_tree_root *root, unsigned long index);
 static inline int radix_tree_preload(gfp_t g) { return 0; }
 static inline void radix_tree_preload_end(void) { }
 static inline bool radix_tree_empty(const struct radix_tree_root *root) { return RB_EMPTY_ROOT(&root->lkc_map); }
-struct radix_tree_iter { unsigned long index; struct rb_node *lkc_node; void *lkc_item; };
+struct radix_tree_iter { unsigned long index; const struct radix_tree_root *lkc_root; };
 void **lkc_radix_iter_first(const struct radix_tree_root *root, struct radix_tree_iter *iter, unsigned long start);
 void **lkc_radix_iter_next(struct radix_tree_iter *iter);
 #define radix_tree_for_each_slot(slot, root, iter, start) \
@@ -163,3 +163,4 @@ bool cancel_delayed_work(struct delayed_work *dw);
 bool cancel_work_sync(struct work_struct *w);
 bool flush_work(struct work_struct *w);
 void flush_scheduled_work(void);
+void lkc_work_stop(void);   // NVGUVM's stop, after nvidia-uvm's exit

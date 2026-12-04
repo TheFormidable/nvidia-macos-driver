@@ -262,7 +262,9 @@ static inline phys_addr_t dma_to_phys(struct device *d, dma_addr_t a) { return a
 static inline u64 dma_get_mask(struct device *d) { return d->dma_mask; }
 static inline void dma_sync_single_for_cpu(struct device *d, dma_addr_t a, size_t s, enum dma_data_direction dir) { }
 static inline void dma_sync_single_for_device(struct device *d, dma_addr_t a, size_t s, enum dma_data_direction dir) { }
-static inline bool dma_is_direct_lkc(void) { return true; }
+// NVGUVM tells lkc, before nvidia-uvm starts, whether the GPU's bus addresses are physical addresses (NVRM's DMA
+// mode "none"). Only then does any DMA mapping succeed; otherwise each answers DMA_MAPPING_ERROR / NULL.
+void lkc_dma_init(bool direct);
 
 // scatterlists
 struct scatterlist { unsigned long page_link; unsigned int offset, length; dma_addr_t dma_address; unsigned int dma_length; };
@@ -325,9 +327,14 @@ struct mm_struct {
     atomic_t mm_count;
     struct task_struct *owner;
     unsigned long mmap_base, task_size;
-    // lkc
-    proc_t lkc_proc;
+    // lkc: one per process (lkc_mm_get), found by pid while the process uses nvidia-uvm
+    pid_t lkc_pid;
+    struct list_head lkc_link;
 };
+// The mm of process pid: the registered one, or a new one (mm_users 1, held by the registry). NULL without memory.
+struct mm_struct *lkc_mm_get(pid_t pid);
+// The process is gone: the registry drops its mm_users reference (the mm lives on while nvidia-uvm holds one).
+void lkc_mm_exit(struct mm_struct *mm);
 struct vm_operations_struct;
 struct vm_area_struct {
     unsigned long vm_start, vm_end;
@@ -406,6 +413,13 @@ struct file { void *private_data; const struct file_operations *f_op; struct add
 struct file_operations;
 struct file *fget(unsigned int fd);
 void fput(struct file *f);
+static inline struct file *get_file(struct file *f) { atomic_long_inc(&f->f_count); return f; }
+// NVGUVM's side: a struct file opened on a registered minor (its fops->open called; NULL and *err on failure; the
+// caller holds the one reference), and the per-process table that fget reads: fd is the number the process uses for
+// that file. The table holds its own reference; the last fput calls fops->release and frees the file.
+struct file *lkc_file_open(unsigned int minor, int *err);
+int lkc_fd_install(pid_t pid, int fd, struct file *f);
+void lkc_fd_remove(pid_t pid, int fd);
 #define file_inode(f) ((struct inode *)NULL)
 
 // memory cgroups, policies and migration: none on this platform
