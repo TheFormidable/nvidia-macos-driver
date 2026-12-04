@@ -338,11 +338,15 @@ void nvUvmInterfaceDeRegisterUvmEvents(void)
     WRITE_ONCE(nvguvm_events, NULL);
 }
 
-// --- not offered by NVRM -------------------------------------------------------------------------------------------------
-NV_STATUS nvUvmInterfaceAccessBitsBufAlloc(uvmGpuDeviceHandle device, UvmGpuAccessBitsBufferAlloc *p) { return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS nvUvmInterfaceAccessBitsBufFree(uvmGpuDeviceHandle device, UvmGpuAccessBitsBufferAlloc *p) { return NV_ERR_NOT_SUPPORTED; }
+// --- the access-bits buffer (table version 3): nvidia-uvm allocates it when it adds an Ada-or-later GPU ----------------
+NV_STATUS nvUvmInterfaceAccessBitsBufAlloc(uvmGpuDeviceHandle device, UvmGpuAccessBitsBufferAlloc *p)
+{ return OPS->access_bits_buffer_alloc((nvgpuDeviceHandle_t)device, p); }
+NV_STATUS nvUvmInterfaceAccessBitsBufFree(uvmGpuDeviceHandle device, UvmGpuAccessBitsBufferAlloc *p)
+{ return OPS->access_bits_buffer_free((nvgpuDeviceHandle_t)device, p); }
 NV_STATUS nvUvmInterfaceAccessBitsDump(uvmGpuDeviceHandle device, UvmGpuAccessBitsBufferAlloc *p, UVM_ACCESS_BITS_DUMP_MODE m)
-{ return NV_ERR_NOT_SUPPORTED; }
+{ return OPS->access_bits_dump((nvgpuDeviceHandle_t)device, p, m); }
+
+// --- not offered by NVRM -------------------------------------------------------------------------------------------------
 
 NV_STATUS nvUvmInterfacePagingChannelAllocate(uvmGpuDeviceHandle device, const UvmGpuPagingChannelAllocParams *allocParams,
                                               UvmGpuPagingChannelHandle *channel, UvmGpuPagingChannelInfo *channelInfo)

@@ -65,12 +65,13 @@ typedef struct UvmGpuNvlinkInfo_tag                 *nvgpuNvlinkInfo_t;
 typedef struct UvmGpuFaultInfo_tag                  *nvgpuFaultInfo_t;
 typedef struct UvmGpuAccessCntrInfo_tag             *nvgpuAccessCntrInfo_t;
 typedef struct UvmGpuAccessCntrConfig_tag            nvgpuAccessCntrConfig_t;
+typedef struct UvmGpuAccessBitsBufferAlloc_tag      *nvgpuAccessBitBufferAlloc_t;
 typedef enum   UvmPmaGpuMemoryType_tag               nvgpuGpuMemoryType_t;
 typedef NV_STATUS (*nvPmaEvictPagesCallback)(void *, NvU64, NvU64 *, NvU32, NvU64, NvU64, nvgpuGpuMemoryType_t);
 typedef NV_STATUS (*nvPmaEvictRangeCallback)(void *, NvU64, NvU64, nvgpuGpuMemoryType_t);
 #endif
 
-#define NVRM_UVM_ABI_VERSION 2u
+#define NVRM_UVM_ABI_VERSION 3u
 #ifndef NVRM_UVM_FN_OPS
 #define NVRM_UVM_FN_OPS      "nvUvmOps"
 #endif
@@ -83,7 +84,7 @@ enum {
     NVRM_UVM_SZ_EXTERNAL_MAPPING_INFO, NVRM_UVM_SZ_EXTERNAL_PHYS_ADDR_INFO, NVRM_UVM_SZ_CHANNEL_INSTANCE_INFO,
     NVRM_UVM_SZ_CHANNEL_RESOURCE_BIND_PARAMS, NVRM_UVM_SZ_P2P_CAPS_PARAMS, NVRM_UVM_SZ_PMA_ALLOCATION_OPTIONS,
     NVRM_UVM_SZ_PMA_STATISTICS, NVRM_UVM_SZ_FAULT_INFO, NVRM_UVM_SZ_ACCESS_CNTR_INFO, NVRM_UVM_SZ_ACCESS_CNTR_CONFIG,
-    NVRM_UVM_SZ_NVLINK_INFO,
+    NVRM_UVM_SZ_NVLINK_INFO, NVRM_UVM_SZ_ACCESS_BITS_BUFFER_ALLOC,
     NVRM_UVM_SZ_COUNT
 };
 
@@ -98,7 +99,8 @@ enum {
     sizeof(struct UvmGpuChannelInstanceInfo_tag), sizeof(struct UvmGpuChannelResourceBindParams_tag),                 \
     sizeof(struct UvmGpuP2PCapsParams_tag), sizeof(struct UvmPmaAllocationOptions_tag),                               \
     sizeof(struct UvmPmaStatistics_tag), sizeof(struct UvmGpuFaultInfo_tag), sizeof(struct UvmGpuAccessCntrInfo_tag), \
-    sizeof(struct UvmGpuAccessCntrConfig_tag), sizeof(struct UvmGpuNvlinkInfo_tag) }
+    sizeof(struct UvmGpuAccessCntrConfig_tag), sizeof(struct UvmGpuNvlinkInfo_tag),                                   \
+    sizeof(struct UvmGpuAccessBitsBufferAlloc_tag) }
 
 #define NVRM_UVM_PID_FIRST(...) (NvU32 pid, __VA_ARGS__)
 

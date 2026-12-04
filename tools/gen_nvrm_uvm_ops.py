@@ -7,9 +7,10 @@
 The list names the RM GPU operations that NVRM offers to the separate UVM kext (nvrm_uvm_abi.h), with each one's
 parameters exactly as NVIDIA declares them, minus the leading nvidia_stack_t. Only the operations in OFFERED are listed.
 Version 2 adds the fault-buffer, access-counter, NVLink-info, PMA-eviction and error-report operations, which NVRM can
-serve now that it routes the GPU interrupt to the UVM kext (nvrm_uvm.cpp). Still not offered: confidential computing
-(ccsl_*: no CC on this platform), the SR-IOV paging channels (no vGPU) and the access-bits buffer (only UVM's tests use
-it); the UVM kext answers NV_ERR_NOT_SUPPORTED for them.
+serve now that it routes the GPU interrupt to the UVM kext (nvrm_uvm.cpp). Version 3 adds the access-bits buffer:
+nvidia-uvm allocates it when it adds an Ada, Hopper, Blackwell or Rubin GPU (uvm_gpu.c parent_gpu_init_access_bits),
+so REGISTER_GPU needs it. Still not offered: confidential computing (ccsl_*: no CC on this platform) and the SR-IOV
+paging channels (no vGPU); the UVM kext answers NV_ERR_NOT_SUPPORTED for them.
 
   gen_nvrm_uvm_ops.py <open-gpu-kernel-modules tree> [--check]
 
@@ -37,6 +38,8 @@ OFFERED = [
     'init_access_cntr_info', 'destroy_access_cntr_info', 'enable_access_cntr', 'disable_access_cntr',
     'get_nvlink_info', 'p2p_object_create', 'p2p_object_destroy',
     'report_non_replayable_fault', 'report_fatal_error',
+    # version 3
+    'access_bits_buffer_alloc', 'access_bits_buffer_free', 'access_bits_dump',
 ]
 
 # Operations UVM calls with interrupts off (under its interrupts_lock spin lock): their entries do not take NVRM's sleep

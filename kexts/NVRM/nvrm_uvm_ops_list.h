@@ -70,3 +70,6 @@ NVRM_UVM_OP(p2p_object_create, NV_STATUS, (nvgpuDeviceHandle_t a0, nvgpuDeviceHa
 NVRM_UVM_OP(p2p_object_destroy, void, (nvgpuSessionHandle_t a0, NvHandle a1), (a0, a1))
 NVRM_UVM_OP(report_non_replayable_fault, NV_STATUS, (nvgpuDeviceHandle_t a0, const void *a1), (a0, a1))
 NVRM_UVM_OP(report_fatal_error, void, (NV_STATUS a0), (a0))
+NVRM_UVM_OP(access_bits_buffer_alloc, NV_STATUS, (nvgpuDeviceHandle_t a0, nvgpuAccessBitBufferAlloc_t a1), (a0, a1))
+NVRM_UVM_OP(access_bits_buffer_free, NV_STATUS, (nvgpuDeviceHandle_t a0, nvgpuAccessBitBufferAlloc_t a1), (a0, a1))
+NVRM_UVM_OP(access_bits_dump, NV_STATUS, (nvgpuDeviceHandle_t a0, nvgpuAccessBitBufferAlloc_t a1, UVM_ACCESS_BITS_DUMP_MODE a2), (a0, a1, a2))

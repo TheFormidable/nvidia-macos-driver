@@ -44,8 +44,11 @@ user = {n for m, n in ops if m == 'NVRM_UVM_USER_OP'}
 check(user == set(gen.USER_CLIENT), f'user-client operations {sorted(user)} differ from USER_CLIENT')
 isr = {n for m, n in ops if m == 'NVRM_UVM_ISR_OP'}
 check(isr == set(gen.ISR_OPS), f'ISR operations {sorted(isr)} differ from ISR_OPS')
-for banned in ('ccsl_encrypt', 'ccsl_context_init', 'paging_channel_allocate', 'access_bits_buffer_alloc'):
-    check(banned not in gen.OFFERED, f'{banned} is offered, but version 2 does not serve it')
+for banned in ('ccsl_encrypt', 'ccsl_context_init', 'paging_channel_allocate'):
+    check(banned not in gen.OFFERED, f'{banned} is offered, but NVRM does not serve it')
+# version 3: nvidia-uvm's add_gpu allocates the access-bits buffer on Ada and later (uvm_gpu.c)
+for needed in ('access_bits_buffer_alloc', 'access_bits_buffer_free', 'access_bits_dump'):
+    check(needed in gen.OFFERED, f'{needed} is not offered, but REGISTER_GPU needs it on Ada and later')
 for needed in ('init_fault_info', 'own_page_fault_intr', 'get_nvlink_info', 'pma_register_callbacks',
                'has_pending_non_replayable_faults', 'report_fatal_error'):
     check(needed in gen.OFFERED, f'{needed} is not offered; UVM cannot register a GPU without it')
