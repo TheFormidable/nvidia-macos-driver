@@ -49,6 +49,15 @@ for f in "$LKC"/*.c; do
     n=$(grep -c ' error: ' "$OUT/log/$b.txt"); bad=$((bad + 1)); errs=$((errs + n)); printf 'FAIL  %-40s %5d errors\n' "lkc/$(basename "$f")" "$n"
   fi
 done
+# NVGUVM's C side (nvidia-uvm's RM interface over NVRM's table), with the same flags and NVRM's table header
+for f in "$BASE"/kexts/NVGUVM/*.c; do
+  b=nvguvm_$(basename "$f" .c)
+  if xcrun clang "${CFLAGS[@]}" -I"$BASE/kexts/NVRM" -I"$BASE/kexts/NVGUVM" -c "$f" -o "$OUT/obj/$b.o" > "$OUT/log/$b.txt" 2>&1; then
+    ok=$((ok + 1)); printf 'ok    %s\n' "NVGUVM/$(basename "$f")"
+  else
+    n=$(grep -c ' error: ' "$OUT/log/$b.txt"); bad=$((bad + 1)); errs=$((errs + n)); printf 'FAIL  %-40s %5d errors\n' "NVGUVM/$(basename "$f")" "$n"
+  fi
+done
 # lkc's IOKit side (C++, no lkc header)
 for f in "$LKC"/*.cpp; do
   b=lkc_$(basename "$f" .cpp)
