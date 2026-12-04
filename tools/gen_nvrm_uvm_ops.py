@@ -5,9 +5,11 @@
 """Writes kexts/NVRM/nvrm_uvm_ops_list.h from NVIDIA's kernel-open/common/inc/rm-gpu-ops.h.
 
 The list names the RM GPU operations that NVRM offers to the separate UVM kext (nvrm_uvm_abi.h), with each one's
-parameters exactly as NVIDIA declares them, minus the leading nvidia_stack_t. Only the operations in OFFERED are listed:
-the fault, access-counter, confidential-computing, NVLink and SR-IOV paging operations need interrupt and platform work
-that NVRM does not do yet, and are not offered rather than offered half-working.
+parameters exactly as NVIDIA declares them, minus the leading nvidia_stack_t. Only the operations in OFFERED are listed.
+Version 2 adds the fault-buffer, access-counter, NVLink-info, PMA-eviction and error-report operations, which NVRM can
+serve now that it routes the GPU interrupt to the UVM kext (nvrm_uvm.cpp). Still not offered: confidential computing
+(ccsl_*: no CC on this platform), the SR-IOV paging channels (no vGPU) and the access-bits buffer (only UVM's tests use
+it); the UVM kext answers NV_ERR_NOT_SUPPORTED for them.
 
   gen_nvrm_uvm_ops.py <open-gpu-kernel-modules tree> [--check]
 
@@ -28,7 +30,19 @@ OFFERED = [
     'get_fb_info', 'get_ecc_info', 'set_page_directory', 'unset_page_directory',
     'get_external_alloc_ptes', 'get_external_alloc_phys_addrs',
     'retain_channel', 'bind_channel_resources', 'release_channel', 'stop_channel', 'get_channel_resource_ptes',
+    # version 2
+    'pma_register_callbacks', 'pma_unregister_callbacks', 'service_device_interrupts_rm',
+    'own_page_fault_intr', 'init_fault_info', 'destroy_fault_info', 'get_non_replayable_faults',
+    'flush_replayable_fault_buffer', 'toggle_prefetch_faults', 'has_pending_non_replayable_faults',
+    'init_access_cntr_info', 'destroy_access_cntr_info', 'enable_access_cntr', 'disable_access_cntr',
+    'get_nvlink_info', 'p2p_object_create', 'p2p_object_destroy',
+    'report_non_replayable_fault', 'report_fatal_error',
 ]
+
+# Operations UVM calls with interrupts off (under its interrupts_lock spin lock): their entries do not take NVRM's sleep
+# gate, which may block. RM wrote them for its interrupt path (Linux calls them with the ISR's preallocated stack): they
+# read the fault shadow buffer and take no RM lock. UVM stops calling them before NVRM suspends (its suspend event).
+ISR_OPS = {'has_pending_non_replayable_faults'}
 
 # The operations that take a handle of a user's RM client. NVRM checks that the client belongs to the process that asks
 # before it runs them (upstream UVM leaves its rmCtrlFd unchecked, NVIDIA bug 1624521).
@@ -42,7 +56,8 @@ HEADER = '''/*
  * Written by tools/gen_nvrm_uvm_ops.py from NVIDIA's kernel-open/common/inc/rm-gpu-ops.h (MIT) of %s; do not edit.
  * NVRM_UVM_OP(name, return type, (parameters), (arguments)): the RM GPU operation rm_gpu_ops_<name> without its stack
  * argument. NVRM_UVM_USER_OP is the same for an operation that names a user's RM client; its table entry takes the
- * calling process's pid first (nvrm_uvm_abi.h).
+ * calling process's pid first (nvrm_uvm_abi.h). NVRM_UVM_ISR_OP is an operation UVM calls with interrupts off: its
+ * entry does not take NVRM's sleep gate.
  * No include guard: the list is meant to be included once for each NVRM_UVM_OP definition.
  */
 
@@ -81,7 +96,7 @@ def render(tree):
         types = [strip_name(p) for p in params]
         decl = ', '.join(f'{t} a{i}' if not t.endswith('*') else f'{t}a{i}' for i, t in enumerate(types))
         args = ', '.join(f'a{i}' for i in range(len(types)))
-        macro = 'NVRM_UVM_USER_OP' if n in USER_CLIENT else 'NVRM_UVM_OP'
+        macro = 'NVRM_UVM_USER_OP' if n in USER_CLIENT else 'NVRM_UVM_ISR_OP' if n in ISR_OPS else 'NVRM_UVM_OP'
         lines.append(f'{macro}({n}, {ret}, ({decl}), ({args}))')
     return '\n'.join(lines) + '\n'
 

@@ -2662,6 +2662,8 @@ void NVRM::interruptOccurred(IOInterruptEventSource *src, int count)
     }
     NvU32 needBottomHalf = 0;
     nv_xnu_isr_threads[fIsrSlot] = current_thread();
+    // A UVM kext's top half, before rm_isr as on Linux; nothing but one atomic load when none registered its events.
+    const NvU32 uvmRmFaults = nvrm_uvm_interrupt(&fNv);
     NvBool handled = rm_isr(NULL, &fNv, &needBottomHalf);
     nv_xnu_isr_threads[fIsrSlot] = NULL;
     // Whatever rm_isr answered: a channel's semaphore release is in memory before its interrupt is raised, so a fence
@@ -2679,7 +2681,7 @@ void NVRM::interruptOccurred(IOInterruptEventSource *src, int count)
             IOLockWakeup(fBhLock, &fBh.pending, true);
             IOLockUnlock(fBhLock);
         } else nvrmRunBottomHalf(&fNv);
-    }
+    } else if (uvmRmFaults) nvrm_uvm_bh_unlocked(&fNv);   // Linux: the RM's own faults, serviced without the GPU lock
     nv_gate_leave(&fIrqGate);
 }
 
@@ -2833,6 +2835,8 @@ void NVRM::workQueueDown(uint32_t capMs)
 void NVRM::stop(IOService *provider)
 {
     nvrm_power_stop();
+    // A UVM kext above this NVRM was terminated first (NVRM is its provider): the GPU leaves the UVM table's list.
+    nvrm_uvm_gpu_stop(&fNv);
     // Before anything is torn down: it makes no RM call, and whoever sleeps in a fence wait is woken and leaves.
     // A GPU that stops while it is suspended (unplugged, or its driver terminated, during sleep or while its slot is
     // powered off) will not reach gpuResume() again, so the SUSPENDING it sent is answered here first: the fence wants
@@ -3124,6 +3128,7 @@ void NVRM::gpuSuspend()
     // NVKMS first: once it is suspended no thread is inside it, so none can hold gKmsLock while it waits at the RM
     // gate (closing the gate first deadlocked against an NVKMS ioctl calling into RM).
     nvkms_xnu_suspend(fNv.gpu_id);
+    nvrm_uvm_suspend();   // a UVM kext's suspend, while RM calls still work (Linux's nv_uvm_suspend); nothing without one
     const int busy = nv_xnu_pm_close(10000);
     if (busy) LOG("sleep #%u: %d RM call(s) still running after 10 s - suspending anyway", __atomic_load_n(&fPmCycles, __ATOMIC_ACQUIRE), busy);
     // nv_preempt_user_channels(): with every VRAM allocation preserved, user channels must be idle and stopped
@@ -3164,6 +3169,7 @@ void NVRM::gpuResume()
     OSCompareAndSwap(kGpuPmSuspended, ok ? kGpuPmRunning : kGpuPmLost, &fGpuPm);
     nvkms_xnu_resume(fNv.gpu_id, ok);
     nv_xnu_pm_open();   // also when lost: RM then answers the waiting calls with errors instead of leaving them blocked
+    nvrm_uvm_resume();  // a UVM kext's resume (Linux's nv_uvm_resume), now that RM calls are answered; nothing without one
     if (ok) gpuCapsPublish(true);
     if (ok) nvrm_power_resume();
     if (ok) nv_xnu_rc_resume(&fNv);
@@ -3594,7 +3600,7 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
     // The RM GPU operations for the separate UVM kext (nvrm_uvm_abi.h). Filling the table touches no hardware; each
     // operation takes the sleep gate itself.
     if (fn && fn->isEqualTo(NVRM_UVM_FN_OPS))
-        return nvrm_uvm_ops((struct NVRMUvmOps *)p1);
+        return nvrm_uvm_ops((struct NVRMUvmOps *)p1, &fNv);
     if (fn && fn->isEqualTo(NVRM_DISPLAY_PTRS_FN)) {
         NVRMDisplayPointers *ptrs = (NVRMDisplayPointers *)p1;
         if (!ptrs || ptrs->version != NVRM_DISPLAY_PTRS_ABI_VERSION) return kIOReturnBadArgument;

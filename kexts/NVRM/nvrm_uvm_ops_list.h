@@ -6,7 +6,8 @@
  * Written by tools/gen_nvrm_uvm_ops.py from NVIDIA's kernel-open/common/inc/rm-gpu-ops.h (MIT) of 620.70.06; do not edit.
  * NVRM_UVM_OP(name, return type, (parameters), (arguments)): the RM GPU operation rm_gpu_ops_<name> without its stack
  * argument. NVRM_UVM_USER_OP is the same for an operation that names a user's RM client; its table entry takes the
- * calling process's pid first (nvrm_uvm_abi.h).
+ * calling process's pid first (nvrm_uvm_abi.h). NVRM_UVM_ISR_OP is an operation UVM calls with interrupts off: its
+ * entry does not take NVRM's sleep gate.
  * No include guard: the list is meant to be included once for each NVRM_UVM_OP definition.
  */
 
@@ -50,3 +51,22 @@ NVRM_UVM_OP(bind_channel_resources, NV_STATUS, (void *a0, nvgpuChannelResourceBi
 NVRM_UVM_OP(release_channel, void, (void *a0), (a0))
 NVRM_UVM_OP(stop_channel, void, (void *a0, NvBool a1), (a0, a1))
 NVRM_UVM_OP(get_channel_resource_ptes, NV_STATUS, (nvgpuAddressSpaceHandle_t a0, NvP64 a1, NvU64 a2, NvU64 a3, nvgpuExternalMappingInfo_t a4), (a0, a1, a2, a3, a4))
+NVRM_UVM_OP(pma_register_callbacks, NV_STATUS, (void *a0, nvPmaEvictPagesCallback a1, nvPmaEvictRangeCallback a2, void *a3), (a0, a1, a2, a3))
+NVRM_UVM_OP(pma_unregister_callbacks, void, (void *a0), (a0))
+NVRM_UVM_OP(service_device_interrupts_rm, NV_STATUS, (nvgpuDeviceHandle_t a0), (a0))
+NVRM_UVM_OP(own_page_fault_intr, NV_STATUS, (nvgpuDeviceHandle_t a0, NvBool a1), (a0, a1))
+NVRM_UVM_OP(init_fault_info, NV_STATUS, (nvgpuDeviceHandle_t a0, nvgpuFaultInfo_t a1), (a0, a1))
+NVRM_UVM_OP(destroy_fault_info, NV_STATUS, (nvgpuDeviceHandle_t a0, nvgpuFaultInfo_t a1), (a0, a1))
+NVRM_UVM_OP(get_non_replayable_faults, NV_STATUS, (nvgpuFaultInfo_t a0, void *a1, NvU32 *a2), (a0, a1, a2))
+NVRM_UVM_OP(flush_replayable_fault_buffer, NV_STATUS, (nvgpuFaultInfo_t a0, NvBool a1), (a0, a1))
+NVRM_UVM_OP(toggle_prefetch_faults, NV_STATUS, (nvgpuFaultInfo_t a0, NvBool a1), (a0, a1))
+NVRM_UVM_ISR_OP(has_pending_non_replayable_faults, NV_STATUS, (nvgpuFaultInfo_t a0, NvBool *a1), (a0, a1))
+NVRM_UVM_OP(init_access_cntr_info, NV_STATUS, (nvgpuDeviceHandle_t a0, nvgpuAccessCntrInfo_t a1, NvU32 a2), (a0, a1, a2))
+NVRM_UVM_OP(destroy_access_cntr_info, NV_STATUS, (nvgpuDeviceHandle_t a0, nvgpuAccessCntrInfo_t a1), (a0, a1))
+NVRM_UVM_OP(enable_access_cntr, NV_STATUS, (nvgpuDeviceHandle_t a0, nvgpuAccessCntrInfo_t a1, const nvgpuAccessCntrConfig_t *a2), (a0, a1, a2))
+NVRM_UVM_OP(disable_access_cntr, NV_STATUS, (nvgpuDeviceHandle_t a0, nvgpuAccessCntrInfo_t a1), (a0, a1))
+NVRM_UVM_OP(get_nvlink_info, NV_STATUS, (nvgpuDeviceHandle_t a0, nvgpuNvlinkInfo_t a1), (a0, a1))
+NVRM_UVM_OP(p2p_object_create, NV_STATUS, (nvgpuDeviceHandle_t a0, nvgpuDeviceHandle_t a1, NvHandle *a2), (a0, a1, a2))
+NVRM_UVM_OP(p2p_object_destroy, void, (nvgpuSessionHandle_t a0, NvHandle a1), (a0, a1))
+NVRM_UVM_OP(report_non_replayable_fault, NV_STATUS, (nvgpuDeviceHandle_t a0, const void *a1), (a0, a1))
+NVRM_UVM_OP(report_fatal_error, void, (NV_STATUS a0), (a0))
