@@ -10,12 +10,14 @@
  *   - renderCommandEncoderWithDescriptor: and parallelRenderCommandEncoderWithDescriptor: imageblockSampleLength, tileWidth/tileHeight and threadgroupMemoryLength,
  *     which only tile memory gives. With NVMTL_TILE_SHADING=1 (the per-process, off by default tile-shading path of
  *     this plugin) tileWidth/Height and threadgroupMemoryLength go on to it as before; imageblocks are refused always.
- * Only these verdicts act here: nvg-core's other answers (usage against the driver's feature bits, sparse) are not
- * wired into this plugin. */
+ * Only these verdicts act here: nvg-core's usage checks against the driver's feature bits are not wired into this plugin.
+ * Its sparse page table (nvgcore/nvg_sparse.c) is: the sparse heap's tiles and mip tails go through nvmtl_nvg_sparse.h. */
 #ifndef NVMTL_NVG_CORE_H
 #define NVMTL_NVG_CORE_H
 #include "nvgcore/nvg_core.h"
 #include "nvgcore/nvg_rules.c"
+#include "nvgcore/nvg_sparse.c"
+#include "nvmtl_nvg_sparse.h"
 
 int nvmtl_tile_on(void);
 

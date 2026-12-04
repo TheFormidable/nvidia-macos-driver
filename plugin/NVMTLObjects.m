@@ -1774,9 +1774,10 @@ unsigned long long nvmtl_tex_objs_live(void) {
 }
 unsigned long long nvmtl_tex_objs_released(void) { return nvmtl_tex_objs_gone; }
 @implementation NVMTLTexture
-// sparse textures (NVMTL_SPARSE_TEXTURES=1): where the mip tail starts, how big it is, and whether unmapped tiles read as zero
-- (NSUInteger)firstMipmapInTail { const nvmtl_vk_sparse_info *si = _i.sparse; return si ? si->first_tail : 0; }
-- (NSUInteger)tailSizeInBytes { const nvmtl_vk_sparse_info *si = _i.sparse; return si ? (NSUInteger)si->tail_size : 0; }
+// sparse textures (NVMTL_SPARSE_TEXTURES=1): where the mip tail starts (the level count when there is none), how big it is, and
+// whether unmapped tiles read as zero
+- (NSUInteger)firstMipmapInTail { return _sparseT ? nvg_sparse_first_mip_in_tail(_sparseT) : 0; }
+- (NSUInteger)tailSizeInBytes { return _sparseT ? (NSUInteger)nvg_sparse_tail_size(_sparseT) : 0; }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
 - (MTLTextureSparseTier)sparseTextureTier { const nvmtl_vk_sparse_info *si = _i.sparse; return (MTLTextureSparseTier)(si ? nvmtl_sparse_tier(si->strict) : 0u); }   // macOS 26; the build targets 15
@@ -1848,12 +1849,8 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (!_parent && _bparkable && _backBuf && _i.img) nvmtl_bpark_put(_backBuf, &_i, _pkey);
     if (!_parent) { nvmtl_vk_image_dying_label(_label.UTF8String); nvmtl_vk_image_destroy(&_i); }
     if (_stTwin.img) nvmtl_vk_image_destroy(&_stTwin);
-    if (_sparseHeap) {   // a sparse texture's pages go back to its heap (the mapped blocks and the mip tail)
-        @synchronized (_sparseHeap) {
-            for (NSNumber *page in _sparseTiles.allValues) nvmtl_page_free(&_sparseHeap->_pool, page.unsignedIntValue);
-            for (uint32_t k = 0; k < _sparseTailPages; k++) nvmtl_page_free(&_sparseHeap->_pool, (uint32_t)_sparseTailFirst + k);
-            _sparseHeap->_used = (NSUInteger)_sparseHeap->_pool.used * NVMTL_SPARSE_BLOCK_BYTES;
-        }
+    if (_sparseHeap) {   // a sparse texture's pages go back to its heap (its mapped tiles and tails), with the VkImage gone
+        @synchronized (_sparseHeap) { nvg_sparse_texture_destroy(_sparseT); _sparseT = NULL; nvmtl_sparse_heap_used(_sparseHeap); }
     }
     if (_y422Surf) { CFRelease(_y422Surf); _y422Surf = NULL; }
     if (!_parent && _surfaceLinear.img) nvmtl_vk_image_destroy(&_surfaceLinear);   // before the VRAM it is bound to goes back
@@ -6431,7 +6428,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
 - (NSUInteger)allocatedSize { return _size; }
 - (void)dealloc { for (uint32_t k = 0; k < _npk; k++) nvmtl_vk_image_destroy(&_pk[k].img);
                   free(_pk); _pk = NULL; _npk = 0;
-                  nvmtl_vk_heap_destroy(&_hm); free(_fr); _fr = NULL; free(_poolBits); _poolBits = NULL;
+                  nvmtl_vk_heap_destroy(&_hm); free(_fr); _fr = NULL; nvg_sparse_heap_destroy(_nvgHeap); _nvgHeap = NULL;
                   for (uint32_t k = 0; k < _lzn; k++) nvmtl_vk_heap_destroy(&_lzm[k]);
                   free(_lzm); free(_lzb); free(_lzo); _lzm = NULL; _lzb = NULL; _lzo = NULL; _lzn = 0; }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt offset:(NSUInteger)off {
@@ -8720,11 +8717,11 @@ static void nvmtl_queue_make_capacity(NVMTLCommandQueue *q) {
 - (void)updateFence:(id<MTLFence>)fence {}
 - (void)waitForFence:(id<MTLFence>)fence {}
 - (void)updateTextureMapping:(id<MTLTexture>)texture mode:(MTLSparseTextureMappingMode)mode region:(MTLRegion)region mipLevel:(NSUInteger)mip slice:(NSUInteger)slice {
-    nvmtl_sparse_update(texture, mode, region, mip, slice);
+    nvmtl_sparse_update(texture, mode, &region, &mip, &slice, 1, "updateTextureMapping");
 }
 - (void)updateTextureMappings:(id<MTLTexture>)texture mode:(MTLSparseTextureMappingMode)mode regions:(const MTLRegion [])regions mipLevels:(const NSUInteger [])mips
                        slices:(const NSUInteger [])slices numRegions:(NSUInteger)n {
-    for (NSUInteger i = 0; i < n; i++) nvmtl_sparse_update(texture, mode, regions[i], mips[i], slices[i]);
+    nvmtl_sparse_update(texture, mode, regions, mips, slices, n, "updateTextureMappings");   // all the regions in one batch: all or nothing
 }
 // MTLMapIndirectBufferFormat: a count, then that many MTLMapIndirectArguments. Read when this is encoded, so it only works for a
 // buffer the CPU wrote (a GPU-written list is not carried).
@@ -8733,10 +8730,16 @@ static void nvmtl_queue_make_capacity(NVMTLCommandQueue *q) {
     if (!p || off + 4 > buffer.length) { nvlog("updateTextureMapping:indirectBuffer: the buffer is not CPU-readable - REFUSED"); return; }
     uint32_t n; memcpy(&n, p + off, 4);
     if ((uint64_t)n * sizeof(MTLMapIndirectArguments) + 4 > buffer.length - off) { nvlog("updateTextureMapping:indirectBuffer: %u mappings do not fit the buffer - REFUSED", n); return; }
+    if (!n) return;
+    MTLRegion *rg = calloc(n, sizeof *rg); NSUInteger *mp = calloc(n, sizeof *mp), *sl = calloc(n, sizeof *sl);
+    if (!rg || !mp || !sl) { free(rg); free(mp); free(sl); nvlog("updateTextureMapping:indirectBuffer: out of memory - REFUSED"); return; }
     for (uint32_t i = 0; i < n; i++) {
         MTLMapIndirectArguments a; memcpy(&a, p + off + 4 + (size_t)i * sizeof a, sizeof a);
-        nvmtl_sparse_update(texture, mode, MTLRegionMake3D(a.regionOriginX, a.regionOriginY, a.regionOriginZ, a.regionSizeWidth, a.regionSizeHeight, a.regionSizeDepth), a.mipMapLevel, a.sliceId);
+        rg[i] = MTLRegionMake3D(a.regionOriginX, a.regionOriginY, a.regionOriginZ, a.regionSizeWidth, a.regionSizeHeight, a.regionSizeDepth);
+        mp[i] = a.mipMapLevel; sl[i] = a.sliceId;
     }
+    nvmtl_sparse_update(texture, mode, rg, mp, sl, n, "updateTextureMapping:indirectBuffer");
+    free(rg); free(mp); free(sl);
 }
 @end
 @implementation NVMTLEvent

@@ -109,12 +109,14 @@ struct nvg_sparse_layout {
 };
 /* One bind for vkQueueBindSparse. An image bind (tail == 0) is a VkSparseImageMemoryBind of one tile, clipped to the
  * mip level; a tail bind is a VkSparseMemoryBind over [resource_offset, resource_offset + size). page is the first
- * heap page (memoryOffset = page * NVG_SPARSE_PAGE), or NVG_NO_PAGE to unbind. */
+ * heap page (memoryOffset = page * NVG_SPARSE_PAGE), or NVG_NO_PAGE to unbind. prev_page is the page the tile
+ * held before the call (NVG_NO_PAGE for a map): nvg_sparse_revert() needs it to undo an unbind. */
 struct nvg_sparse_bind {
     int tail;
     uint32_t mip, layer, x, y, z, w, h, d;
     uint64_t resource_offset, size;
     uint32_t page;
+    uint32_t prev_page;
 };
 struct nvg_sparse_texture;
 /* Returns NULL with *why set when the layout is malformed (granularity 0, tail outside the image...). */
@@ -133,6 +135,11 @@ struct nvg_size nvg_sparse_mip_tiles(const struct nvg_sparse_texture *t, uint32_
 struct nvg_check nvg_sparse_update(struct nvg_sparse_texture *t, uint32_t mode, const struct nvg_region *regions,
                                    const uint32_t *mips, const uint32_t *slices, size_t n,
                                    struct nvg_sparse_bind *out, size_t cap, size_t *n_out);
+/* Undoes binds that nvg_sparse_update() or nvg_sparse_texture_release() returned and the caller could not submit:
+ * a mapped tile gives its page back and is unmapped again, an unmapped tile takes its previous page back. Call it
+ * before anything else allocates from the heap (under the same lock). Returns how many binds could not be undone
+ * because their previous page is no longer free (0 when used as described). */
+size_t nvg_sparse_revert(struct nvg_sparse_texture *t, const struct nvg_sparse_bind *b, size_t n);
 /* Is this tile mapped (for tests and for residency queries)? */
 int nvg_sparse_is_mapped(const struct nvg_sparse_texture *t, uint32_t mip, uint32_t slice, uint32_t tx, uint32_t ty, uint32_t tz);
 /* Every currently mapped tile and tail as unbinds, and their pages returned to the heap. */

@@ -485,9 +485,11 @@ int nvmtl_y422_blit_refused(id tex, const char *what);
 int nvmtl_tile_on(void);
 #define NVMTL_TILE_TEXTURE_BASE 120u   /* the translator's TILE_TEXTURE_BASE: attachment A is texture 120 + A */
 id nvmtl_tile_compute_pipeline(NVMTLRenderPipelineState *tp, uint32_t tw, uint32_t th, NSString **why);
-// sparse textures and heaps (NVMTL_SPARSE_TEXTURES=1)
-@interface NVMTLHeap () { @public BOOL _sparse; nvmtl_page_pool _pool; uint64_t *_poolBits; } @end
-@interface NVMTLTexture () { @public NVMTLHeap *_sparseHeap; NSMutableDictionary *_sparseTiles; int _sparseTailFirst; uint32_t _sparseTailPages; } @end
+// sparse textures and heaps (NVMTL_SPARSE_TEXTURES=1): nvg-core's page table (nvmtl_nvg_sparse.h) says which heap page each tile holds
+struct nvg_sparse_heap; struct nvg_sparse_texture;
+@interface NVMTLHeap () { @public BOOL _sparse; struct nvg_sparse_heap *_nvgHeap; } @end
+@interface NVMTLTexture () { @public NVMTLHeap *_sparseHeap; struct nvg_sparse_texture *_sparseT; } @end
 @interface NVMTLResourceStateCommandEncoder : NSObject <MTLResourceStateCommandEncoder> { @public NVMTLCommandBuffer *_cb; NSString *_label; } @end
 id nvmtl_sparse_heap_texture(NVMTLHeap *heap, MTLTextureDescriptor *d);
-void nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, MTLRegion region, NSUInteger mip, NSUInteger slice);
+void nvmtl_sparse_heap_used(NVMTLHeap *heap);   // usedSize: the pages nvg-core has handed out
+void nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, const MTLRegion *regions, const NSUInteger *mips, const NSUInteger *slices, NSUInteger n, const char *selector);

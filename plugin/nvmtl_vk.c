@@ -2309,6 +2309,10 @@ static int nvmtl_vk_sparse_on(void)
 #define NVMTL_SPARSE_OK            0
 #define NVMTL_SPARSE_NOT_SUBMITTED 1
 #define NVMTL_SPARSE_FAILED        2
+#ifdef NVMTL_NVG_SPARSE_H   // the plugin's translation unit: nvmtl_nvg_sparse.h reads these outcomes by value
+_Static_assert(NVMTL_SPARSE_OK == NVMTL_NVG_BIND_OK && NVMTL_SPARSE_NOT_SUBMITTED == NVMTL_NVG_BIND_NOT_SUBMITTED && NVMTL_SPARSE_FAILED == NVMTL_NVG_BIND_FAILED,
+               "nvmtl_nvg_sparse.h's bind outcomes are nvmtl_vk_image_sparse_bind's");
+#endif
 static int nvmtl_vk_sparse_bind(VkBuffer b, int unbind_first, VkDeviceMemory mem, VkDeviceSize size)
 {
     VkSparseMemoryBind mb[2]; uint32_t n = 0;
@@ -3126,18 +3130,39 @@ int nvmtl_vk_sparse_textures_ok(void) { return g_sparse_img; }
 // ticks per second of the GPU timestamps (0 when the device has none); queried once the device exists
 uint64_t nvmtl_vk_timestamp_frequency(void) { return nvmtl_vk_init() ? 0 : nvmtl_ts_frequency((double)g_lim.timestampPeriod, g_timestamp_bits); }
 // A 2D (array) image whose memory is bound block by block. Its requirements say where the mip tail starts.
-int nvmtl_vk_image_create_sparse(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t mips, uint32_t layers, nvk_image *out)
+// Its usage is what the Metal descriptor asked for (sampled and transfer always; colour attachment for a render target, storage
+// for shader write), not every usage at once: sparse residency is offered per format AND usage, and the device is asked
+// first, so a combination it does not offer is refused with its answer instead of a bare vkCreateImage failure.
+int nvmtl_vk_image_create_sparse(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t mips, uint32_t layers, int render_target, int shader_write,
+                                 nvk_image *out, const char **unsupported)
 {
-    memset(out, 0, sizeof *out);
+    memset(out, 0, sizeof *out); if (unsupported) *unsupported = NULL;
     if (!g_sparse_img || nvmtl_vk_init() || !w || !h || !layers) return -1;
     if (!mips) mips = 1;
-    const uint32_t storage = nvmtl_vk_format_is_storage(vkfmt) ? 1u : 0u;
-    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT, VK_IMAGE_TYPE_2D, (VkFormat)vkfmt,
-        { w, h, 1 }, mips, layers, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0u),
-        VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
+    const uint32_t storage = shader_write && nvmtl_vk_format_is_storage(vkfmt) ? 1u : 0u;
+    const VkImageCreateFlags flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                    (render_target ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u) | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0u);
+    if (shader_write && !storage) { if (unsupported) *unsupported = "sparse texture: shader write on a pixel format without storage image support"; return -1; }
+    {   PFN_vkGetPhysicalDeviceImageFormatProperties gip = (PFN_vkGetPhysicalDeviceImageFormatProperties)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceImageFormatProperties");
+        PFN_vkGetPhysicalDeviceSparseImageFormatProperties gsp = (PFN_vkGetPhysicalDeviceSparseImageFormatProperties)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceSparseImageFormatProperties");
+        VkImageFormatProperties ip; memset(&ip, 0, sizeof ip);
+        const VkResult ir = gip ? gip(g_pdev, (VkFormat)vkfmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, flags, &ip) : VK_ERROR_FEATURE_NOT_PRESENT;
+        uint32_t nsp = 0; if (gsp) gsp(g_pdev, (VkFormat)vkfmt, VK_IMAGE_TYPE_2D, VK_SAMPLE_COUNT_1_BIT, usage, VK_IMAGE_TILING_OPTIMAL, &nsp, NULL);
+        nvlog("sparse image %ux%u format %u usage 0x%x: vkGetPhysicalDeviceImageFormatProperties -> %d (max %ux%u, %u levels, %u layers), %u sparse format propert%s",
+              w, h, vkfmt, (unsigned)usage, ir, ip.maxExtent.width, ip.maxExtent.height, ip.maxMipLevels, ip.maxArrayLayers, nsp, nsp == 1 ? "y" : "ies");
+        if (ir != VK_SUCCESS || !nsp) {
+            if (unsupported) *unsupported = render_target ? "sparse texture: the GPU offers no sparse residency for this pixel format as a render target"
+                                                          : "sparse texture: the GPU offers no sparse residency for this pixel format and usage";
+            return -1; }
+        if (w > ip.maxExtent.width || h > ip.maxExtent.height || mips > ip.maxMipLevels || layers > ip.maxArrayLayers) {
+            if (unsupported) *unsupported = "sparse texture: larger than the GPU allows for a sparse image of this pixel format"; return -1; }
+    }
+    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, flags, VK_IMAGE_TYPE_2D, (VkFormat)vkfmt,
+        { w, h, 1 }, mips, layers, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, usage, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
     VkImage img = VK_NULL_HANDLE;
-    if (pvkCreateImage(g_dev, &ici, NULL, &img) != VK_SUCCESS) { nvlog("sparse image %ux%u format %u: vkCreateImage refused it", w, h, vkfmt); return -1; }
+    const VkResult cr = pvkCreateImage(g_dev, &ici, NULL, &img);
+    if (cr != VK_SUCCESS) { nvlog("sparse image %ux%u format %u usage 0x%x: vkCreateImage refused it (%d) although the device offers it", w, h, vkfmt, (unsigned)usage, cr); return -1; }
     uint32_t nreq = 0; pvkGetImageSparseMemoryRequirements(g_dev, img, &nreq, NULL);
     VkSparseImageMemoryRequirements req[8]; if (nreq > 8) nreq = 8;
     pvkGetImageSparseMemoryRequirements(g_dev, img, &nreq, req);
@@ -3162,42 +3187,40 @@ int nvmtl_vk_image_create_sparse(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_
     nvlog("sparse image: %ux%u format %u, %u level(s), block %ux%u, mip tail from level %u (%llu bytes)", w, h, vkfmt, mips, si->gran[0], si->gran[1], si->first_tail, (unsigned long long)si->tail_size);
     return 0;
 }
-// One batch of binds, waited for. An unbind drains the queue first, as the buffer path does: NVK applies sparse binds on the CPU at
-// submission, and an unbind would pull pages from under work still running. A failed bind leaves the queue lost (see
-// nvmtl_vk_sparse_bind); the caller is told and nothing is retried.
-int nvmtl_vk_image_sparse_bind(nvk_image *img, void *mem, const nvmtl_vk_sparse_blk *blk, uint32_t n, uint64_t tail_mem_off, int bind_tail)
+// One batch of binds in one vkQueueBindSparse, waited for: tile blocks and opaque ranges (mip tails, one per layer
+// unless the format has a single tail), all to `mem` or all unbound (mem NULL). An unbind drains the queue first, as the
+// buffer path does: NVK applies sparse binds on the CPU at submission, and an unbind would pull pages from under work
+// still running. A failed bind leaves the queue lost (see nvmtl_vk_sparse_bind); the caller is told and nothing is retried.
+int nvmtl_vk_image_sparse_bind(nvk_image *img, void *mem, const nvmtl_vk_sparse_blk *blk, uint32_t n, const nvmtl_vk_sparse_opq *opq, uint32_t nopq)
 {
     nvmtl_vk_sparse_info *si = img ? (nvmtl_vk_sparse_info *)img->sparse : NULL;
-    if (!si || !img->img || g_state != 1 || (!n && !bind_tail) || n > 4096) return NVMTL_SPARSE_NOT_SUBMITTED;
-    VkSparseImageMemoryBind *mb = calloc(n ? n : 1, sizeof *mb); VkSparseMemoryBind tb;
-    if (!mb) return NVMTL_SPARSE_NOT_SUBMITTED;
+    if (!si || !img->img || g_state != 1 || (!n && !nopq) || n > 65536 || nopq > 2048) return NVMTL_SPARSE_NOT_SUBMITTED;
+    VkSparseImageMemoryBind *mb = calloc(n ? n : 1, sizeof *mb); VkSparseMemoryBind *tb = calloc(nopq ? nopq : 1, sizeof *tb);
+    if (!mb || !tb) { free(mb); free(tb); return NVMTL_SPARSE_NOT_SUBMITTED; }
     for (uint32_t i = 0; i < n; i++)
         mb[i] = (VkSparseImageMemoryBind){ { VK_IMAGE_ASPECT_COLOR_BIT, blk[i].mip, blk[i].layer }, { (int32_t)blk[i].x, (int32_t)blk[i].y, (int32_t)blk[i].z },
                                            { blk[i].w, blk[i].h, blk[i].d }, (VkDeviceMemory)mem, mem ? blk[i].mem_off : 0, 0 };
+    for (uint32_t i = 0; i < nopq; i++) tb[i] = (VkSparseMemoryBind){ opq[i].res_off, opq[i].size, (VkDeviceMemory)mem, mem ? opq[i].mem_off : 0, 0 };
     VkSparseImageMemoryBindInfo ibi = { (VkImage)img->img, n, mb };
-    VkSparseImageOpaqueMemoryBindInfo obi = { (VkImage)img->img, 0, &tb };
-    if (bind_tail) {
-        if (si->single_tail) { tb = (VkSparseMemoryBind){ si->tail_offset, si->tail_size, (VkDeviceMemory)mem, mem ? tail_mem_off : 0, 0 }; obi.bindCount = 1; }
-        else { free(mb); nvlog("sparse image: a per-layer mip tail is not carried"); return NVMTL_SPARSE_NOT_SUBMITTED; }
-    }
-    VkBindSparseInfo bsi = { VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, NULL, 0, NULL, 0, NULL, bind_tail ? 1u : 0u, bind_tail ? &obi : NULL, n ? 1u : 0u, n ? &ibi : NULL, 0, NULL };
+    VkSparseImageOpaqueMemoryBindInfo obi = { (VkImage)img->img, nopq, tb };
+    VkBindSparseInfo bsi = { VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, NULL, 0, NULL, 0, NULL, nopq ? 1u : 0u, nopq ? &obi : NULL, n ? 1u : 0u, n ? &ibi : NULL, 0, NULL };
     VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 }; VkFence f = VK_NULL_HANDLE;
-    if (pvkCreateFence(g_dev, &fci, NULL, &f) != VK_SUCCESS) { free(mb); return NVMTL_SPARSE_NOT_SUBMITTED; }
+    if (pvkCreateFence(g_dev, &fci, NULL, &f) != VK_SUCCESS) { free(mb); free(tb); return NVMTL_SPARSE_NOT_SUBMITTED; }
     pthread_mutex_lock(&nvmtl_submit_mutex);
     if (!mem) {   // an unbind: drain first
         VkFence d = VK_NULL_HANDLE; VkResult dr = pvkCreateFence(g_dev, &fci, NULL, &d);
         if (dr == VK_SUCCESS) dr = pvkQueueSubmit(g_queue, 0, NULL, d);
         if (dr == VK_SUCCESS) dr = pvkWaitForFences(g_dev, 1, &d, VK_TRUE, 2000000000ull);
         if (d) pvkDestroyFence(g_dev, d, NULL);
-        if (dr != VK_SUCCESS) { pthread_mutex_unlock(&nvmtl_submit_mutex); pvkDestroyFence(g_dev, f, NULL); free(mb); nvlog("sparse image: the queue did not drain before an unbind (%d) - nothing changed", dr); return NVMTL_SPARSE_NOT_SUBMITTED; }
+        if (dr != VK_SUCCESS) { pthread_mutex_unlock(&nvmtl_submit_mutex); pvkDestroyFence(g_dev, f, NULL); free(mb); free(tb); nvlog("sparse image: the queue did not drain before an unbind (%d) - nothing changed", dr); return NVMTL_SPARSE_NOT_SUBMITTED; }
     }
     VkResult r = pvkQueueBindSparse(g_queue, 1, &bsi, f);
     pthread_mutex_unlock(&nvmtl_submit_mutex);
     int outcome = NVMTL_SPARSE_OK;
     if (r != VK_SUCCESS) outcome = NVMTL_SPARSE_FAILED;
     else { r = pvkWaitForFences(g_dev, 1, &f, VK_TRUE, 5000000000ull); if (r != VK_SUCCESS) outcome = NVMTL_SPARSE_FAILED; }
-    if (outcome != NVMTL_SPARSE_OK) nvlog("sparse image: vkQueueBindSparse(%u block(s)%s, %s) -> %d: the bound state is indeterminate", n, bind_tail ? " + mip tail" : "", mem ? "bind" : "unbind", r);
-    pvkDestroyFence(g_dev, f, NULL); free(mb);
+    if (outcome != NVMTL_SPARSE_OK) nvlog("sparse image: vkQueueBindSparse(%u block(s), %u tail range(s), %s) -> %d: the bound state is indeterminate", n, nopq, mem ? "bind" : "unbind", r);
+    pvkDestroyFence(g_dev, f, NULL); free(mb); free(tb);
     return outcome;
 }
 // The texel shape of one sparse block for a format / dimensionality / sample count, as the device reports it. 0 on success.
