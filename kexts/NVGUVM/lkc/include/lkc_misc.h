@@ -53,8 +53,8 @@ void **lkc_radix_iter_next(struct radix_tree_iter *iter);
 // --- character device, inodes, address spaces ------------------------------------------------------------------------
 #define MINORBITS 20
 #define MINORMASK ((1u << MINORBITS) - 1)
-#define MAJOR(dev) ((unsigned int)((dev) >> MINORBITS))
-#define MINOR(dev) ((unsigned int)((dev) & MINORMASK))
+#define MAJOR(dev) ((unsigned int)(dev) >> MINORBITS)
+#define MINOR(dev) ((unsigned int)(dev) & MINORMASK)
 #define MKDEV(ma, mi) (((ma) << MINORBITS) | (mi))
 struct address_space_operations;
 struct address_space { struct inode *host; const struct address_space_operations *a_ops; void *private_data; };

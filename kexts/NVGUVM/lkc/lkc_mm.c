@@ -465,12 +465,13 @@ struct mm_struct *lkc_mm_get(pid_t pid)
     struct mm_struct *mm;
     mutex_lock(&lkc_mms_lock);
     list_for_each_entry(mm, &lkc_mms, lkc_link) {
-        if (mm->lkc_pid == pid) { mutex_unlock(&lkc_mms_lock); return mm; }
+        // one whose last user is leaving (mm_users 0, mmput about to unlink it) is not handed out again
+        if (mm->lkc_pid == pid && mmget_not_zero(mm)) { mutex_unlock(&lkc_mms_lock); return mm; }
     }
     mm = kzalloc(sizeof(*mm), GFP_KERNEL);
     if (mm) {
         init_rwsem(&mm->mmap_lock);
-        atomic_set(&mm->mm_users, 1);   // the registry's, until lkc_mm_exit
+        atomic_set(&mm->mm_users, 1);   // the caller's
         atomic_set(&mm->mm_count, 1);   // held by the users together
         mm->lkc_pid = pid;
         mm->task_size = TASK_SIZE;
@@ -494,7 +495,7 @@ void mmput(struct mm_struct *mm)
     mmdrop(mm);
 }
 
-void lkc_mm_exit(struct mm_struct *mm) { mmput(mm); }
+void lkc_mm_put(struct mm_struct *mm) { mmput(mm); }
 
 struct mm_struct *get_task_mm(struct task_struct *t)
 {

@@ -12,8 +12,11 @@
   - version 2's interrupt and power routing: UVM's top half before rm_isr, its suspend before the sleep gate closes, its
     resume after it opens, the GPU leaving the list first in stop, and register_gpu refusing translated DMA and RTD3;
   - the RM patch that adds rm_uvm_client_owned_by is in the patch chain, and compares the client's ProcID;
-  - NVGUVM never calls the RM itself (no rm_*, nvGpuOps* or nvUvmInterface* name), checks the table's version, RM
-    version and every structure size before it registers, and routes only the handshake ioctls of its version.
+  - NVGUVM never calls the RM itself (no rm_* or nvGpuOps* name; nvUvmInterface* only as nvguvm_interface.c defines it
+    over the table), checks the table's version, RM version, every structure size and its PCI provider before it
+    registers or hands the table to nvidia-uvm, starts nvidia-uvm only on a connection's open (never in start, so a
+    process that never opens it starts nothing), stops it before letting the table go, passes each ioctl through only
+    for the task that opened the connection and with a reference held, and imports no NVIDIA symbol.
 With NVRM_OGKM=<open-gpu-kernel-modules 620.70.06 tree> it also regenerates the list and compares it (gen --check)."""
 import os
 import re
@@ -91,17 +94,47 @@ patch = (NVRM / 'patches/621-uvm-client-owner.patch').read_text()
 check('rm_uvm_client_owned_by' in patch and 'pClient->ProcID != pid' in patch and
       'NV_ERR_INSUFFICIENT_PERMISSIONS' in patch, 'the RM patch does not compare the client\'s ProcID')
 
-guvm = (ROOT / 'kexts/NVGUVM/NVGUVM.cpp').read_text()
-code = re.sub(r'//.*', '', guvm)
-check(re.search(r'\b(rm_\w+|nvGpuOps\w+|nvUvmInterface\w+)\s*\(', code) is None, 'NVGUVM calls the RM directly')
+NVG = ROOT / 'kexts/NVGUVM'
+guvm = (NVG / 'NVGUVM.cpp').read_text()
+iface = (NVG / 'nvguvm_interface.c').read_text()
+bridge = (NVG / 'nvguvm_bridge.c').read_text()
+nocomment = lambda t: re.sub(r'//.*', '', t)
+code = nocomment(guvm)
+check(re.search(r'\b(rm_\w+|nvGpuOps\w+|nvUvmInterface\w+)\s*\(', code) is None, 'NVGUVM.cpp calls the RM directly')
+for name, text in (('nvguvm_interface.c', iface), ('nvguvm_bridge.c', bridge)):
+    check(re.search(r'\b(rm_\w+|nvGpuOps\w+)\s*\(', nocomment(text)) is None, f'{name} calls the RM directly')
+# every nvUvmInterface call into the RM goes through the table
+abi = (NVRM / 'nvrm_uvm_abi.h').read_text()
+fields = {n for _, n in ops} | set(re.findall(r'\(\s*\*\s*(\w+)\s*\)\s*\(', abi))
+calls = set(re.findall(r'OPS->(\w+)\(', iface))
+check(calls and calls <= fields, f'nvguvm_interface.c calls operations the table lacks: {sorted(calls - fields)}')
 check('fOps.version = NVRM_UVM_ABI_VERSION' in guvm and 'NVRM_UVM_RM_VERSION' in guvm and
       'NVRM_UVM_TYPE_SIZES' in guvm, 'NVGUVM does not check the table before it starts')
-check(guvm.index('NVRM_UVM_TYPE_SIZES') < guvm.index('registerService()'), 'NVGUVM registers before its checks')
-routed = set(re.findall(r'case (NVGUVM_IOCTL_\w+):', guvm))
-check(routed == {'NVGUVM_IOCTL_INITIALIZE', 'NVGUVM_IOCTL_DEINITIALIZE', 'NVGUVM_IOCTL_PAGEABLE_MEM_ACCESS',
-                 'NVGUVM_IOCTL_MM_INITIALIZE'}, f'NVGUVM routes {sorted(routed)}')
-check('default:\n        return kIOReturnUnsupported;' in guvm, 'an unrouted ioctl is not refused')
-check('current_task() != fTask' in guvm, 'NVGUVM lets another task use a connection')
+start = code[code.index('bool NVGUVM::start'):code.index('void NVGUVM::stop')]
+for later in ('nvguvm_ops = &fOps', 'registerService()'):
+    check(start.index('NVRM_UVM_TYPE_SIZES') < start.index(later) and start.index('readPci(') < start.index(later),
+          f'NVGUVM does {later} before its checks')
+check('nvguvm_module_up' not in start and 'nvguvm_conn_open' not in start, 'NVGUVM starts nvidia-uvm in start')
+stop = code[code.index('void NVGUVM::stop'):code.index('IOReturn NVGUVM::newUserClient')]
+check(stop.index('nvguvm_module_down()') < stop.index('nvguvm_ops = NULL'), 'NVGUVM lets the table go before nvidia-uvm stops')
+# nvidia-uvm's module init runs only from nvguvm_module_up, which runs only from a connection's open
+bc = nocomment(bridge)
+up = bc[bc.index('int nvguvm_module_up(void)\n{'):bc.index('void nvguvm_module_down(void)\n{')]
+check(bc.count('lkc_module_init()') == 1 and 'lkc_module_init()' in up, 'lkc_module_init runs outside nvguvm_module_up')
+check('nvguvm_module_up' not in code and
+      re.search(r'nvguvm_conn_open\([^)]*\)\s*\{\s*int r = nvguvm_module_up\(\)', bridge) is not None,
+      'nvidia-uvm starts somewhere other than the first open')
+em = code[code.index('IOReturn NVGUVMUserClient::externalMethod'):]
+check(em.index('current_task() != fTask') < em.index('nvguvm_conn_ioctl'), 'NVGUVM lets another task use a connection')
+check(em.index('nvguvm_conn_get(c)') < em.index('nvguvm_conn_ioctl') < em.index('nvguvm_conn_put(c)'),
+      'an ioctl runs without a reference on its connection')
+check('IOLockLock(fLock)' in em[:em.index('nvguvm_conn_get(c)')], 'the connection is taken without the lock')
+# the GPU BAR the framebuffer is mapped through: Linux counts 64-bit BARs as two
+nvl = (NVG / 'lkc/include/nv-linux.h').read_text()
+check('PCI_BASE_ADDRESS_MEM_TYPE_64) ? 2 : 1' in nvl, 'nv_bar_index_to_os_bar_index does not count 64-bit BARs as two')
+build = (ROOT / 'build/build_nvguvm.sh').read_text()
+check('STOP: NVGUVM imports NVIDIA' in build and 'uvm_port_check.sh' in build, 'build_nvguvm.sh does not link nvidia-uvm '
+      'or does not refuse NVIDIA imports')
 
 ogkm = os.environ.get('NVRM_OGKM')
 if ogkm:
@@ -114,5 +147,5 @@ if fails:
         print('FAIL:', f)
     sys.exit(1)
 print(f'PASS: {len(ops)} UVM operations ({len(isr)} without the sleep gate), {len(user)} with a checked user client, '
-      'interrupt and power routing in place; NVGUVM routes the handshake'
+      'interrupt and power routing in place; NVGUVM passes nvidia-uvm through, started on first open'
       + (' (list regenerated and equal)' if ogkm else ''))

@@ -30,7 +30,14 @@ static inline void *nv_ioremap_cache(NvU64 phys, NvU64 size) { return ioremap_ca
 static inline void nv_iounmap(void *ptr, NvU64 size) { iounmap(ptr); }
 
 #define NV_GPU_BAR_INDEX_FB 1
-// nv_bar_index_to_os_bar_index: the GPU's BARs are 64-bit, so BAR n of the GPU is PCI BAR 2n (nv-linux.h's rule)
-static inline NvU32 nv_bar_index_to_os_bar_index(struct pci_dev *dev, NvU32 nv_bar_index) { return nv_bar_index * 2; }
+// nv_bar_index_to_os_bar_index, as nv-linux.h counts it: each GPU BAR before nv_bar_index takes one PCI BAR, or two
+// when it is 64-bit (BAR0, the registers, is 32-bit on these GPUs: the framebuffer, GPU BAR 1, is PCI BAR 1).
+static inline NvU32 nv_bar_index_to_os_bar_index(struct pci_dev *dev, NvU32 nv_bar_index)
+{
+    NvU32 bar = 0;
+    for (NvU32 i = 0; i < nv_bar_index && bar < 6; i++)
+        bar += (pci_resource_flags(dev, bar) & PCI_BASE_ADDRESS_MEM_TYPE_64) ? 2 : 1;
+    return bar;
+}
 static inline NvBool nv_numa_node_has_memory(int node_id) { return node_id == 0; }
 static inline int nv_down_read_interruptible(struct rw_semaphore *lock) { down_read(lock); return 0; }

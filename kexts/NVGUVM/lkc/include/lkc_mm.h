@@ -233,6 +233,11 @@ struct pci_dev {
 #define to_pci_dev(d) container_of((d), struct pci_dev, dev)
 #define pci_resource_start(p, b) ((p)->resource[(b)].start)
 #define pci_resource_end(p, b) ((p)->resource[(b)].end)
+// flags: IORESOURCE_MEM and the BAR's own type bits (PCI_BASE_ADDRESS_MEM_TYPE_64 for a 64-bit one), as Linux keeps them
+#define IORESOURCE_MEM 0x00000200
+#define PCI_BASE_ADDRESS_MEM_TYPE_64 0x04
+#define PCI_BASE_ADDRESS_MEM_PREFETCH 0x08
+#define pci_resource_flags(p, b) ((p)->resource[(b)].flags)
 #define pci_resource_len(p, b) ((p)->resource[(b)].end ? (p)->resource[(b)].end - (p)->resource[(b)].start + 1 : 0)
 #define pci_domain_nr(b) 0
 #define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
@@ -327,14 +332,15 @@ struct mm_struct {
     atomic_t mm_count;
     struct task_struct *owner;
     unsigned long mmap_base, task_size;
-    // lkc: one per process (lkc_mm_get), found by pid while the process uses nvidia-uvm
+    // lkc: one per process (lkc_mm_get), found by pid while anything holds a user reference
     pid_t lkc_pid;
     struct list_head lkc_link;
 };
-// The mm of process pid: the registered one, or a new one (mm_users 1, held by the registry). NULL without memory.
+// The mm of process pid, with a user reference (mm_users) for the caller: the one some holder keeps alive, or a new one.
+// NVGUVM holds one per open connection; the mm stays found by pid while nvidia-uvm or a connection holds it. NULL
+// without memory.
 struct mm_struct *lkc_mm_get(pid_t pid);
-// The process is gone: the registry drops its mm_users reference (the mm lives on while nvidia-uvm holds one).
-void lkc_mm_exit(struct mm_struct *mm);
+void lkc_mm_put(struct mm_struct *mm);
 struct vm_operations_struct;
 struct vm_area_struct {
     unsigned long vm_start, vm_end;
