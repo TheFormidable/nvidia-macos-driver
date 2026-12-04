@@ -1,6 +1,6 @@
 # nvgcore: NVGMetal's capability rules
 
-A copy of `metal/core/` of [xnu-nvg](https://github.com/TheFormidable/xnu-nvg) at commit 34eac9a (Apache-2.0): the
+A copy of `metal/core/` of [xnu-nvg](https://github.com/TheFormidable/xnu-nvg) at commit 6a03d0d (Apache-2.0): the
 MTLPixelFormat table with the features the proprietary driver reported on the RTX 5050, and the rules that answer
 UNSUPPORTED, with a reason, for what the GPU does not have. `plugin/nvmtl_nvg_core.h` uses them where Metal creates
 textures and render encoders, and writes `nvg-core: UNSUPPORTED (SELECTOR): REASON` to the plugin's log (MetalTest
