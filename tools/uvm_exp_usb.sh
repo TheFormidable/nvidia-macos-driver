@@ -16,6 +16,12 @@
 #      to Disabled so this OpenCore never adds itself to the firmware's boot order. boot-args, SIP, SMBIOS and every
 #      other setting stay exactly as in the normal config.
 #
+#   4. On the STICK only: adds -v to the config's boot-args (verbose boot for every test boot).
+#
+# A stick this script already made (one FAT32 partition NVUVMEXP whose config injects NVRMUVMExp.kext and NVGUVM.kext)
+# is NOT erased: only its two kexts are replaced (the old ones and its config.plist are copied out first, to
+# <kexts dir>/../stick-backup-<date>/) and -v is made sure of. FRESH=1 erases and rebuilds it as in steps 1 to 3.
+#
 # Nothing is written to the internal disk: not its EFI, not /Library/Extensions, not the kernel collections.
 # The way back is to start without the stick (or pick the internal disk in the firmware's boot menu).
 set -u
@@ -24,6 +30,13 @@ die() { echo "STOP: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run with sudo"
 K=${1:?kexts dir}; USB=${2:?USB disk (diskN)}; SRC=${3:-disk1s1}
 PB=/usr/libexec/PlistBuddy
+NV=":NVRAM:Add:7C436110-AB2A-4BBB-A880-FE41995C9F82:boot-args"
+# -v in the stick config's boot-args (a word of its own), nothing else changed
+verbose() {
+  local args; args=$($PB -c "Print $NV" "$1" 2>/dev/null) || die "the stick's config has no NVRAM boot-args to add -v to"
+  case " $args " in *" -v "*) echo "boot-args already verbose";;
+    *) $PB -c "Set $NV ${args:+$args }-v" "$1" || die "could not add -v"; echo "boot-args: ${args:+$args }-v";; esac
+}
 
 # --- the kexts -------------------------------------------------------------------------------------------------------
 for b in NVRMUVMExp NVGUVM; do [ -d "$K/$b.kext/Contents/MacOS" ] || die "$K/$b.kext missing"; done
@@ -46,6 +59,37 @@ root_disk=$(diskutil info / | sed -n 's/^ *APFS Physical Store: *//p' | sed 's/s
 [ "$USB" != "$src_disk" ] && [ "$USB" != "$root_disk" ] || die "$USB holds macOS or the internal OpenCore"
 bytes=$(echo "$info" | sed -n 's/^ *Disk Size: .*(\([0-9]*\) Bytes).*/\1/p' | head -1)
 [ -n "$bytes" ] && [ "$bytes" -le 549755813888 ] || die "$USB is larger than 512 GB; use a USB stick"
+
+# --- a stick this script made: update it in place, no erase -------------------------------------------------------------
+if [ "${FRESH:-0}" != 1 ]; then
+  vol=$(diskutil info "${USB}s1" 2>/dev/null | sed -n 's|^ *Volume Name: *||p')
+  if [ "$vol" = NVUVMEXP ]; then
+    diskutil mount "${USB}s1" >/dev/null 2>&1
+    DST=$(diskutil info "${USB}s1" | sed -n 's|^ *Mount Point: *||p')
+    D=$DST/EFI/OC/config.plist
+    [ -n "$DST" ] && [ -f "$D" ] || die "${USB}s1 is NVUVMEXP but has no EFI/OC/config.plist; use FRESH=1"
+    for b in NVRMUVMExp NVGUVM; do
+      $PB -c "Print :Kernel:Add" "$D" | grep -q "BundlePath = $b.kext" || die "the stick's config does not inject $b.kext; use FRESH=1"
+    done
+    [ "$($PB -c "Print :Misc:Boot:LauncherOption" "$D" 2>/dev/null)" = Disabled ] || die "the stick's LauncherOption is not Disabled; use FRESH=1"
+    echo "The stick $USB (NVUVMEXP) is already a UVM test stick: its two kexts will be replaced, nothing erased."
+    printf 'Type %s to continue: ' "$USB"; read -r answer
+    [ "$answer" = "$USB" ] || die "not confirmed; nothing changed"
+    BK=$(cd "$K/.." && pwd)/stick-backup-$(date +%Y%m%d-%H%M%S)
+    mkdir -p "$BK" && ditto "$DST/EFI/OC/Kexts/NVRMUVMExp.kext" "$BK/NVRMUVMExp.kext" && ditto "$DST/EFI/OC/Kexts/NVGUVM.kext" "$BK/NVGUVM.kext" \
+      && cp "$D" "$BK/config.plist" || die "could not back up the stick's kexts; nothing changed"
+    echo "backed up the stick's kexts and config.plist to $BK"
+    rm -rf "$DST/EFI/OC/Kexts/NVRMUVMExp.kext" "$DST/EFI/OC/Kexts/NVGUVM.kext"
+    cp -R "$K/NVRMUVMExp.kext" "$K/NVGUVM.kext" "$DST/EFI/OC/Kexts/" || die "kext copy failed (backup in $BK)"
+    verbose "$D"
+    plutil -lint "$D" || die "the stick's config.plist does not parse (backup in $BK)"
+    (cd "$DST/EFI/OC/Kexts" && shasum -a 256 NVRMUVMExp.kext/Contents/MacOS/NVRM NVRMUVMExp.kext/Contents/Info.plist \
+       NVGUVM.kext/Contents/MacOS/NVGUVM NVGUVM.kext/Contents/Info.plist) | diff - "$K/SHA256SUMS" >/dev/null \
+      || die "the kexts on the stick do not match SHA256SUMS"
+    sync; diskutil eject "$USB" >/dev/null && echo "Stick updated in place and ejected. The internal disk was not touched."
+    exit 0
+  fi
+fi
 
 # --- the internal OpenCore, read-only ------------------------------------------------------------------------------
 mnt_src=$(mktemp -d /tmp/uvmexp-src.XXXX)
@@ -96,9 +140,10 @@ add() { # bundle executable comment
   n=$((n + 1))
 }
 add NVRMUVMExp.kext NVRM "UVM test: NVRM with the nvUvmOps table and patch 621"
-add NVGUVM.kext NVGUVM "UVM test: /dev/nvidia-uvm (U1)"
+add NVGUVM.kext NVGUVM "UVM test: /dev/nvidia-uvm (nvidia-uvm in the kext)"
 if $PB -c "Print :Misc:Boot:LauncherOption" "$D" >/dev/null 2>&1; then $PB -c "Set :Misc:Boot:LauncherOption Disabled" "$D"
 else $PB -c "Add :Misc:Boot:LauncherOption string Disabled" "$D"; fi
+verbose "$D"
 plutil -lint "$D" || die "the stick's config.plist does not parse"
 
 after=$(cd "$mnt_src" && find EFI -type f -print0 | sort -z | xargs -0 shasum -a 256 | shasum -a 256)
