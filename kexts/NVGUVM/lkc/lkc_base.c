@@ -29,6 +29,26 @@ int printk(const char *fmt, ...)
     return n;
 }
 
+// --- module parameters (lkc_base.h module_param) ----------------------------------------------------------------------
+extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+extern const struct lkc_param lkc_params_start __asm("section$start$__DATA$__lkc_params");
+extern const struct lkc_param lkc_params_end __asm("section$end$__DATA$__lkc_params");
+// Only diagnostics: uvm_debug_prints turns on nvidia-uvm's UVM_ERR_PRINT/UVM_DBG_PRINT lines (uvm_common.c).
+static const char *const lkc_params_allowed[] = { "uvm_debug_prints" };
+
+void lkc_params_apply(void)
+{
+    for (const struct lkc_param *p = &lkc_params_start; p < &lkc_params_end; p++) {
+        bool allowed = false;
+        for (size_t i = 0; i < sizeof(lkc_params_allowed) / sizeof(lkc_params_allowed[0]); i++)
+            if (!strcmp(p->name, lkc_params_allowed[i])) allowed = true;
+        if (!allowed || p->string || (p->size != 1 && p->size != 2 && p->size != 4 && p->size != 8)) continue;
+        char key[96];
+        snprintf(key, sizeof(key), "nvguvm.%s", p->name);
+        if (PE_parse_boot_argn(key, p->addr, (int)p->size)) IOLog("lkc: parameter %s set from boot-args\n", p->name);
+    }
+}
+
 void lkc_dump_stack(void)
 {
     void *bt[16];

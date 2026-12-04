@@ -31,11 +31,14 @@ die() { echo "STOP: $*" >&2; exit 1; }
 K=${1:?kexts dir}; USB=${2:?USB disk (diskN)}; SRC=${3:-disk1s1}
 PB=/usr/libexec/PlistBuddy
 NV=":NVRAM:Add:7C436110-AB2A-4BBB-A880-FE41995C9F82:boot-args"
-# -v in the stick config's boot-args (a word of its own), nothing else changed
+# -v and nvguvm.uvm_debug_prints=1 (nvidia-uvm's error lines in the kernel log) in the stick config's boot-args, each a
+# word of its own, nothing else changed
 verbose() {
-  local args; args=$($PB -c "Print $NV" "$1" 2>/dev/null) || die "the stick's config has no NVRAM boot-args to add -v to"
-  case " $args " in *" -v "*) echo "boot-args already verbose";;
-    *) $PB -c "Set $NV ${args:+$args }-v" "$1" || die "could not add -v"; echo "boot-args: ${args:+$args }-v";; esac
+  local args w; args=$($PB -c "Print $NV" "$1" 2>/dev/null) || die "the stick's config has no NVRAM boot-args to add -v to"
+  for w in -v nvguvm.uvm_debug_prints=1; do
+    case " $args " in *" $w "*) ;; *) args="${args:+$args }$w";; esac
+  done
+  $PB -c "Set $NV $args" "$1" || die "could not set boot-args"; echo "boot-args: $args"
 }
 
 # --- the kexts -------------------------------------------------------------------------------------------------------

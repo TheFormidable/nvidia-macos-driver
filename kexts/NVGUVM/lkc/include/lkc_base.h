@@ -130,9 +130,15 @@ struct module;
 #define module_init(f)
 #define module_exit(f)
 
-// module_param: NVGUVM keeps every module parameter at its default; nothing sets one.
-#define module_param(name, type, perm)
-#define module_param_named(name, value, type, perm)
+// module_param: each scalar parameter is recorded in __DATA,__lkc_params (name, address, size). lkc_params_apply sets
+// only the ones on its allowlist from a boot-arg "nvguvm.<name>"; every other parameter keeps its default.
+struct lkc_param { const char *name; void *addr; unsigned int size; unsigned int string; };
+#define LKC_PARAM_ENTRY(pname, var)                                                                                     \
+    static const struct lkc_param __lkc_param_##var __attribute__((used, aligned(8), section("__DATA,__lkc_params"))) = \
+        { #pname, &(var), sizeof(var), __builtin_types_compatible_p(__typeof__(var), char *) };
+#define module_param(name, type, perm) LKC_PARAM_ENTRY(name, name)
+#define module_param_named(name, value, type, perm) LKC_PARAM_ENTRY(name, value)
+void lkc_params_apply(void);
 #define module_param_array(name, type, nump, perm)
 #define module_param_string(name, string, len, perm)
 #define MODULE_PARM_DESC(name, desc)

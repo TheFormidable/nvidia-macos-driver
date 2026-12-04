@@ -51,6 +51,7 @@ int nvguvm_module_up(void)
         } else {
             struct task_struct t;
             lkc_task_enter(&t, NULL);
+            lkc_params_apply();
             int r = lkc_module_init();
             lkc_task_leave(&t);
             g_module = r == 0 ? 1 : (r < 0 ? r : -EIO);
