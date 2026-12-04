@@ -3272,12 +3272,18 @@ void nvmtl_air_nir_note(NVMTLFunction *f, int road, BOOL variant, NSString *why,
     MTLAccelerationStructureSizes s = [self accelerationStructureSizesWithDescriptor:desc];
     return s.accelerationStructureSize ? [self newAccelerationStructureWithSize:s.accelerationStructureSize] : nil;
 }
+// The heap size answers (this one, and the buffer and texture ones further down) are whole multiples of their alignment,
+// as Apple's drivers answer. MoltenVK counts on it: it sizes a placement heap (one VkDeviceMemory) from the answer, then
+// places a buffer whose length it rounded up to 256 bytes. Measured 12-02 with llama.cpp through MoltenVK: the answer was 119558208 bytes (NVK's own size, not
+// a multiple of 256), the buffer placed in that heap was 119558400, overran it by 192 bytes and was refused, so the
+// whole model could not go on the card with 6.3 GB free. Rounding only makes a heap larger by under one alignment.
+static size_t nvmtl_heap_round(size_t sz, size_t al) { return al ? (sz + al - 1) / al * al : sz; }
 - (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithSize:(NSUInteger)size {
     size_t want = size < 256 ? 256 : size, sz = want, al = 256;
     if (nvmtl_vk_buffer_size_align(want, &sz, &al)) { sz = want; al = 256; }
     if (sz < want) sz = want;
     if (al < 256) al = 256;
-    MTLSizeAndAlign r = { sz, al }; return r;
+    MTLSizeAndAlign r = { nvmtl_heap_round(sz, al), al }; return r;
 }
 - (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithDescriptor:(MTLAccelerationStructureDescriptor *)desc {
     MTLAccelerationStructureSizes s = [self accelerationStructureSizesWithDescriptor:desc];
@@ -3436,7 +3442,9 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)len options:(MTLResourceOptions)opt {
     size_t sz = len, al = 256;
     if (nvmtl_vk_buffer_size_align(len, &sz, &al)) { sz = len; al = 256; }
-    MTLSizeAndAlign r = { sz, al }; return r;
+    if (sz < len) sz = len;
+    if (al < 256) al = 256;
+    MTLSizeAndAlign r = { nvmtl_heap_round(sz, al), al }; return r;
 }
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)d {
     uint32_t dvk = 0, dasp = 0, vkf = 0, bpp = 0; int a8 = 0; size_t sz = 0, al = 256;
@@ -3446,7 +3454,7 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     uint32_t layers = nvmtl_vk_layers_for_desc(mtl_type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
     if (nvmtl_vk_image_size_align((uint32_t)d.width, (uint32_t)d.height, depth ? dvk : vkf, (uint32_t)d.mipmapLevelCount, mtl_type, layers, depth,
                                   nvmtl_texture_usage_writable(d.usage) && !a8, &sz, &al)) { sz = d.width * d.height * (bpp ? bpp : 4); al = 256; }
-    MTLSizeAndAlign r = { sz, al }; return r;
+    MTLSizeAndAlign r = { nvmtl_heap_round(sz, al), al }; return r;
 }
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)d
                                                        maxCommandCount:(NSUInteger)n options:(MTLResourceOptions)o {

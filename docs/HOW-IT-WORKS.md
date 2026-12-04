@@ -131,18 +131,25 @@ Vulkan application NVK with windows: the application renders with a separate cop
 so its objects never mix with the plugin's NVK in the same process) and the frontend copies each frame on the GPU
 into a `CAMetalLayer`, with no MoltenVK. It offers the FIFO, IMMEDIATE and MAILBOX present modes; for the last two a
 presentation thread shows the newest finished frame whenever the window can take one (3.0.9, 3.0.11;
-`NVK_BRIDGE_PRESENT_NEWEST=0` goes back). Nothing selects it by itself: an application chooses it when it is launched,
-Minecraft with `-Dorg.lwjgl.vulkan.libname=/Library/GPUBundles/nvmtl/minecraft/lib/libnvk_minecraft.dylib`, an
-application that uses a Vulkan loader with `VK_DRIVER_FILES=/Library/GPUBundles/nvmtl/minecraft/nvk_bridge_icd.json`
-([INSTALL.md](../tools/nvk-bridge/INSTALL.md), [APPLICATIONS.md](../tools/nvk-bridge/APPLICATIONS.md)).
+`NVK_BRIDGE_PRESENT_NEWEST=0` goes back). The installer registers it with the Vulkan loader by default
+(`package/vulkan-for-apps.sh`, after 3.0.51; `NULLMOTH_VULKAN_DIRECT=0` at install time leaves it out): a manifest in
+`/usr/local/share/vulkan/icd.d`, the driver's own Khronos loader linked at `/usr/local/lib/libvulkan.1.dylib` when no
+other loader is there, and `nvk-run` in `/usr/local/bin`. So an application that uses the Vulkan loader sees NVK with no
+setting; one that also finds MoltenVK through the loader sees two devices and may still pick MoltenVK. A program that
+carries MoltenVK inside (llama.cpp's macOS builds, many ports) runs on NVK with `nvk-run <program> [arguments]`, which
+sets `DYLD_LIBRARY_PATH` and `VK_DRIVER_FILES` for that program alone; macOS drops `DYLD_LIBRARY_PATH` for its own
+programs and for apps signed with the hardened runtime, which keep the Vulkan they carry. Minecraft chooses it with
+`-Dorg.lwjgl.vulkan.libname=/Library/GPUBundles/nvmtl/minecraft/lib/libnvk_minecraft.dylib`
+([INSTALL.md](../tools/nvk-bridge/INSTALL.md), [APPLICATIONS.md](../tools/nvk-bridge/APPLICATIONS.md)). Metal is not
+touched: the plugin opens NVK by its own path, not through the loader.
 
 Three Vulkan versions are in play, and only NVK's is what an application sees as the device's:
 
 | What | Version | Where it comes from |
 |---|---|---|
 | NVK, the driver | Vulkan 1.4.363 | the Vulkan headers of its Mesa 26.3 base (`VK_HEADER_VERSION` 363 at `90a959eb`); the frontend's manifest carries the same number. It moves only when Mesa is rebased ([NVK-BASE-AND-HEADERS.md](NVK-BASE-AND-HEADERS.md)) |
-| The Khronos loader offered to applications | v1.4.367 | built unmodified from source by `build/build_vulkan_loader.sh`, staged as `Library/NullMoth/vulkan/libvulkan.1.dylib`, not installed by default: `sudo bash vulkan-for-apps.sh --install --with-loader Library/NullMoth/vulkan/libvulkan.1.dylib` puts it in `/usr/local/lib` and writes a loader manifest for the driver's NVK (whose own windows are Mesa's Metal swapchain, copied on the CPU) |
-| The Metal plugin's own loader | 1.4.362 | `nvmtl/libvulkan.1.4.362.dylib`, prebuilt in the 2.9 base package; no source in this repository ([PROVENANCE.md](PROVENANCE.md)) |
+| The Khronos loader offered to applications | v1.4.367 | built unmodified from source by `build/build_vulkan_loader.sh`, staged as `Library/NullMoth/vulkan/libvulkan.1.dylib` when a package carries it; used only on request: `sudo bash vulkan-for-apps.sh --install --with-loader Library/NullMoth/vulkan/libvulkan.1.dylib` puts it in `/usr/local/lib`. By default the installer links the plugin's loader there instead (next row), and only when no other loader is there |
+| The Metal plugin's own loader | 1.4.362 | `nvmtl/libvulkan.1.4.362.dylib`, prebuilt in the 2.9 base package; no source in this repository ([PROVENANCE.md](PROVENANCE.md)). The plugin opens NVK without it; the installer links it as `/usr/local/lib/libvulkan.1.dylib` (when no other loader is there) and as the loader `nvk-run` gives a program |
 
 **DLSS** (`/Library/NullMoth/dlss`; `dlss/`, `plugin/nvmtl_dlss.c`). The package carries no NVIDIA DLSS code. Since
 3.0.13 `install.sh` downloads NVIDIA's own files (about 750 MB the first time), checks their pinned hashes and builds

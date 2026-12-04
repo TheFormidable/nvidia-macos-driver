@@ -1,6 +1,7 @@
 #!/bin/bash
 # stage_vulkan_loader.sh <pkgroot> <loader out dir from build/build_vulkan_loader.sh>: put the Khronos Vulkan loader, its licence
-# and the opt-in script into a package tree. Nothing installs it by default; the user runs
+# and vulkan-for-apps.sh into a package tree. install.sh links the driver's own loader by default (vulkan-for-apps.sh);
+# this newer one is used only when the user asks for it:
 #   sudo bash vulkan-for-apps.sh --install --with-loader Library/NullMoth/vulkan/libvulkan.1.dylib
 set -euo pipefail
 ROOT=${1:?pkgroot}; SRC=${2:?loader out dir}

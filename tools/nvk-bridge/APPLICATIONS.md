@@ -6,8 +6,11 @@ The runtime is a complete Vulkan driver for the Vulkan loader (an ICD): it expor
 `vk_icdGetPhysicalDeviceProcAddr` and `vk_icdNegotiateLoaderICDInterfaceVersion`, and its manifest is
 `nvk_bridge_icd.json`.
 
-It needs an x86_64 application and the driver installed on macOS 15 or 26. Nothing selects it by default: each launch
-chooses it, as below, and an application launched without that setting keeps its usual provider. It offers the FIFO,
+It needs an x86_64 application and the driver installed on macOS 15 or 26. The installer registers it with the Vulkan
+loader by default (after 3.0.51; `sudo env NULLMOTH_VULKAN_DIRECT=0 ./install.sh` leaves it out), so an application that
+uses the Vulkan loader finds it with no setting. One that carries MoltenVK inside runs on it with
+`nvk-run <program> [arguments]`; one that finds MoltenVK through the loader too may still pick MoltenVK, and
+`VK_DRIVER_FILES` (below) or `nvk-run` makes the choice. It offers the FIFO,
 IMMEDIATE and MAILBOX present modes: IMMEDIATE shows the newest frame without waiting for the window since 3.0.9, and
 MAILBOX (since 3.0.11) does the same once per refresh of the display. `NVK_BRIDGE_PRESENT_NEWEST=0` in your own block
 of `/Library/GPUBundles/nvmtl/nvrm610.conf` goes back to presenting every frame synchronously, as the Minecraft guide

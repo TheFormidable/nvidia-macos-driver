@@ -6,9 +6,9 @@ copied on the GPU into the window's drawable, so no frame passes through MoltenV
 It comes from the HighDelay/nvidia-macos-driver-nvk fork (`nvk/native-macos` there).
 
 The package installs it at `/Library/GPUBundles/nvmtl/minecraft`. The name of that folder comes from the source fork,
-where Minecraft was the first application. Nothing selects it for an application by itself: each application chooses
-it in its own way, see [Minecraft](INSTALL.md) and [MPV and other applications](APPLICATIONS.md). Applications that do
-not choose it keep the provider they use today.
+where Minecraft was the first application. The installer registers it with the Vulkan loader and installs `nvk-run`
+for programs that carry MoltenVK inside (`package/vulkan-for-apps.sh`, by default after 3.0.51); see
+[Minecraft](INSTALL.md) and [MPV and other applications](APPLICATIONS.md).
 
 ## What is installed
 
