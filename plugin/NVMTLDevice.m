@@ -90,6 +90,7 @@ void nvmtl_gl_caps_enable(void);
 static void nvmtl_photobooth_install(void);   // NVMTLPhotoBooth.m
 uint16_t nvmtl_vk_set_accelerator(mach_port_t accelerator);
 uint16_t nvmtl_vk_vendor(void);
+int nvmtl_is_nvidia_accel(mach_port_t accel);   // NVAccel or NVGAccelerator
 const char *nvmtl_vk_device_name(void);
 void nvmtl_vk_counts(uint64_t *bm, uint64_t *bg, uint64_t *im, uint64_t *ig, size_t *bytes);
 void nvmtl_vk_cmd_counts(uint64_t *begun, uint64_t *submitted, uint64_t *abandoned);
@@ -897,17 +898,19 @@ static void nvmtl_nmx_pci(io_service_t accel, uint16_t *vid, uint16_t *did, unsi
 }
 static BOOL nvmtl_card_wanted(mach_port_t port)
 {
-    const BOOL nv = port && IOObjectConformsTo(port, "NVAccel"), nmx = port && IOObjectConformsTo(port, "NMXAccel");
+    const BOOL nv = port && nvmtl_is_nvidia_accel(port), nmx = port && IOObjectConformsTo(port, "NMXAccel");
     if (!nvmtl_multi_gpu_on() || !(nv || nmx)) return YES;
     uint64_t mine = 0;
     if (IORegistryEntryGetRegistryEntryID(port, &mine) != KERN_SUCCESS) return YES;
     /* every Metal accelerator of either class, NVIDIA's and the AMD/Intel ones NMXGPU drives, in one order */
     unsigned long long ids[16]; unsigned n = 0; int nvidia = 0;
-    for (int cls = 0; cls < 2; cls++) {
+    /* NVIDIA's (NVAccel, then NVGAccelerator, the xnu-nvg accelerator over NVGRM), then NMXAccel */
+    static const char *const classes[] = { "NVAccel", "NVGAccelerator", "NMXAccel" };
+    for (int cls = 0; cls < 3; cls++) {
         io_iterator_t it = 0;
-        if (IOServiceGetMatchingServices(NVMTL_IO_MAIN_PORT, IOServiceMatching(cls ? "NMXAccel" : "NVAccel"), &it) != KERN_SUCCESS) continue;
+        if (IOServiceGetMatchingServices(NVMTL_IO_MAIN_PORT, IOServiceMatching(classes[cls]), &it) != KERN_SUCCESS) continue;
         for (io_service_t s; (s = IOIteratorNext(it)); IOObjectRelease(s)) {
-            uint64_t id = 0; if (!cls) nvidia++;
+            uint64_t id = 0; if (cls < 2) nvidia++;
             if (n < 16 && IORegistryEntryGetRegistryEntryID(s, &id) == KERN_SUCCESS) ids[n++] = id;
         }
         IOObjectRelease(it);

@@ -95,6 +95,25 @@ static inline const char *nvmtl_pick_vk(const char *staged, const char *dev) {
  */
 #include <IOKit/IOKitLib.h>
 static uint16_t g_vendor;
+/* NVIDIA's accelerators: NullMoth's NVAccel, and NVGAccelerator, the accelerator xnu-nvg publishes over NVGRM (no
+   NVAccel there). Either one is the NVIDIA GPU this process's Metal device runs on. */
+static const char *const nvmtl_nv_accel_classes[] = { "NVAccel", "NVGAccelerator" };
+int nvmtl_is_nvidia_accel(io_service_t accel)
+{
+    if (!accel) return 0;
+    for (unsigned i = 0; i < sizeof nvmtl_nv_accel_classes / sizeof *nvmtl_nv_accel_classes; i++)
+        if (IOObjectConformsTo(accel, nvmtl_nv_accel_classes[i])) return 1;
+    return 0;
+}
+/* the first NVIDIA accelerator: NVAccel, else NVGAccelerator; 0 = none (the caller releases it) */
+io_service_t nvmtl_nvidia_accel_service(void)
+{
+    for (unsigned i = 0; i < sizeof nvmtl_nv_accel_classes / sizeof *nvmtl_nv_accel_classes; i++) {
+        io_service_t s = IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching(nvmtl_nv_accel_classes[i]));
+        if (s) return s;
+    }
+    return 0;
+}
 static uint16_t nvmtl_pci_vendor_of(io_service_t accel)
 {
     io_registry_entry_t pci = 0; uint16_t v = 0;
@@ -114,7 +133,7 @@ uint16_t nvmtl_vk_set_accelerator(mach_port_t accel)
 {
     uint16_t v = 0;
     if (accel && IOObjectConformsTo(accel, "NMXAccel")) { v = nvmtl_pci_vendor_of(accel); if (v != 0x1002 && v != 0x8086) v = 0; }
-    else if (accel && IOObjectConformsTo(accel, "NVAccel")) v = 0x10de;
+    else if (nvmtl_is_nvidia_accel(accel)) v = 0x10de;
     if (v && !g_vendor) g_vendor = v;
     return v;
 }
@@ -122,7 +141,7 @@ uint16_t nvmtl_vk_set_accelerator(mach_port_t accel)
 uint16_t nvmtl_vk_vendor(void)
 {
     if (g_vendor) return g_vendor;
-    io_service_t s = IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVAccel"));
+    io_service_t s = nvmtl_nvidia_accel_service();
     if (s) { IOObjectRelease(s); g_vendor = 0x10de; return g_vendor; }
     s = IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NMXAccel"));
     uint16_t v = s ? nvmtl_pci_vendor_of(s) : 0;
@@ -3550,7 +3569,7 @@ int nvmtl_vk_accel_surface_wait(void)
 {
     /* the card this process was bound to (nvmultigpu=1), else the first accelerator as always */
     io_service_t s = nvmtl_card_registry_id ? IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IORegistryEntryIDMatching(nvmtl_card_registry_id))
-                                            : IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVAccel"));
+                                            : nvmtl_nvidia_accel_service();
     if (!s) return 0;
     CFTypeRef v = IORegistryEntryCreateCFProperty(s, CFSTR("NVAccelSurfaceWait"), kCFAllocatorDefault, 0);
     int on = 0;
@@ -3659,7 +3678,7 @@ int nvmtl_vk_surface_vram_ranged(uint32_t surfaceID, uint32_t plane, uint64_t of
 const char *nvmtl_vk_plane_vram_gate(void)
 {
     io_service_t s = nvmtl_card_registry_id ? IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(nvmtl_card_registry_id))
-                                            : IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVAccel"));
+                                            : nvmtl_nvidia_accel_service();
     int planes = 0;
     if (s) {
         CFTypeRef v = IORegistryEntryCreateCFProperty(s, CFSTR("NVAccelSurfPlanes"), kCFAllocatorDefault, 0);
